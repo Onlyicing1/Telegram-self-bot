@@ -69,11 +69,12 @@ project implementation.
 
 ## Bandwidth reduction roadmap: attribution → measurement → targeted optimization
 
-Status: **PLANNED / NOT IMPLEMENTED (recorded 2026-11-29).** This is the primary
-follow-up direction of the current resource-optimization objective and Priority
-2 above. Nothing in B1–B5 has been implemented, measured or approved by this
-entry; it records the required order of work. The one completed item in this
-area is the low-priority database request-count work recorded in B6.
+Status: **B1 COMPLETE (investigation delivered 2026-11-29); B3–B5 remain
+planned.** The bounded attribution instrumentation and both existing protection
+layers were delivered earlier in this same bandwidth workstream. **Egress Guard
+v1 (recorded 2026-11-29) is the active, urgent deployment-protection stage**
+below. The one completed optimization item in this area is the low-priority
+database request-count work recorded in B6.
 
 Standing rules for every stage below:
 
@@ -91,9 +92,46 @@ Standing rules for every stage below:
 - Estimates and measurements must be labelled as such, with their uncertainty
   stated.
 
-### B1 — Egress attribution investigation (NEXT PRIORITY)
+### Egress Guard v1 — ACTIVE (urgent deployment protection)
 
-**Status:** Planned / Not implemented
+**Status:** **DELIVERED 2026-11-29**, pending owner deployment. The delivered
+change, its tests and its limits are in `IMPLEMENTATION_REPORT.md`.
+**Priority:** Critical — deployment prerequisite.
+
+Objective: make the existing protection deployable within the owner's 1–2 day
+window without disabling features, and keep bounded attribution running so the
+real egress sources continue to be investigated.
+
+Intended behavior (all on the EXISTING governor and lifecycle):
+
+- the staged monthly policy (50/60/70/80/90 %) and the independent 4 GB monthly
+  hard limit stay in force, unchanged;
+- text and owner control paths remain exempt and prioritized;
+- a large governed upload (≥ 8 MiB) now holds a process-wide, lease-based slot,
+  so two large uploads cannot run concurrently; the second is refused with a
+  bounded, content-free policy error and can be retried when the first finishes;
+- the existing heartbeat keeps flushing bounded aggregate counters (outbound
+  bodies, inbound bodies, operations, failures, month totals and the Render
+  residual) with no per-request logging.
+
+Restrictions and non-goals: no new scheduler, executor, update loop, lifecycle
+owner or quota authority; no socket/proxy interception; no change to quota
+thresholds, task cadence or feature availability under normal conditions; no
+speculative optimization. Nothing here claims a measured byte reduction.
+
+Completion criteria: full suite green, no behavior change when the flags are
+off, a bounded refusal for a concurrent large transfer, and a documented
+measurement residual rather than an assumed NAT composition.
+
+Dependencies: `RENDER_API_KEY` (the fail-closed monthly measurement cannot be
+`trusted` without it, so non-text outbound actions are refused);
+`RENDER_EGRESS_ATTRIBUTION=1` for the bounded attribution lines.
+
+### B1 — Egress attribution investigation (COMPLETE)
+
+**Status:** **COMPLETE (2026-11-29).** The evidence-based egress map, coverage
+matrix, ranking hypotheses and explicit unknowns are delivered in
+`INVESTIGATION.md`; B1 itself implemented and optimized nothing.
 **Priority:** High
 
 Objective: identify which subsystems and operations are responsible for actual

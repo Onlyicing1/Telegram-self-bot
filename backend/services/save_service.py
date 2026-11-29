@@ -61,6 +61,17 @@ async def _reserve_upload_bytes(category: str, byte_count: int) -> None:
     await governor.reserve_outbound_bytes(category, byte_count)
 
 
+def _large_transfer_slot(category: str, byte_count: int):
+    """Bound large uploads to one in flight (lease-based, never waits).
+
+    Imported lazily for the same reason as the reservation: an unimportable
+    governor must not silently remove the bound.
+    """
+    from backend.services import outbound_bandwidth_service as governor
+
+    return governor.large_transfer_slot(category, byte_count)
+
+
 async def _ensure_media_policy(action: str, byte_count: int = 1) -> None:
     """Apply the central staged policy before any download/upload work."""
     from backend.services import outbound_bandwidth_service as governor
@@ -1687,14 +1698,18 @@ async def _deep_save_one(
                 upload_callback = upload_egress.wrap(upload_callback)
                 if upload_callback is not None:
                     upload_kwargs["progress_callback"] = upload_callback
-                await _reserve_upload_bytes("telegram_media", actual_size)
-                with upload_egress:
-                    sent = await client.send_file(
-                        "me",
-                        tmp_path,
-                        caption=caption,
-                        **upload_kwargs,
-                    )
+                # The ledger bounds the month, not the instant: a large upload
+                # holds the process-wide slot from before its reservation until
+                # the RPC ends, so two big transfers can never run at once.
+                with _large_transfer_slot("telegram_media", actual_size):
+                    await _reserve_upload_bytes("telegram_media", actual_size)
+                    with upload_egress:
+                        sent = await client.send_file(
+                            "me",
+                            tmp_path,
+                            caption=caption,
+                            **upload_kwargs,
+                        )
                 record_event("save", "send_file", (asyncio.get_event_loop().time() - t1) * 1000, "SUCCESS")
             except asyncio.CancelledError:
                 if trace is not None:
@@ -1973,9 +1988,10 @@ async def _deep_save_album(
                 upload_kwargs = {"progress_callback": progress_cb} if progress_cb else {}
                 # Each member is a REAL byte transfer here.  The grouped send
                 # below only attaches these already-uploaded handles.
-                await _reserve_upload_bytes("telegram_media", member_size)
-                with upload_egress:
-                    handle = await client.upload_file(tmp_path, **upload_kwargs)
+                with _large_transfer_slot("telegram_media", member_size):
+                    await _reserve_upload_bytes("telegram_media", member_size)
+                    with upload_egress:
+                        handle = await client.upload_file(tmp_path, **upload_kwargs)
                 record_event(
                     "save", "upload_file",
                     (asyncio.get_event_loop().time() - t1) * 1000, "SUCCESS",
