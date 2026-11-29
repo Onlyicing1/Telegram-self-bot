@@ -1,88 +1,133 @@
-# Render Outbound Bandwidth — Forensic Investigation
+# Outbound Request Optimization — Focused Source Investigation
 
-**Date:** 2026-11-26
+**Date:** 2026-11-29
 
 **Repository:** LifeOS / Telegram Self-Bot
 
 **Branch investigated:** `freebuff/f5137e20b1c5761eea04f020`
 
-**Commit investigated:** `31406f7912da14dcb23e5d099a587f16413be6eb`
+**Commit investigated:** `89d6d2b7865993e907996823f113a949d573dac7`
+(verified equal to `origin/main` at investigation time)
 
-**Scope:** read-only source investigation of the current repository, checked against the production observations supplied in the task. No production access, live Telegram/Supabase/Render calls, or web research were performed.
+**Scope:** read-only, source-only investigation of the highest-priority outbound
+request optimization on the Telegram `NewMessage` path. No production code,
+test, schema, SQL, configuration or deployment change was made. No live
+Telegram, Supabase, Render or provider request was issued from this workspace.
 
-**Evidence labels used below**
+**Evidence labels**
 
-- **VERIFIED FACT** — directly established from the current source, test, or supplied production observation.
-- **INFERENCE** — a conclusion derived from verified facts, with the reasoning stated.
-- **UNKNOWN / NOT MEASURABLE** — not established by the available code or telemetry.
+- **VERIFIED FACT** — established directly from the current source (or a
+  supplied, previously recorded observation).
+- **INFERENCE** — a conclusion derived from verified facts, with the reasoning
+  stated.
+- **UNKNOWN** — not established by the available code or telemetry.
+
+**This report replaces the previous `INVESTIGATION.md` entirely.** It keeps the
+prior report's still-valid findings where they affect outbound request volume,
+corrects the one conclusion that the current code has made obsolete, and focuses
+on the per-message request path.
 
 ---
 
 ## 1. Executive summary
 
-**VERIFIED FACT — the reported outbound split is overwhelmingly NAT, not the HTTP server.**
+**VERIFIED FACT — every Telegram `NewMessage` still causes one unconditional
+PostgREST read, and every owner-authored message causes a second one.**
 
-The supplied Render data reports approximately `5,559.03 MB` (`5,559,025,983` bytes) of NAT traffic and approximately `9–10 MB` of HTTP traffic. Within the reported points, NAT is approximately **99.8%** of the source split. The HTTP server and dashboard therefore cannot be the primary explanation for a 5.56 GB month.
+- `TaskEventDispatcher.handle_event` calls `list_event_tasks` before it knows
+  whether the owner has any event task (`backend/ai/task_event_dispatcher.py:143-163`;
+  query at `backend/ai/database/task_repository.py:1280-1283`).
+- `TaskAnswerResolver.handle_event` calls `list_waiting_answer_occurrences`
+  immediately after the owner check — before it checks whether the message is a
+  reply at all (`backend/ai/task_answers.py:98-118`; query at
+  `backend/ai/database/task_repository.py:1419-1429`).
+- Neither read has a cache, a negative-result sentinel, a “has any event task”
+  flag, or a local pre-check.
 
-**VERIFIED FACT — the PostgREST rate is consistent with per-message database work, not a timer or retry loop.**
+**VERIFIED FACT — all `ai_tasks` writes in the entire backend go through one
+process-wide repository instance.** `RepositoryManager` constructs the single
+`SupabaseTaskRepository` (`backend/ai/database/manager.py:64-90`), and
+`get_task_repository()` returns it (`backend/ai/database/task_repository.py:1876-1886`).
+A grep for `table("ai_tasks")` outside `task_repository.py` returns nothing.
+This is what makes an in-process write-through invalidation exact rather than
+hopeful.
 
-Every Telegram `NewMessage` event reaches `TaskEventDispatcher.handle_event`, which unconditionally executes `list_event_tasks` before it knows whether any event-triggered task exists (`backend/bot/handlers/task_events.py:56-97`; `backend/ai/task_event_dispatcher.py:151-163`; `backend/ai/database/task_repository.py:1280-1282`). An owner-authored message additionally executes `list_waiting_answer_occurrences` even when it is not a reply (`backend/ai/task_answers.py:98-118`; `backend/ai/database/task_repository.py:1419-1422`).
+**VERIFIED FACT — Anti-Edit / Anti-Delete is configuration-gated and its state is
+already cached.** It performs **zero** PostgREST work per message while
+disabled, and **3** requests per eligible private message in dedicated-table
+mode (`9` in the legacy shard mode). It is a materially larger per-message
+source than the task path **only when enabled**, and its production enabled
+state is not observable from this workspace.
 
-At `2,300–2,600` operations per five minutes, that is **7.7–8.7 requests/second**. If every operation were the per-message path, the message rate would be 7.7–8.7 messages/second when no message is owner-authored, or 3.8–4.3 messages/second if every message is owner-authored with the extra query. The scheduler, dashboard, heartbeat, and governor cache together contribute only tens of operations per five minutes, not thousands.
+**Recommendation (two changes, in this order):**
 
-**VERIFIED FACT — there is also a conditional, config-gated per-message writer.**
+1. **Reply-target short-circuit in `TaskAnswerResolver`.** Return before the
+   query unless `reply_to_message_id` is a positive integer. This is provably
+   behaviour-preserving: the correlation proof already requires an exact
+   integer match (`backend/ai/task_contract.py:1282-1308`), and the
+   `answer_not_correlated` refusal is deliberately unlogged
+   (`backend/ai/task_answers.py:126-133`), so no answer, log line, mutation or
+   resume can change.
+2. **Negative event-task cache with write-through invalidation and a bounded
+   TTL.** Remember only “this owner currently has no active event task”; never
+   cache task rows themselves. The common case removes one request per message
+   and cannot execute a stale, paused or deleted task, because a non-empty
+   result is always read fresh.
 
-When Anti-Edit / Anti-Delete is enabled, its `NewMessage` handler calls `record_message`, which forces a full archive read and then writes the archive back for every eligible **private human** message (`backend/bot/handlers/anti_edit_delete.py:512-530`; `backend/services/anti_edit_delete_service.py:925-971`, `997-1105`). In the dedicated-table mode this is roughly one read plus an upsert and a delete; in the legacy shard mode it can be one read plus a read/write pair for each of four shards. That is potentially **3–9 PostgREST requests per eligible private message**, far more than the task-event query. It is disabled by configuration by default, and its enabled state in production was not supplied. It is therefore a conditional alternative source, not an established cause. The supplied 7–9 KB body measurement argues against a large active archive: that path would send the archive row set on every eligible message, which would be much larger than 7–9 KB.
+**INFERENCE — the request-count reduction is large but not yet measured in
+production.** Current task-path traffic is `M + O·M` requests per window
+(`M` = messages, `O` = owner-authored fraction). After change 1 it is
+`M + O·M·R` (`R` = reply fraction among owner messages); after changes 1 and 2
+it is `O·M·R` while the owner has no active event tasks. The actual production
+`M`, `O` and `R` are **UNKNOWN**, so no percentage is claimed as measured.
 
-**VERIFIED FACT — the attribution counter is body-only, so a high operation count with almost no measured bytes is expected.**
-
-`egress_attribution` measures HTTP request bodies using `Content-Length` (`backend/observability/egress_attribution.py:748-765`). A bodyless PostgREST `GET` is recorded as an exact **zero-byte** operation (`record_exact`, lines 234-238). Headers, TLS records, TCP/IP, MTProto framing, retransmissions, and keepalives are outside the counter by design (module doc, lines 1-35).
-
-Consequently:
-
-- `unmeasured_operations=0` means only that no instrumented request body had an unknown length. It is **not** evidence that all outbound bytes were measured.
-- `7–9 KB` of measured body per five-minute window is consistent with a stream of bodyless `GET`s. It does **not** mean the requests only cost 7–9 KB on the wire.
-- The missing bytes are mainly the HTTP request line and headers. The Supabase client is deliberately pinned to **HTTP/1.1** (`backend/db/transport.py:1-27`, `50-93`), so there is no HTTP/2 HPACK header compression across requests. Every request carries its own headers, including the deployment's Supabase API-key and bearer-token headers. Header size is deployment-specific, but it is not near zero.
-
-**INFERENCE — per-message PostgREST header overhead is the leading candidate for the NAT total, but it is not proven as the sole cause.**
-
-The arithmetic is compatible with the supplied numbers. If 2,300–2,600 requests per five minutes were sustained for a month, that would be roughly 20–22 million requests; the observed 5.56 GB month would correspond to an average of only about **250–280 bytes per request**. That is at the low end for authenticated HTTP/1.1, so the observed window rate was probably not sustained 24/7 for the entire month, or the headers are smaller than expected. Conversely, at 500 bytes of request overhead, the same rate sustained 24/7 would produce about 10–11 GB/month, roughly twice the observed total. The exact duty cycle and header size are **not measured**.
-
-The important conclusion is not a precise percentage. It is that the request count is high enough for per-request header/transport overhead to be **GB-scale**, while the attribution counter can still report almost zero bytes. The prior assumption that thousands of PostgREST calls must be “only megabytes” is not supported once the count is expressed per five minutes: 2,400 per five minutes is about **691,000 per day**, not “thousands per day.”
-
-**VERIFIED FACT — the observed `tier=90` above 4 GB is expected by the current policy code.**
-
-`_policy_tier` evaluates only `50, 60, 70, 80, 90` and caps at 90 (`backend/services/outbound_bandwidth_service.py:465-470`). `4,000,000,000` bytes explicitly maps to tier 90 in `tests/test_outbound_bandwidth_policy.py:84-105`. The 4 GB “hard limit” checks in `_reserve_locked` and `_precheck_limits` compare against the **local reservation ledger**, not `effective_monthly_bytes` from Render (`outbound_bandwidth_service.py:778-790`, `852-856`). There is no `effective >= MONTHLY_TARGET_BYTES` refusal anywhere in the governor.
-
-**VERDICT — the 100% hard limit is not a total-egress cap.**
-
-- The **local reservation ledger** does have a 4 GB monthly refusal. That part is implemented and tested.
-- The **effective Render monthly volume** does not have an independent 100% refusal. At 5.61 GB the code is designed to remain at tier 90; tier 90 denies all governed non-text uploads, but text up to 32 KiB remains exempt and, more importantly, traffic that never calls the governor is unaffected.
-- Therefore the observed `tier=90` is **not evidence that the governor is malfunctioning**. It is evidence that the governor is a **90%-style policy plus a local-ledger cap**, not a universal 100% egress stop.
-- The implementation report’s table row “`>= 100%` — hard monthly limit reservation refusal” (`IMPLEMENTATION_REPORT.md:121-137`) is **not implemented for effective Render bytes**. At the effective level, 100% and 90% are the same tier.
-
-The exact split of the 5.56 GB between PostgREST headers, Telegram/MTProto, AI/provider requests, TTS/STT, Storage, and other NAT traffic remains **UNKNOWN / NOT MEASURABLE** with the current instrumentation.
+**Not recommended in this task:** caching the waiting-answer query result (a
+cache miss can silently drop a valid answer), and caching positive event-task
+rows without write-through invalidation (a stale definition or paused task can
+execute). Both are analysed and rejected below rather than merely omitted.
 
 ---
 
-## 2. Supabase / PostgREST request-volume investigation
+## 2. Verified current request paths
 
-### 2.1 The per-message path is unconditional
+### 2.1 Handler order on `NewMessage`
 
-**VERIFIED FACT — every new message, in both directions, enters the task-event handler.**
+`backend/bot/handlers/task_events.py:58-99` registers one
+`events.NewMessage()` handler (registered once from `backend/bot/router.py:120`)
+and runs, in order:
 
-`backend/bot/handlers/task_events.py:56-97` registers `events.NewMessage()` and documents “both directions; each path applies its own owner gate.” The handler:
+1. `private_message.enforce_incoming` (line 69) — the private-message policy.
+2. `TaskAnswerResolver.handle_event` (line 86), if configured.
+3. `TaskEventDispatcher.handle_event` (line 97), if configured.
 
-1. Calls `private_message.enforce_incoming` first.
-2. Extracts an event context.
-3. Calls `TaskAnswerResolver.handle_event` if configured.
-4. Calls `TaskEventDispatcher.handle_event` if configured.
+`RuntimeSupervisor` wires both components at startup with the shared repository,
+coordinator and notifier (`backend/runtime/supervisor.py:557-568`). Both paths
+therefore run in normal production; neither is dormant.
 
-The supervisor wires both the dispatcher and the resolver at startup (`backend/runtime/supervisor.py:557-570`). The dispatcher is therefore not a no-op in normal production.
+The handler itself is silent: a miss produces no Telegram message and no
+user-visible result.
 
-**VERIFIED FACT — the dispatcher queries `ai_tasks` before checking whether any event task exists.**
+### 2.2 The private-message gate adds no steady-state PostgREST read
 
-`TaskEventDispatcher.handle_event` validates only `chat_id` and `message_id`, then executes:
+**VERIFIED FACT.** `enforce_incoming` has a zero-I/O prefilter: an outgoing
+message returns immediately, and a non-private/contradictory event is rejected
+before configuration is loaded (`backend/bot/handlers/private_message.py:453-468`).
+For an eligible incoming private message it awaits
+`private_message_service.ensure_loaded_async()` (line 468), a single-flight
+cached load with a bounded five-second retry after failure
+(`backend/services/private_message_service.py:884-900`), and then makes a local
+decision. Once the configuration is loaded, this gate contributes **0**
+PostgREST requests per message.
+
+Its entity resolution is a Telegram RPC, not PostgREST, and is outside this
+investigation's target.
+
+### 2.3 `TaskEventDispatcher`: one authoritative event-task read per message
+
+**VERIFIED FACT — the query runs before any existence check.**
+
+`handle_event` validates only `chat_id` (non-zero `int`) and `message_id`
+(positive `int`), then executes (`backend/ai/task_event_dispatcher.py:143-163`):
 
 ```python
 tasks = await self.repository.list_event_tasks(
@@ -90,9 +135,8 @@ tasks = await self.repository.list_event_tasks(
 )
 ```
 
-at `backend/ai/task_event_dispatcher.py:151-163`. There is no cache, no “does the owner have event tasks?” flag, and no short-circuit for messages that cannot match an event schedule. Even when `tasks` is empty, the HTTP request has already happened.
-
-The repository query is:
+`MAX_EVENT_TASKS_PER_MESSAGE = 20`. The repository query is
+(`backend/ai/database/task_repository.py:1280-1283`):
 
 ```python
 self._client.table("ai_tasks") \
@@ -105,23 +149,39 @@ self._client.table("ai_tasks") \
     .execute()
 ```
 
-at `backend/ai/database/task_repository.py:1280-1282`. The result is normally empty, but the request is still one PostgREST `GET`.
+There is no cache, no short-circuit for “no event tasks”, and no direction
+pre-filter. The result is usually empty, but the HTTP request has already
+happened.
 
-**VERIFIED FACT — the test suite treats this as a deliberate one-query-per-event design.**
+**VERIFIED FACT — outgoing messages take the same path.** The handler is
+registered with `events.NewMessage()` (no direction filter), and `out` is part
+of the trigger context, so event tasks may legitimately trigger on outgoing
+messages (`direction: outgoing` or `any`, `backend/ai/task_trigger.py:260-265`).
+The query therefore runs for messages in both directions.
 
-`tests/test_external_call_efficiency.py:298-315` is titled “the per-event task query is bounded (documented, unchanged)” and asserts:
+**VERIFIED FACT — a matched event costs more, but matching is rare.**
 
-```python
-assert repo.event_queries == 2, "one authoritative query per event, never more"
-```
+When a trigger matches, `_dispatch` calls `create_occurrence`
+(`backend/ai/task_event_dispatcher.py:210`), which re-reads the task
+(`get_task`), checks the deterministic occurrence key (`get_occurrence`), and
+inserts (`backend/ai/database/task_repository.py:1343-1376`) — three requests —
+then `_execute_one` claims through a read plus a CAS update
+(`task_event_dispatcher.py:126`; `task_repository.py:1431-1442`). These are
+correctness-preserving CAS paths, not the steady-state volume source. The
+per-message **read** is the target.
 
-after two `handle_event` calls. The behavior is therefore intentional and documented, not an accidental loop. The missing consideration is the **wire cost of the request**, which the test does not measure.
+**VERIFIED FACT — the current one-query-per-event behaviour is explicitly
+tested.** `tests/test_external_call_efficiency.py:300-315` is titled “the
+per-event task query is bounded (documented, unchanged)” and asserts
+`repo.event_queries == 2` after two events, with the comment “one authoritative
+query per event, never more”. Any future implementation must either preserve
+this invariant at the repository boundary or update that test deliberately.
 
-### 2.2 Owner messages add a second query
+### 2.4 `TaskAnswerResolver`: the query precedes the reply check
 
-**VERIFIED FACT — the answer resolver queries even when there is no reply to correlate.**
-
-`TaskAnswerResolver.handle_event` checks `chat_id` and `sender_id == owner_id`, then immediately calls:
+**VERIFIED FACT.** `handle_event` validates `chat_id`, then requires
+`sender_id == self.owner_id` (`backend/ai/task_answers.py:98-112`), then
+immediately executes (`:116-118`):
 
 ```python
 parked = await self.repository.list_waiting_answer_occurrences(
@@ -129,7 +189,7 @@ parked = await self.repository.list_waiting_answer_occurrences(
 )
 ```
 
-at `backend/ai/task_answers.py:98-118`. It does **not** check `reply_to_message_id` before the query. A `None` reply is rejected later, after the database round trip. The query is:
+The repository query is (`backend/ai/database/task_repository.py:1419-1429`):
 
 ```python
 self._client.table("ai_task_occurrences") \
@@ -141,514 +201,652 @@ self._client.table("ai_task_occurrences") \
     .execute()
 ```
 
-at `backend/ai/database/task_repository.py:1419-1422`.
+`reply_to_message_id` is read from the event, but it is only used **after** the
+query, inside the correlation proof. A non-reply message therefore pays a full
+database round trip to learn that it cannot be an answer.
 
-Thus, for a normal incoming message from someone else: **one** PostgREST call. For an owner-authored message: **two** (unless the private-message gate rejects it first).
+**VERIFIED FACT — the correlation proof is exact and already fail-closed.**
+`pending_question_correlation_error` requires a real integer
+`reply_to_message_id` that equals the stored question's message id, the same
+chat id, and the same owner (`backend/ai/task_contract.py:1282-1308`). A `None`,
+boolean, non-integer or different target returns `answer_not_correlated`.
 
-### 2.3 Quantification
+**VERIFIED FACT — that particular refusal is deliberately not logged.**
+`handle_event` only logs correlation refusals other than `answer_not_correlated`
+(`backend/ai/task_answers.py:126-133`). Skipping the query for a message with no
+reply target therefore changes neither the result nor the logs.
 
-**VERIFIED FACT — the supplied rate is 7.7–8.7 operations/second.**
+**VERIFIED FACT — consumption remains a single CAS.** `resume_waiting_for_answer`
+moves only a still-parked row (`waiting_answer → retry_pending`), and the
+scheduler resumes it (`backend/ai/database/task_repository.py:1489-1519`). One
+message consumes at most one occurrence (`MAX_RESUMES_PER_MESSAGE = 1`).
 
-| Observation | Arithmetic |
+### 2.5 Anti-Edit / Anti-Delete: exact enabled-state mechanism and request count
+
+**VERIFIED FACT — the enabled state is a persisted, per-owner configuration
+document, cached in memory.**
+
+- The default is `enabled: False` (`default_state()` in
+  `backend/services/anti_edit_delete_service.py`).
+- The handler is registered unconditionally (`backend/bot/handlers/anti_edit_delete.py:495`),
+  preloads the configuration in the background (`:508`), and on each message
+  awaits `ensure_loaded_async()` (`:518`) then returns if `not is_enabled()`
+  (`:519`).
+- `ensure_loaded_async()` is a single-flight cache: one read per process
+  (dedicated `aed_config` row, or the legacy `bot_settings` document), a failed
+  read leaves the feature failing closed, and retries are bounded to one per
+  five seconds (`backend/services/anti_edit_delete_service.py:340-361`).
+- Panel changes write the new state into the same cache and reload explicitly
+  (`reload_async`, `:365-368`; `backend/bot/handlers/anti_edit_delete.py:400-412`).
+- A duplicate delivery is rejected by the in-memory `already_handled` registry
+  (900-second TTL, 1024 entries) **before** any archive read
+  (`anti_edit_delete_service.py:1052`).
+
+**VERIFIED FACT — while disabled, this path costs zero PostgREST requests per
+message** after the one-time configuration load.
+
+**VERIFIED FACT — while enabled, an eligible private message costs 3 requests
+in dedicated-table mode and 9 in legacy shard mode.**
+
+The handler accepts only a confirmed human private chat, in both directions:
+a positive `chat_id` that is not Saved Messages, not via a bot, and whose
+resolved Telegram `User` has `bot == False`
+(`anti_edit_delete_service.py:444-475`, `_is_private_chat` at `:1675-1678`).
+For each eligible `NewMessage` it calls `record_message`, which:
+
+1. calls `load_rows_async(force=True)` — one full archive read
+   (`anti_edit_delete_service.py:1081`, implementation `:925-956`);
+2. inserts the new row and calls `_save_rows` (`:1102`, `:959-971`).
+
+In dedicated mode the save is `aed_save_entries`, which performs an **upsert of
+the complete bounded row set** and a **delete of owner rows not in that set**
+(`backend/db/client.py:3221-3245`) — two more requests, **3 total**.
+
+In legacy mode the load is one `bot_settings` shard read
+(`backend/db/client.py:2906-2931`), and the save performs a
+`select` + `update`/`insert` for **each of four shards**
+(`backend/db/client.py:2957-2979`; `SHARD_COUNT = 4`) — **9 total**.
+
+Edits (`MessageEdited`) and deletions (`MessageDeleted`) use the same
+load-and-replace pattern, so the cost is per archived event, not only per new
+message (`anti_edit_delete_service.py:1145-1190` and the deletion path below).
+
+**VERIFIED FACT — the retention worker is the reason the forced read is
+currently load-bearing.** `cleanup_expired` deletes expired rows directly
+through `aed_delete_entries` (`anti_edit_delete_service.py:1460-1512`,
+`:1510`) without updating the service's `_rows` cache. Removing `force=True`
+without invalidating that cache could re-upsert an expired row on the next
+capture.
+
+**VERIFIED FACT — the feature is not silently disabled by default in code, but
+its production state is UNKNOWN.** Only the owner's persisted configuration can
+enable it. No production configuration, log or archive size was available.
+
+**Materiality:** when enabled, 3 requests per eligible private message exceeds
+the task-event path's 1–2. When disabled, it contributes nothing. This
+investigation therefore treats it as a conditional source to measure, not as
+the default explanation.
+
+### 2.6 Steady-state request count per message
+
+**VERIFIED FACT (steady state; configuration already loaded; no event trigger
+matches; no parked question; AED disabled):**
+
+| Event | Private-message gate | Answer query | Event query | **PostgREST total** |
+|---|---|---:|---:|---:|
+| Incoming group / channel | 0 | 0 | 1 | **1** |
+| Incoming private human | 0 | 0 | 1 | **1** |
+| Outgoing (owner-authored), non-reply | 0 | 1 | 1 | **2** |
+| Outgoing (owner-authored), reply | 0 | 1 | 1 | **2** |
+| Any direction, AED enabled, eligible private human | 0 | as above | as above | **+3** (dedicated) / **+9** (legacy) |
+
+A database failure in either task read is logged and degrades to the in-memory
+fallback; it does not retry the HTTP request (`task_repository.py:1279-1283`,
+`:1419-1429`; `_run` at `:1179-1188`). There is no per-message retry
+amplification.
+
+---
+
+## 3. When event tasks are absent, inactive or unchanged
+
+**VERIFIED FACT — absent.** An event task exists only if the owner created one
+through the AI task-creation tool, the Taskloom wizard or the task handler; all
+of them persist through `TaskCreationService.create` →
+`repository.create_task` (`backend/ai/task_creation.py:585`;
+`backend/ai/tools/task.py:577`; `backend/bot/handlers/taskloom.py:1197`).
+There is no default event task and no seed data. For an owner who never created
+one, every message still performs the query.
+
+**VERIFIED FACT — inactive.** The query returns only `status = 'active'` and
+`schedule_type = 'event'`. Paused, completed, failed, expired and deleted tasks
+are excluded. Pausing or deleting the last event task therefore turns the
+result empty without changing the request cost.
+
+**VERIFIED FACT — unchanged.** A task definition changes only through an
+explicit mutation (section 4.2). Between mutations, every message re-reads the
+same rows and gets the same result.
+
+**VERIFIED FACT — even with active event tasks, most messages do not match.**
+A validated trigger must carry at least one condition
+(`backend/ai/task_trigger.py:95-108`), but conditions can be chat-, sender-,
+direction-, media-, reply- or mention-based. There is no local pre-check that
+can prove “this message cannot match any trigger” without reading the triggers,
+so the read is the only source of that knowledge.
+
+**INFERENCE.** The read is therefore a “does anything exist, and what does it
+say?” check that is repeated for every message even though its answer changes
+only when the owner edits task state. That is exactly the shape a bounded cache
+is meant to absorb.
+
+---
+
+## 4. Existing persistence, lifecycle and invalidation architecture
+
+### 4.1 One repository, one process
+
+**VERIFIED FACT.** `RepositoryManager` builds exactly one task repository
+(`SupabaseTaskRepository` when Supabase is configured, otherwise
+`InMemoryTaskRepository`) (`backend/ai/database/manager.py:64-90`).
+`get_task_repository()` returns `get_repository_manager().task`
+(`backend/ai/database/task_repository.py:1876-1886`). The scheduler, dispatcher,
+answer resolver, task services, handlers and AI tools all obtain that same
+instance (`backend/runtime/supervisor.py:510-568`;
+`backend/bot/handlers/taskloom.py:91`; `backend/bot/handlers/tasks.py:37`;
+`backend/bot/handlers/todo.py:59`; `backend/ai/tools/task_management_tools.py:89`).
+The process is a single asyncio runtime (`AGENTS.md` §1/§4). There is no second
+writer in the repository, and restart is the only cache-cold event.
+
+### 4.2 Complete `ai_tasks` write surface
+
+**VERIFIED FACT — every write is one of three repository methods:**
+
+| Repository method | Purpose | Entry points |
+|---|---|---|
+| `create_task` (`task_repository.py:1205`) | insert | `TaskCreationService.create` (`task_creation.py:585`) — AI task tool, Taskloom wizard, tasks handler, todo creation, History wizard |
+| `update_task` (`:1284`) | CAS update | `TaskManagementService.set_status` (pause/resume/complete/fail/expire/reopen), `update_definition` (`task_management.py:742-800`; label, schedule type, schedule, timezone, actions, AI instruction, notification destination, `next_run_at`), `edit_todo_title`; scheduler `advance_next_run` (`:1300`); `transition_task` (`:1301`) |
+| `delete_task` (`:1306`) | physical delete + occurrence cleanup | `TaskManagementService.delete`; History creation compensation |
+
+`advance_next_run` and `transition_task` delegate to `update_task`; there is no
+other `UPDATE`/`INSERT`/`DELETE` against `ai_tasks` anywhere in `backend/`
+(verified by grep). `discard_unstarted_occurrences` touches only occurrences.
+`create_history_schedule` writes a different table.
+
+**VERIFIED FACT — activation and schedule-type changes are updates.** Resume is
+`set_status(..., "active")`; schedule-type changes are `update_definition`, whose
+`updates` include `schedule_type`, `schedule`, `timezone`, `actions` and
+`ai_instruction` in one CAS write (`backend/ai/task_management.py:768-800`).
+Both end at `update_task`, so one invalidation hook covers them.
+
+`set_status` is the single lifecycle writer (pause / resume / complete / fail /
+expire / reopen), and it also clears or recomputes `next_run_at` in the same CAS
+write (`backend/ai/task_management.py:649-731`).
+
+### 4.3 Occurrence writes relevant to waiting answers
+
+**VERIFIED FACT.** A question is parked by `transition_occurrence(...,
+WAITING_ANSWER_STATUS, ...)` from `TaskExecutionCoordinator`
+(`backend/ai/task_execution.py:1490-1495`). It is consumed by
+`resume_waiting_for_answer` (`backend/ai/database/task_repository.py:1489`),
+called only from `TaskAnswerResolver._consume`
+(`backend/ai/task_answers.py:234`). Both are methods of the same shared
+repository instance.
+
+### 4.4 Degradation and recovery
+
+**VERIFIED FACT.** A failed durable operation marks the repository degraded and
+routes subsequent calls to `InMemoryTaskRepository`
+(`_mark_fallback`/`_degrade`, `backend/ai/database/task_repository.py:997-1128`);
+the next successful durable call clears it (`_mark_supabase_ok`, `:981-993`).
+A cache must not serve a durable snapshot while the repository is serving the
+fallback store, and vice versa.
+
+### 4.5 Existing cache patterns that can be reused
+
+**VERIFIED FACT — three in-repo precedents, no new architecture needed:**
+
+| Pattern | Location | Shape |
+|---|---|---|
+| TTL snapshot + explicit invalidate | `backend/bot/handlers/ai_unified.py:57-73`, `:259-292` | `_trigger_cache` with `_CACHE_TTL = 30.0`; `invalidate_config_cache()` after an interactive settings change |
+| Single-flight load + bounded failure retry | `backend/services/anti_edit_delete_service.py:340-368`; `backend/services/private_message_service.py:884-916` | `ensure_loaded_async()` / `reload_async()`; `_LOAD_RETRY_SECONDS = 5.0` |
+| Bounded in-memory idempotency registry | `backend/services/anti_edit_delete_service.py:143-145` | 900-second TTL, 1024 entries |
+
+The codebase already accepts a short-lived cached snapshot for configuration
+that changes rarely, with an explicit invalidation call on the mutation path.
+No task-state cache exists today.
+
+### 4.6 Runtime lifecycle
+
+**VERIFIED FACT.** Caches are module/repository state in the bot process. They
+are empty on every restart, which is a safe cold state (the first message
+queries). There is no cross-process invalidation mechanism anywhere in this
+repository, and none is proposed.
+
+---
+
+## 5. Prior findings retained, corrected or still unknown
+
+**Retained VERIFIED FACTS (still true at `89d6d2b`):**
+
+- PostgREST is pinned to HTTP/1.1, so repeated authentication headers are not
+  HPACK-compressed (`backend/db/transport.py:1-27`, `:71-84`, `:100-124`).
+- The attribution counter measures request **bodies** only: a bodyless `GET`
+  is recorded as an exact zero-byte operation, and headers, TLS, TCP/IP and
+  MTProto framing are outside it (`backend/observability/egress_attribution.py:1-35`,
+  `:234-238`, `:748-767`). `unmeasured_operations = 0` therefore does **not**
+  mean every outbound byte was measured.
+- These two task reads have no retry loop (`task_repository.py:1179-1188`).
+- The periodic baseline is small relative to per-message traffic: the task
+  scheduler wakes at most every 60 seconds and performs a handful of reads
+  (`backend/ai/task_scheduler.py:23`, `:448-466`; queries at
+  `task_repository.py:1256-1267`, `:1409-1417`); the dashboard polls a few
+  endpoints; `/api/db/stats` is **not** a PostgREST N+1 because session and
+  message repositories are in-memory even with Supabase
+  (`backend/ai/database/manager.py:64-68`).
+- The reported Render source split was NAT ≈ 99.8% / HTTP ≈ 0.2%, and the
+  source diagnostic does not zero-fill missing hours. That observation is
+  carried forward unchanged.
+
+**Corrected — the previous report's hard-limit verdict is obsolete.** The prior
+report concluded that there was no independent 100%-of-effective hard cap. That
+is no longer true: current `main` defines
+`MONTHLY_HARD_LIMIT_BYTES = MONTHLY_TARGET_BYTES` (4,000,000,000)
+(`backend/services/outbound_bandwidth_service.py:65`) and an independent
+`_assert_monthly_hard_limit` (`:572-620`) that runs before the staged policy in
+both the async and sync action paths (`:934`, `:956`). The 4 GB stop now exists
+for governed non-text payloads. It still does **not** govern PostgREST reads,
+Telegram RPCs or any traffic that never calls the governor; the request-volume
+work in this report is therefore orthogonal and remains necessary.
+
+**Still UNKNOWN:**
+
+- Production messages per minute, the owner-authored fraction and the reply
+  fraction.
+- Whether Anti-Edit / Anti-Delete is enabled and how large its archive is.
+- The deployed commit on Render (the local HEAD is verified, the running build
+  is not).
+- Actual per-request header size and the true PostgREST share of NAT.
+- Whether two service instances ever overlap during a deploy (the only
+  plausible external-writer window for a write-through cache).
+
+---
+
+## 6. Ranked optimization candidates
+
+Ranking criteria, in order: expected reduction in request count, safety and
+correctness risk, implementation complexity, preservation of user-visible
+functionality.
+
+### C1 — Reply-target short-circuit in `TaskAnswerResolver` (rank 1)
+
+**Current pattern.** Every owner-authored message with a valid `chat_id`
+executes `list_waiting_answer_occurrences` before checking
+`reply_to_message_id` (section 2.4). A non-reply pays one request for a
+guaranteed `False`.
+
+**Proposed change.** After the existing chat-id and owner checks, return
+`False` unless `reply_to_message_id` is an `int`, not a `bool`, and positive;
+only then query. No other line changes.
+
+**Why it is safe (VERIFIED).** The correlation proof requires an exact integer
+match against the stored question message id (`task_contract.py:1302-1307`).
+Any other value produces `answer_not_correlated`; that refusal is explicitly
+not logged (`task_answers.py:126-133`); no state is mutated before `_consume`;
+and `_consume` is reached only after a successful correlation. Therefore the
+skipped case and the queried case have identical observable behaviour.
+
+**Invalidation / consistency.** None required. The short-circuit does not cache
+anything and cannot serve stale data.
+
+**Failure modes.** None identified. A legitimate answer is a reply to the
+question message by contract, so it always carries a reply target. A forum
+topic header that names a non-question id behaves exactly as today (it is
+rejected by correlation either way).
+
+**Measurement.** Count `supabase_rest` operations before/after and compare with
+the owner non-reply message count. A focused test with a counting fake should
+assert zero repository calls for a non-reply and one for a reply.
+
+**Expected reduction (INFERENCE).** `O·(1 − R)·M` requests per window. For
+`O = 0.5`, `R = 0.3` that is `0.35·M`; for `O = 1`, `R = 0.5` it is `0.5·M`.
+This is the only candidate with no new state.
+
+### C2 — Negative event-task cache with write-through invalidation (rank 2)
+
+**Current pattern.** One `list_event_tasks` `GET` per message, including
+outgoing messages, whether or not any event task exists or is active
+(section 2.3).
+
+**Proposed change.** In `SupabaseTaskRepository`, remember a per-owner
+“no active event task as of this instant” deadline. While it is valid and the
+repository is not degraded, `list_event_tasks` returns `[]` without HTTP. On a
+real query that returns rows, cache nothing. Invalidate the entry on every
+`create_task`, `update_task`, `delete_task`, and on fallback transitions.
+
+**Why negative-only.** It never serves a task **definition** from cache, so it
+cannot execute a stale action snapshot, a stale version, a paused task or a
+deleted task. The worst case is that an event task created by a process other
+than this one is not seen until the TTL expires. That is a delayed first
+trigger, not a wrong execution.
+
+**Invalidation requirements (VERIFIED surface).**
+
+| Trigger | Hook |
 |---|---|
-| 2,300 operations / 5 min | 460/min = 7.67/s |
-| 2,600 operations / 5 min | 520/min = 8.67/s |
-| Sustained per day | 662,400–748,800 requests |
-| Sustained per 30 days | 19.9–22.5 million requests |
+| Task created (AI tool, wizard, handler, todo, History) | `create_task` |
+| Paused / resumed / completed / failed / expired / reopened | `update_task` via `set_status` |
+| Definition or schedule-type edited | `update_task` via `update_definition` |
+| Todo renamed | `update_task` via `edit_todo_title` |
+| Scheduler advanced a boundary | `update_task` via `advance_next_run` |
+| Task deleted / History compensation | `delete_task` |
+| Durable → fallback or fallback → durable | `_mark_fallback` / store transition |
+| Process restart | cache is empty; first message queries |
+| External writer / another instance | bounded TTL |
 
-**INFERENCE — the task-event path is the only unconditional steady source large enough to explain the count.**
+A TTL in the range of the existing 30-second `ai_config` cache is the natural
+choice; it is a design parameter, not a measured production value. A cold or
+invalidated cache must always query.
 
-Let `M` be messages per five minutes and `O` the fraction that are owner-authored (each adding the waiting-answer query). Then:
+**Failure modes.** (a) A future write path that bypasses `create_task` /
+`update_task` / `delete_task` would not invalidate — mitigated by the TTL and
+by keeping the hook in the repository rather than in each caller. (b) An
+external writer (manual SQL, a second instance) is delayed by at most the TTL.
+(c) Serving the cache while the repository is degraded would hide fallback
+tasks — mitigated by bypassing the cache whenever fallback is active and
+clearing it on transition.
 
-```text
-Q = M × (1 + O)
-```
+**Measurement.** The `[RENDER_EGRESS]` summary already reports
+`operation_count` per category. Compare `supabase_rest` operations per five
+minutes against the Telegram message count before/after, with no other change
+in the same window.
 
-For `Q = 2,300–2,600` (assuming the observed count is task-event traffic; Anti-Edit can add more):
+**Expected reduction (INFERENCE).** Up to `M` requests per window (one per
+message) while the owner has no active event task, plus one query per task
+mutation. Zero while active event tasks exist. In the common single-owner
+deployment with no event automation, this removes the entire unconditional
+per-message read.
 
-| Owner-authored share `O` | Implied messages / 5 min | Implied messages / s |
-|---:|---:|---:|
-| 0% | 2,300–2,600 | 7.7–8.7 |
-| 25% | 1,840–2,080 | 6.1–6.9 |
-| 50% | 1,533–1,733 | 5.1–5.8 |
-| 100% | 1,150–1,300 | 3.8–4.3 |
+**Implementation note.** Placing the cache in the repository, not the
+dispatcher, preserves the existing dispatcher contract and keeps
+`tests/test_external_call_efficiency.py:300-315` valid (its fake repository has
+no cache, and the dispatcher still performs one logical repository query per
+event). The dispatcher remains unchanged.
 
-This is a derived range, not a measured message rate. The production message rate and owner share were not supplied.
+### C3 — Positive event-task snapshot cache (rank 3, conditional)
 
-**VERIFIED FACT — the periodic background baseline is far too small.**
+**Current pattern.** Same query as C2, but with a non-empty result.
 
-| Source | Queries per five minutes | Evidence |
-|---|---:|---|
-| Task scheduler idle | ~15 | 3 queries per wake at a 60 s ceiling: `list_due_retry_occurrences`, `list_due_tasks`, `next_run_hint` (`backend/ai/task_scheduler.py:21-23`, `443-447`, `452-475`; repository queries at `task_repository.py:1258`, `1263`, `1411`) |
-| Dashboard polling (one open tab) | 40 | 4 queries per 30 s: `api.saves` performs 2 (`backend/db/client.py:454-472`), `api.bio` 1, `api.logs` 1 (`src/App.tsx:62-85`) |
-| Governor policy refresh | ~2 (one `panel_settings` read + one Render API request per 5 min cache) | `backend/services/outbound_bandwidth_service.py:428-436`, `550-616` |
-| Heartbeat/attribution | ~1 | `backend/runtime/heartbeat.py:181-203` |
-| AI trigger config | at most 1 per 30 s on an AI-triggered message | `backend/bot/handlers/ai_unified.py:61-62`, `263-268` |
+**Proposed change.** Cache the returned task records per owner with
+write-through invalidation and a TTL. This removes the request even when event
+tasks exist.
 
-Even adding all of these, the non-message baseline is on the order of **50–60 operations per five minutes**, roughly **2–3%** of the observed window. It cannot produce 2,300–2,600 by itself.
+**Why it ranks below C2.** It can serve a stale definition: the dispatcher uses
+the cached `version` and `actions` to create an occurrence snapshot
+(`task_event_dispatcher.py:205-217`), so a missed invalidation can execute an
+old action set, and a paused or deleted task can still fire until the TTL
+expires. The exposure is bounded but real, and the benefit over C2 exists only
+for owners who actually use event automation.
 
-### 2.4 Conditional per-message writer: Anti-Edit / Anti-Delete
+**Required safeguards if pursued.** Cache only successful durable reads; never
+cache while degraded; copy records rather than sharing mutable objects;
+invalidate on the exact write surface in section 4.2; keep the TTL; and add
+tests for each mutation path. Do not implement this before C1 and C2 are
+measured.
 
-**VERIFIED FACT — the Anti-Edit / Anti-Delete handler can add multiple PostgREST calls per eligible private message.**
+### C4 — Waiting-answer cache or correlation index (rank 4, not recommended)
 
-The handler is registered on `events.NewMessage()` (`backend/bot/handlers/anti_edit_delete.py:512-530`). It awaits `service.ensure_loaded_async()`, returns immediately if the feature is disabled, and otherwise resolves the peer identity and calls `service.record_message`. `record_message` then:
+**Options considered.**
 
-1. calls `load_rows_async(force=True)`, which reads the archive from the dedicated `aed_archive_entries` table or the legacy `bot_settings` shards (`backend/services/anti_edit_delete_service.py:925-956`);
-2. builds the row and calls `_save_rows(rows)` (`:1050-1105`);
-3. in dedicated mode, `_save_aed_entries_sync` performs an `upsert` of the complete bounded row set and a delete of rows no longer present (`backend/db/client.py:3221-3248`);
-4. in legacy mode, `_aed_save_shards_sync` performs a `select` and an `update`/`insert` for each of four shards (`backend/db/client.py:2957-2980`).
+1. A TTL negative cache of “no parked questions”, invalidated on the park write
+   and on resume.
+2. An in-memory `(chat_id, question_message_id) → (task_id, occurrence_key)`
+   index, hydrated from the database on first use and updated when a question
+   is parked.
 
-That is approximately **3 requests** per eligible private message in dedicated mode (one load, one upsert, one delete), or **9 requests** in legacy mode (one load plus four select/write pairs). The archive is bounded, but the write payload is the whole bounded row set, not one row.
+**Why not recommended.** After C1, the only remaining owner-message queries are
+replies, so the incremental benefit is small. More importantly, every variant
+has the same unacceptable failure mode: a cache or index that is cold, stale or
+unaware of a park write makes the resolver return `False` for a valid answer,
+and the question silently stays parked forever. That is precisely the failure
+the task forbids. The existing design is deliberately durable and
+database-authoritative (`task_answers.py` module doc), and a reply to an
+already-answered checkpoint must match no parked row.
 
-**UNKNOWN — whether the feature was enabled and populated in production.**
+**If it is ever revisited, the minimum contract is:** a cold cache always
+queries; the cache is hydrated before its first use after restart; every park
+(`transition_occurrence` to `waiting_answer`) registers the target; every
+successful resume removes it; a cache miss may only add a query, never suppress
+one; and the TTL is short. Even then, it should be measured against C1 first,
+because C1 already removes the non-reply majority at zero risk.
 
-No configuration value was supplied. The 7–9 KB measured request-body rate is evidence against a large active archive, because an active archive would write the whole row set on every eligible message. A disabled feature, an empty archive, or a small archive could remain compatible with 7–9 KB. In the small-archive case, its 3–9 requests per eligible private message could dominate the observed count while still producing little body traffic. This path must be ruled in or out from configuration/feature state before attributing the entire PostgREST count to task events.
+### C5 — Anti-Edit per-capture read elimination and conditional prune (rank 5, conditional)
 
-### 2.5 Retries, concurrency, and duplication
+**Current pattern.** When enabled: one forced archive read + one full-set
+upsert + one prune delete per eligible private message in dedicated mode
+(3 requests); one shard read + four select/write pairs in legacy mode (9).
 
-**VERIFIED FACT — the per-message read path has no request retry.**
+**Proposed change (without disabling the feature).**
 
-`TaskRepository._run` dispatches one synchronous call through `run_sync_db` and returns or raises (`backend/ai/database/task_repository.py:1179-1188`; `backend/db/client.py:223-243`). There is no loop around `list_event_tasks` or `list_waiting_answer_occurrences`. The governor’s `_MAX_CONFIRM_ATTEMPTS = 3` applies only to a state write/confirm, not to these reads (`outbound_bandwidth_service.py:137`, `769-840`).
+1. Use the archive cache that `_save_rows` already maintains instead of
+   `force=True`; the lock in `record_message` serialises in-process writers.
+2. Skip the prune `DELETE` when the row set did not shrink.
+3. Make the retention worker invalidate the service cache after its direct
+   `aed_delete_entries` sweep.
 
-**INFERENCE — the count is not amplified by retries in normal operation.**
+**Result.** 3 → 1 request per capture in the common no-prune case (and 3 → 2
+when a version is trimmed); legacy 9 → 2. The archive remains correct because
+every in-process mutation still updates the cache through `_save_rows`.
 
-A transient Supabase failure would produce one failed request and a fallback, not an automatic retry storm. A reconnect replay of Telegram updates is a possible duplicate source, but no deduplication or replay measurement exists in this path; its size is **UNKNOWN**.
+**Risks.** The forced read currently protects against exactly one thing: the
+retention worker deleting rows behind the cache (`cleanup_expired`,
+`anti_edit_delete_service.py:1510`). Without the invalidation in step 3, an
+expired row could be resurrected by the next capture. This is a user-visible
+archive-correctness risk, which is why the candidate ranks below the task-path
+changes and why it is conditional on the feature actually being enabled in
+production.
 
-**VERIFIED FACT — each event is handled independently; there is no request coalescing.**
+**Measurement.** Count `supabase_rest` operations while the feature is enabled
+and compare with eligible private messages. Production enabled state is
+currently UNKNOWN.
 
-Two messages arriving close together produce two `list_event_tasks` calls. There is no per-chat debounce, no batch endpoint, and no shared future. The bounded DB executor controls concurrency but does not deduplicate work (`backend/db/client.py:223-243`).
+### C6 — Remove the redundant task read in `create_occurrence` (rank 6, micro)
 
-### 2.6 Correction: `/api/db/stats` is not a PostgREST N+1
+`create_occurrence` re-reads the task (`get_task`) even though the dispatcher
+already holds an owner-scoped active task read moments earlier
+(`task_repository.py:1343-1348`). Passing the known task through, or accepting
+its id/version as a validated argument, would remove one request **per matched
+event**. Matching is rare, the change touches a correctness-sensitive CAS path,
+and it does not affect the per-message cost. Not worth doing in isolation.
 
-**VERIFIED FACT — the previously suspected `/api/db/stats` N+1 does not issue one PostgREST request per session.**
+### C7 — Narrow the `SELECT *` payloads (rank 7, payload-only)
 
-`backend/observability/db_stats.py:32-43` does loop over up to 10,000 sessions and calls `mgr.message.count(session_id)` once per session. However, `RepositoryManager` constructs:
+Both per-message queries select every column. `list_waiting_answer_occurrences`
+returns up to 20 full occurrence rows, including `action_snapshot` and
+metadata, on every owner message while a question is parked. That can be a
+material **payload** even though it is one request.
 
-```python
-self._session = InMemorySessionRepository()
-self._message = InMemoryMessageRepository()
-```
+A projection is not a drop-in change: `_task_from_row` requires label, timezone,
+notification destination, schedule and actions, and `_occurrence_from_row`
+validates the full row. A lighter record type would be needed. This does not
+reduce request count and should follow the request-count work; it is recorded
+as a measurement follow-up, not a recommended first change.
 
-unconditionally, even when Supabase is available (`backend/ai/database/manager.py:64-68`). Only the task repository, memory repository, usage repository, and provider-stats repository are Supabase-backed. The session/message loop is therefore an **in-memory loop**, not a PostgREST fan-out.
+### Non-candidates (verified as already fine)
 
-The endpoint still makes a small number of Supabase calls for memory/provider counts, but it is not a credible source of 2,300–2,600 PostgREST operations. This correction matters because the endpoint is unauthenticated and easy to misidentify as the cause.
-
-### 2.7 Request count versus measured bytes
-
-**VERIFIED FACT — measured body bytes are tiny compared with the Render total.**
-
-The supplied attribution window reports `7–9 KB` of `exact_payload_bytes` per five minutes. If that body rate were sustained for a month, it would be only:
-
-```text
-7–9 KB / 5 min × 288 windows/day × 30 days ≈ 60–78 MB/month
-```
-
-That is roughly **1.1–1.4%** of 5.56 GB even under an unrealistic sustained assumption. Body bytes alone cannot explain the overage.
-
-**VERIFIED FACT — the body-only counter cannot see the bytes that a `GET` actually sends.**
-
-A PostgREST `GET` has no request body. `_body_size` returns `0` when neither `Content-Length` nor `Transfer-Encoding` is present (`egress_attribution.py:748-765`), and `record_exact` records that zero plus one operation (`egress_attribution.py:234-238`). The request line and every header are excluded. The module doc says so explicitly:
-
-> “an `httpx` event hook reading the request's `Content-Length` … excludes TCP/IP, TLS and HTTP headers.”
-
-The same doc says the sum is “not expected to equal” Render (`egress_attribution.py:1-35`).
-
-**INFERENCE — a 2,400-per-five-minute stream of bodyless `GET`s can be GB-scale while measuring 7–9 KB of body.**
-
-The request overhead per call is the only necessary explanation. At the observed rate, the monthly total corresponds to roughly **250–280 bytes per request** if the rate were sustained 24/7. If the real header block is 500 bytes, the same rate would produce about **10–11 GB/month**, so the actual rate must have been lower on average or limited to active hours. The exact per-request size is **UNKNOWN / NOT MEASURABLE** from the current counter.
-
-The HTTP/1.1 pin makes this more consequential, not less: unlike HTTP/2, HTTP/1.1 has no HPACK compression of repeated headers. The Supabase client passes the deployment key into the client (`backend/db/transport.py:108-124`), so each request carries its own authentication headers. Header length is deployment-specific and was not inspected.
+- **Private-message gate:** cached configuration, zero-I/O prefilter
+  (section 2.2).
+- **Scheduler / dashboard / heartbeat baseline:** small, bounded and not
+  per-message (section 5).
+- **Retry amplification:** none on these read paths (section 2.6).
+- **Disabling Anti-Edit / Anti-Delete:** explicitly rejected. When disabled it
+  already costs nothing; when enabled its state is cached and its cost is
+  addressed by C5, not by removing the capability.
 
 ---
 
-## 3. Telegram / Telethon traffic investigation
+## 7. Recommendation
 
-### 3.1 The per-message handler does not make a Telegram RPC
+**Implement C1 first, then C2.** Both are small changes in existing files, add
+no new scheduler, executor, runtime, update loop or resource-management
+architecture, and leave every task feature intact.
 
-**VERIFIED FACT — the task-event handler itself does not make a Telegram RPC.**
+1. **C1** is provably behaviour-preserving and needs no invalidation. It removes
+   one request from every owner-authored non-reply message.
+2. **C2** removes the unconditional event-task read in the common state where no
+   active event task exists. Keeping it negative-only means no task definition
+   is ever served stale; the only residual risk is a TTL-bounded delay for a
+   task created by something other than this process.
 
-`task_events.py:56-97` receives the update from Telethon and performs database work. It does not call `send_message`, `get_messages`, `get_entity`, or `get_me`. The private-message gate it calls first may resolve an entity for a private chat (`backend/bot/handlers/private_message.py:431-475`), but the task-event path itself is database work. The observed 2,300–2,600 PostgREST operations are therefore **not** Telegram RPC operations; they are database requests caused by Telegram events.
+**Do not** cache waiting-answer occurrences (C4) and **do not** cache positive
+event-task rows (C3) until C1/C2 are measured and the invalidation tests exist.
+**Do not** change Anti-Edit unless production shows it enabled (C5).
 
-This distinction is central: the message rate can drive PostgREST egress without a corresponding per-message Telegram upload.
+**Expected combined reduction (INFERENCE, not measured):**
 
-### 3.2 Telegram RPC categories and repeated patterns
+Let `M` = messages per window, `O` = owner-authored fraction, `R` = reply
+fraction among owner messages. Task-path requests:
 
-**VERIFIED FACT — Telegram calls are scattered across handlers and services, with a central retry helper.**
+| State | Requests per window |
+|---|---:|
+| Today | `M + O·M` |
+| After C1 | `M + O·M·R` |
+| After C1 + C2 (no active event tasks) | `O·M·R` (+ one query per task mutation / TTL refresh) |
 
-Representative categories found:
+| `O` | `R` | Today | After C1 | After C1+C2 | Reduction vs today |
+|---:|---:|---:|---:|---:|---:|
+| 0.0 | — | 1.00·M | 1.00·M | 0.00·M | 100% |
+| 0.3 | 0.5 | 1.30·M | 1.15·M | 0.15·M | 88% |
+| 0.5 | 0.3 | 1.50·M | 1.15·M | 0.15·M | 90% |
+| 1.0 | 0.5 | 2.00·M | 1.50·M | 0.50·M | 75% |
 
-| Category | Call sites / behavior |
-|---|---|
-| Send text/panels | `client.send_message` / edit paths in handlers; text is not governed by the bandwidth reservation ledger |
-| Upload media | `client.send_file` / `upload_file` in Deep Save, album members, rename re-upload, voice notes, AI attachments |
-| Download media | `client.download_media` in save/retrieve/appearance/anti-edit paths; recorded as inbound payload, not egress |
-| Entity resolution | `get_entity` / `get_input_entity` for peers and private-message senders |
-| Message reads | `get_messages` for replies, history, and verification |
-| Keepalive | `client.get_me()` every 60 s (`backend/runtime/keepalive.py:23-24`, `83`) |
-| Recovery | `get_me()` verification during supervisor recovery (`backend/runtime/supervisor.py:1012-1023`) |
-| Retry | `tg_rpc` supports up to 4 total attempts (3 retries) for factories on `FloodWait`/transient errors (`backend/runtime/tg_retry.py:59-120`) |
+These are request-count estimates derived from the verified path, not a
+production measurement. The previously observed 2,300–2,600 operations per
+five minutes is consistent with a per-message path of this shape, but the
+message rate, owner share, reply share and Anti-Edit state are UNKNOWN, so the
+observed total cannot be apportioned from this workspace.
 
-**VERIFIED FACT — no periodic Telegram media transfer or history poll was found.**
-
-The only fixed Telegram cadence found is the 60 s `get_me` keepalive. The task scheduler is a local wake loop with database queries, not a Telegram poll. Telethon itself receives updates over the existing connection; no application-level per-message `getUpdates` loop exists.
-
-**INFERENCE — `tg_rpc` can amplify traffic during instability, but not in the normal path.**
-
-A FloodWait or transport failure can cause up to four attempts of the same RPC. That is bounded and only occurs on failure. It cannot explain a steady 2,300–2,600 PostgREST reads, which do not go through `tg_rpc` at all.
-
-### 3.3 Governed upload seams
-
-**VERIFIED FACT — the main new-payload Telegram uploads reserve before transmitting.**
-
-| Path | Reservation / evidence |
-|---|---|
-| Deep Save single | `backend/services/save_service.py:1678-1692` (`_reserve_upload_bytes("telegram_media", actual_size)` immediately before `send_file`) |
-| Deep Save album member | `backend/services/save_service.py:1969-1980` (per-member reservation before `upload_file`; grouped send attaches existing handles at `2018-2022`) |
-| Rename re-upload | `backend/services/retrieve_service.py:1374-1411` (policy then download then reservation/upload) |
-| Voice note | `backend/telegram_api/media.py:117-166` (policy then reservation then `send_file`) |
-| AI attachment | `backend/ai/tools/delivery.py:725-747` (reservation then policy then `send_file`) |
-
-The album path is especially large by configuration: `max_deep_save_mb` defaults to 50 MB and is validated up to 500 MB (`backend/services/settings_service.py:39`, `79`, `176`). A multi-file album can therefore represent multiple GB in one operation, although the per-member reservations and the bulk policy gate are applied before each transfer.
-
-**VERIFIED FACT — these reservations are payload-level, not wire-level.**
-
-`egress_attribution` counts Telethon's cumulative `progress_callback(current, total)` deltas for one file and documents that RPC frames, TL/encryption overhead, keepalives, panel edits, and connection setup stay unmeasured (`backend/observability/egress_attribution.py:8-20`). A reserved byte count is the file size, not the MTProto wire size. TLS/TCP retransmissions are not represented.
-
-**INFERENCE — a small number of large media operations could dominate a 5.56 GB month, but the supplied evidence does not show that they occurred.**
-
-The governor snapshot’s `governor_monthly_bytes` was not supplied. The effective value alone (`5.61 B`) cannot tell whether the local ledger contained a large media total or only a small one. The exact media contribution is **UNKNOWN**. At the current tier 90, the governed media seams would deny new non-text transfers, so historical media is the only relevant question; it cannot be answered from the snapshot fields provided.
-
-### 3.4 What Telegram traffic is measurable
-
-**VERIFIED FACT — the current instrumentation can measure only completed payload boundaries.**
-
-- Upload: completed file bytes via progress deltas, one logical transfer per file.
-- Download: payload path/bytes returned by the supported download boundary.
-- Unmeasured: MTProto frames, TL serialization, encryption, keepalives, ACKs, retransmissions, failed transfers without a completed payload, entity/RPC calls, and connection setup.
-
-**UNKNOWN / NOT MEASURABLE — raw MTProto wire bytes.**
-
-The repository does not instrument Telethon's transport or the MTProto connection. No statement in this report claims to measure raw Telegram wire bytes. Any estimate of Telegram's share of the 5.56 GB would be an estimate, not a measurement.
+**Why not a larger redesign.** A single “event snapshot” query, a batched
+endpoint, a Realtime subscription, a second cache service or a new scheduler
+would all add architecture the task forbids. The existing repository already
+owns the complete write surface, so a negative sentinel plus a short-circuit
+captures most of the available reduction with the least new state.
 
 ---
 
-## 4. Outbound governor and 100% hard-limit audit
+## 8. Measurement plan (for the implementation that follows this report)
 
-### 4.1 Enforcement flow
+**What exists today.**
 
-**VERIFIED FACT — the policy snapshot is a max of Render, the local ledger, and the persisted floor.**
+- `[RENDER_EGRESS]` summaries report, per category and label,
+  `operation_count`, `exact_payload_bytes`, `estimated_payload_bytes`,
+  `unmeasured_operations` and failures
+  (`backend/observability/egress_attribution.py:330-410`).
+- PostgREST is recorded under `supabase_rest` / `postgrest`
+  (`backend/db/transport.py:78-84`; category constant at
+  `egress_attribution.py:79`). There is **no per-call-site label**; all
+  PostgREST requests share one bucket.
+- The counter is process-local and restart-scoped, and it is enabled only by
+  `RENDER_EGRESS_ATTRIBUTION=1`.
 
-`refresh_policy_snapshot`:
+**How to measure the change.**
 
-1. Reads Render's monthly metric (`render_bandwidth_service.get_render_bandwidth_usage`).
-2. Reads the local governor state (`_current_governor_monthly`).
-3. Reads the persisted monthly `policy_floor`.
-4. Computes `effective = max(render_bytes or 0, governor_bytes or 0, floor)`.
-5. Sets `trusted = render_trusted and governor_available`, with fail-closed reasons for untrusted Render or governor.
-6. Computes `tier = _policy_tier(effective)`.
-7. Persists a new floor when `effective > floor`.
+1. Compare `supabase_rest` `operation_count` per five minutes before and after
+   on a comparable workload, together with the Telegram message count for the
+   same window. The expected signature is one fewer operation per message while
+   no event tasks exist, and one fewer per owner non-reply message.
+2. Count requests per message, not bytes. A bodyless `GET` is recorded as zero
+   body bytes by design, so a request-count win can look like “no byte change”.
+3. If per-call-site attribution is needed, add a bounded label at the call site
+   (an instrumentation change, not part of this investigation). Do not infer
+   call-site counts from the existing single bucket.
+4. Treat `exact_payload_bytes` as measured **request-body** bytes, not wire
+   bytes. Headers, TLS, TCP/IP, retransmissions and MTProto framing are outside
+   it, and Render NAT includes all of them.
 
-Evidence: `backend/services/outbound_bandwidth_service.py:550-616`. The Render metric is trusted only when it is available, belongs to the current UTC month, has a trustworthy `latest_data_at` no more than 3 hours old, and is not in the future (`:452-462`). A partial Render month may still be trusted; the floor prevents a lower partial reading from lowering the tier (`tests/test_outbound_bandwidth_policy.py:413-444`).
-
-**VERIFIED FACT — reservations fail closed, except for the explicit text exemption.**
-
-`_read_row_state` raises `OutboundBandwidthUnavailableError` when durable accounting is unconfigured, unreadable, missing, or malformed (`outbound_bandwidth_service.py:340-362`). `_persist_state` raises when the write fails or is refused (`:364-385`), and `_reserve_locked` retries the read/check/write/confirm sequence at most `_MAX_CONFIRM_ATTEMPTS = 3` times before denying (`:137`, `769-840`). `_assert_policy_allows` denies every non-text action when the snapshot is untrusted (`:690-715`). The deliberate exception is text up to 32 KiB, which remains available even when the policy is untrusted. That is a fail-open by design for availability, not an accidental bypass.
-
-### 4.2 Exact tier behavior
-
-**VERIFIED FACT — the tiers are cumulative and stop at 90.**
-
-`_policy_tier` iterates `(50, 60, 70, 80, 90)` and returns the highest reached (`outbound_bandwidth_service.py:465-470`). There is no 100 entry. `POLICY_THRESHOLD_BYTES` is:
-
-```text
-50% = 2,000,000,000
-60% = 2,400,000,000
-70% = 2,800,000,000
-80% = 3,200,000,000
-90% = 3,600,000,000
-```
-
-(`outbound_bandwidth_service.py:63-69`). `4,000,000,000` is explicitly tested to return 90 (`tests/test_outbound_bandwidth_policy.py:84-105`).
-
-The action minimums (`_ACTION_MIN_TIER`, `outbound_bandwidth_service.py:100-125`) produce:
-
-| Tier | Denied governed classes | Still allowed governed class |
-|---:|---|---|
-| 0–49% | none | all, including unknown at 0–49% |
-| 50% | automatic/scheduled media, unknown | single media, bulk, provider, file, reupload, storage, forward, text |
-| 60% | + bulk/album media | single media, provider, file, reupload, storage, forward, text |
-| 70% | + provider media (OCR/STT/AI media) | single media, file, reupload, storage, forward, text |
-| 80% | + file upload, reupload, storage upload, media forward | single media, text |
-| 90% | + single/interactive media; every governed non-text class | text ≤ 32 KiB only |
-| ≥100% | no distinct tier; same as 90 for governed classes | text ≤ 32 KiB; all ungoverned traffic unaffected |
-
-The 90% strict-text behavior is directly tested in `tests/test_outbound_bandwidth_policy.py:151-171`: every listed non-text action raises `OutboundBandwidthPolicyError`, and `ACTION_TEXT` is allowed.
-
-### 4.3 Is the 100% hard limit independent of the tier?
-
-**VERIFIED FACT — no.**
-
-`_assert_policy_allows` uses the snapshot’s `tier` and `trusted` fields; it never compares `effective_monthly_bytes` to `MONTHLY_TARGET_BYTES` (`outbound_bandwidth_service.py:690-715`). The only 4 GB monthly checks are in `_reserve_locked` and `_precheck_limits`:
-
-```python
-if monthly_used + byte_count > MONTHLY_LIMIT_BYTES:
-    raise OutboundBandwidthExceededError(...)
-```
-
-(`outbound_bandwidth_service.py:778-790`, `852-856`). Here `monthly_used` comes from `_normalize_state(_read_row_state(), ...)`, i.e. the **local reservation ledger**. It is not `effective_monthly_bytes`, not Render's reading, and not the policy floor.
-
-**VERIFIED FACT — `MONTHLY_TARGET_BYTES` is used only as a reported limit/error field, not as an effective-volume gate.**
-
-A repository-wide search finds `MONTHLY_TARGET_BYTES` at the constant, the `OutboundBandwidthPolicyError.limit_bytes` field, the snapshot’s `monthly_limit_bytes`, and the error text. It is never used in a comparison against `effective`. The same is true of `MONTHLY_LIMIT_BYTES` outside the local-ledger checks and the local `usage_state`.
-
-### 4.4 The observed `tier=90` at 5.61 GB
-
-**VERIFIED FACT — it is expected, not a malfunction.**
-
-At `effective=5.61 B`, the loop has passed `3.6 B` (90%) and stops at 90. Nothing in the code maps 100% to a higher tier. The snapshot’s `trusted=true` and `partial=false` are consistent with a fresh Render reading whose 30-day query covers the month; `partial=false` does not prove that every hourly point is present, and `trusted` does not change the tier calculation.
-
-**INFERENCE — the reported “100% hard limit” expectation is a specification/documentation mismatch, not an observed code regression.**
-
-`IMPLEMENTATION_REPORT.md:121-137` states:
-
-> “Thresholds remain exactly 50/60/70/80/90% … with the hard monthly limit at 4,000,000,000 bytes …”
->
-> “| ≥ 100% | hard monthly limit reservation refusal |”
-
-The code does have a 4 GB **local-ledger** refusal, and it is tested (`tests/test_outbound_bandwidth_governor.py:155-173`). But the table’s “≥100%” row reads as if it applies to the effective/Render percentage. It does not. At 5.61 B effective with a low local ledger, no `OutboundBandwidthExceededError` is raised by the monthly check; the policy simply remains at 90.
-
-### 4.5 Possible bypasses and gaps
-
-**VERIFIED FACT — all governed non-text paths are blocked at tier 90; the bypass is traffic that never calls the governor.**
-
-- **Unclassified actions:** `classify_outbound_action` maps unknown actions to `ACTION_UNKNOWN`, whose minimum tier is 50, so they are denied at 90 (`outbound_bandwidth_service.py:100-125`). This is conservative and is not a 90 bypass. At tier 0–49, unknown is allowed; that is by design.
-- **Scheduled operations:** `automatic_media_scope()` maps scheduled media to `ACTION_AUTOMATIC_MEDIA`, denied from 50 (`outbound_bandwidth_service.py:631-658`; test at `tests/test_outbound_bandwidth_policy.py:195-205`). Not a 90 bypass.
-- **Async/sync paths:** both `reserve_outbound_bytes` and `reserve_outbound_bytes_sync` call the same `_assert_policy_allows` and the same local lock (`:858-900`; parity test at `tests/test_outbound_bandwidth_policy.py:397-410`). Not a bypass.
-- **Stale snapshots:** the async path refreshes at most every 5 minutes (`RENDER_CACHE_TTL_SECONDS = 300`, `:74`, `428-436`); the sync path deliberately uses the cached snapshot without refreshing (`:733-745`). A threshold crossing can therefore take up to 5 minutes to affect a later upload. That is a bounded lag, not an indefinite bypass.
-- **Untrusted/partial metrics:** untrusted media is denied (`_assert_policy_allows` checks `trusted`); text within 32 KiB is still allowed. A fresh but partial Render month can be trusted; the floor prevents downward movement, but if the process has no floor yet and the partial reading omits traffic, the effective value can be understated. The supplied observation says `partial=false`, so this particular snapshot is not in that state.
-- **Text:** `ACTION_TEXT` with `0 < byte_count <= 32 KiB` is allowed at every tier, even when untrusted (`outbound_bandwidth_service.py:690-700`). This is an intentional availability exception. It cannot explain GB-scale egress by itself, but it is a real hole in any “stop all egress” interpretation.
-- **Direct service calls:** any code path that calls `client.send_file`/`upload_file` or an HTTP client without `reserve_outbound_bytes`/`ensure_action_allowed` bypasses the governor. The main upload seams are governed, but there is no global interception at the Telethon or httpx layer.
-- **Media processing / STT:** Groq and Speechmatics reserve once with `len(audio)` before transcription (`backend/services/groq_stt_engine.py:558-562`; `speechmatics_stt_engine.py:550-554`). Groq's `_run_passes` then makes up to `self._passes` sequential uploads of the same audio (`groq_stt_engine.py:620-654`) without a new reservation per pass. At tier 90, provider media is denied before any pass, so this is not a 90 bypass; at lower tiers it is a ledger undercount.
-- **Appearance Storage preview:** `backend/services/appearance_service.py:1351` calls `ensure_action_allowed(ACTION_STORAGE_UPLOAD, len(data))` but does not call `reserve_outbound_bytes` for that upload. At tier 80+ the policy denies it; below 80 the bytes are not added to the local ledger. This is a policy-gated but ledger-unaccounted path.
-- **PostgREST reads and Telethon RPCs:** these never call the governor at all. The per-message `ai_tasks` GET, `get_me` keepalive, entity resolution, and other reads continue at tier 90. This is the largest conceptual bypass: the governor is an **upload-payload governor**, not a network-egress governor.
-
-### 4.6 Test coverage for the hard-limit behavior
-
-**VERIFIED FACT — the local-ledger hard limit is tested; the effective 100% cap is not.**
-
-- `tests/test_outbound_bandwidth_governor.py:155-173` sets the local monthly state to `MONTHLY_LIMIT_BYTES - 9` and asserts a 10-byte reservation raises `OutboundBandwidthExceededError("monthly")` with no write.
-- `tests/test_outbound_bandwidth_policy.py:84-105` asserts `4,000,000,000` maps to tier 90, not 100.
-- `tests/test_outbound_bandwidth_policy.py:151-171` asserts tier 90 denies every governed non-text class and allows text.
-- `tests/test_outbound_bandwidth_policy.py:397-410` asserts async/sync parity.
-- No test asserts that a reservation is refused when `effective_monthly_bytes >= MONTHLY_TARGET_BYTES` while the local ledger is below the limit.
+**What must not be claimed without measurement:** a percentage of the Render
+NAT total, a byte saving, or a production request-count reduction.
 
 ---
 
-## 5. NAT / HTTP / application attribution reconciliation
+## 9. What was verified, what was not
 
-### 5.1 What the supplied numbers support
+**Verified in this investigation.**
 
-**VERIFIED FACT — the reported split is dominated by NAT.**
+- The handler order and the unconditional nature of both task reads.
+- The exact SQL/PostgREST filters, ordering, limits and `SELECT *`.
+- The owner gate, the reply correlation contract and the unlogged refusal.
+- The complete `ai_tasks` write surface and the single repository instance.
+- The Anti-Edit enabled-state cache, the exact 3/9 request sequences, the
+  duplicate short-circuit and the retention-worker bypass.
+- The fallback transition and the three existing cache/invalidation patterns.
+- The correction of the prior hard-limit conclusion against current code.
 
-| Reported source | Bytes | Share of reported split |
-|---|---:|---:|
-| NAT | 5,559,025,983 | ≈99.8% |
-| HTTP | ≈9–10 MB | ≈0.2% |
-| Total | ≈5.56 GB | 100% of the reported points |
+**Not verified.**
 
-The HTTP server, dashboard responses, and static assets cannot account for the 5.56 GB. They are bounded by the HTTP series, which is three orders of magnitude smaller. Any explanation that places the dashboard at the center is inconsistent with this split.
-
-**VERIFIED FACT — estimation is not attribution.**
-
-The source diagnostic reports `225` points and `368` missing hours for the current-month window. `_window_for` bounds the window to Render's 30-day lookback (`backend/services/render_bandwidth_sources_diagnostic.py:454-463`), and `missing_hours` is computed as `expected_hours - hours_with_any_data` without filling zeros (`:324-341`). The diagnostic therefore cannot distinguish:
-
-- an hour with genuinely zero traffic, and
-- an hour for which Render published no point.
-
-It also reports `parts_match_total` only when total and parts are both present and units agree (`:315-322`). That field was not supplied. The exact source split is therefore **not fully reconciled**.
-
-**VERIFIED FACT — the diagnostic's own HTTP request is outside attribution.**
-
-`_fetch` constructs `httpx.AsyncClient(timeout=_TIMEOUT)` without `egress.async_client_kwargs` (`render_bandwidth_sources_diagnostic.py:354`). The diagnostic's request therefore does not appear in the `[RENDER_EGRESS]` counters. This is a small 6-hourly request, not a GB source, but it proves that “all HTTP clients are instrumented” is false.
-
-### 5.2 What cannot be reconciled
-
-**UNKNOWN / NOT MEASURABLE — the byte split inside NAT.**
-
-NAT is measured at the network boundary, so it includes every outbound request from the service and may include transport-level bytes that the application counter does not. The known client categories are:
-
-- PostgREST HTTP/1.1 requests and their headers;
-- Telethon/MTProto RPCs, framing, encryption, and keepalives;
-- AI provider chat/completion requests;
-- TTS/STT provider uploads;
-- Supabase Storage uploads;
-- Render API requests;
-- any other outbound client traffic.
-
-The current application counters measure request bodies and selected Telegram payloads only. They cannot divide NAT into those categories, and they do not measure TCP/IP or TLS overhead.
-
-**VERIFIED FACT — the `unattributed_difference_bytes` log field is not a true residual.**
-
-`_emit_flush_locked` computes `difference = render_monthly_bytes - measured_month`, where `measured_month` is the sum of `exact_payload_bytes` (`egress_attribution.py:358-364`). That subtraction compares a service-level NAT total with a body-only, process-local application counter. It is useful as a warning that a large gap exists; it is not an attribution of the gap to a protocol.
-
-**VERIFIED FACT — the attribution counters are process-local and restart-scoped.**
-
-The counters are module globals with `scope=process` in their logs (`egress_attribution.py:136-143`, `364-395`). They do not persist to a database, do not aggregate across processes, and start when the process starts. The supplied logs were captured after attribution was enabled, not from the beginning of the month. They cannot be used as a November baseline.
-
-**VERIFIED FACT — missing hours are not zero-filled by either Render reader.**
-
-`render_bandwidth_service._parse_payload` counts distinct hours and reports `missing_hours`, but it sums only the points that exist (`render_bandwidth_service.py:100-148`). It marks a month partial when the 30-day query starts after the month start (`:166-213`). A fresh but partial reading can be trusted for policy, with the floor protecting against a lower value; that does not make the source split complete.
-
-### 5.3 The defensible quantitative statement
-
-The evidence supports only these quantitative statements:
-
-1. NAT is approximately **99.8%** of the reported source split; HTTP is approximately **0.2%**.
-2. The PostgREST operation rate is **7.7–8.7 requests/second**, or **2,300–2,600 per five minutes**.
-3. The measured request-body rate is **7–9 KB per five minutes**, which is too small to explain the total by itself.
-4. If the observed request rate were sustained for a month, the monthly total would imply roughly **250–280 bytes per request**; at 500 bytes of request overhead, the same rate would produce about **10–11 GB/month**, above 5.56 GB, so the actual duty cycle must be lower or bursty. This is an order-of-magnitude consistency check, not a measurement.
-5. The exact split of the 5.56 GB among PostgREST headers, Telegram/MTProto, and other NAT clients is **not measurable** with the current code.
-
-No precise “PostgREST caused X%” or “Telegram caused Y%” figure is justified.
+- No production message rate, owner/reply share, or Anti-Edit state.
+- No live request capture, no header-size measurement, no wire-byte count.
+- No Render, Supabase, Telegram or provider call was made.
+- No test was executed for this report; it is source-only.
+- The running Render commit is not known; only the repository HEAD
+  (`89d6d2b`) was verified.
 
 ---
 
-## 6. Findings table
+## 10. Files inspected
 
-| Finding | Evidence | Severity | Confidence | Code location |
-|---|---|---|---|---|
-| Every Telegram `NewMessage` causes one PostgREST `ai_tasks` read, even with zero event tasks | Unconditional `list_event_tasks` before any task check; 2,300–2,600 ops/5 min is 7.7–8.7/s | **HIGH** | **HIGH** | `backend/bot/handlers/task_events.py:56-97`; `backend/ai/task_event_dispatcher.py:151-163`; `backend/ai/database/task_repository.py:1280-1282` |
-| Every owner-authored message adds a waiting-answer read, even without a reply | `sender_id == owner` check followed immediately by the query; `reply_to` is not checked first | **MEDIUM** | **HIGH** | `backend/ai/task_answers.py:98-118`; `backend/ai/database/task_repository.py:1419-1422` |
-| The per-message query is intentional and documented, not a runaway loop | Test asserts one query per event; comment says “documented, unchanged” | **INFORMATIONAL** | **HIGH** | `tests/test_external_call_efficiency.py:298-315` |
-| Anti-Edit can add 3–9 PostgREST calls per eligible private message when enabled | Full archive read plus whole-set upsert/delete in dedicated mode; four select/write pairs in legacy mode | **HIGH** (if enabled) | **HIGH** for code; **UNKNOWN** for production state | `backend/bot/handlers/anti_edit_delete.py:512-530`; `backend/services/anti_edit_delete_service.py:925-971`, `997-1105`; `backend/db/client.py:2957-2980`, `3221-3248` |
-| The periodic scheduler/dashboard/heartbeat baseline is far too small to explain the rate | ~15 scheduler + ~40 dashboard + ~1 heartbeat + ~2 governor per 5 min | **INFORMATIONAL** | **HIGH** | `backend/ai/task_scheduler.py:21-23`, `443-475`; `src/App.tsx:62-85`; `backend/db/client.py:454-472` |
-| The per-message read path has no retry amplification | `_run` dispatches one `run_sync_db` call; no loop around the read | **INFORMATIONAL** | **HIGH** | `backend/ai/database/task_repository.py:1179-1188`; `backend/db/client.py:223-243` |
-| `/api/db/stats` is not a PostgREST N+1 | Session/message repositories are in-memory even with Supabase; only memory/provider counts are remote | **INFORMATIONAL** | **HIGH** | `backend/ai/database/manager.py:64-68`; `backend/observability/db_stats.py:32-43` |
-| Attribution measures request bodies only; headers, TLS, TCP, and MTProto are excluded | `_body_size` reads `Content-Length`; module doc states exclusions | **HIGH** | **HIGH** | `backend/observability/egress_attribution.py:1-35`, `748-765` |
-| `unmeasured_operations=0` does not mean all bytes were measured | Bodyless `GET` is `record_exact(0)` plus one operation; no header field exists | **MEDIUM** | **HIGH** | `backend/observability/egress_attribution.py:234-238`, `748-765` |
-| PostgREST is pinned to HTTP/1.1, so repeated auth headers are not HPACK-compressed | `http2=False`; transport doc says “same headers” and HTTP/1.1 | **MEDIUM** | **HIGH** (transport fact); **INFERENCE** for volume | `backend/db/transport.py:1-27`, `50-93`, `108-124` |
-| The observed `tier=90` at 5.61 GB is expected by design | `_policy_tier` caps at 90; 4,000,000,000 explicitly maps to 90 | **INFORMATIONAL** | **HIGH** | `backend/services/outbound_bandwidth_service.py:465-470`; `tests/test_outbound_bandwidth_policy.py:84-105` |
-| There is no independent 100%-of-effective hard cap | The only 4 GB checks use the local ledger; no `effective >= MONTHLY_TARGET` refusal exists | **HIGH** | **HIGH** | `backend/services/outbound_bandwidth_service.py:778-790`, `852-856` |
-| The implementation report claims a ≥100% reservation refusal that the effective path does not implement | Table row “≥ 100% — hard monthly limit reservation refusal” | **HIGH** | **HIGH** | `IMPLEMENTATION_REPORT.md:121-137`; contrast `outbound_bandwidth_service.py:465-470` |
-| The governor is an upload-payload governor, not a total-egress governor | Module doc: accounts only explicit payload paths; Render used for policy | **HIGH** | **HIGH** | `backend/services/outbound_bandwidth_service.py:1-30` |
-| NAT is ~99.8% of the reported split; HTTP is ~0.2% | Supplied Render source diagnostic: 5,559.03 MB NAT vs ~9–10 MB HTTP | **INFORMATIONAL** | **HIGH** (within reported points) | Production observation supplied in task |
-| The source split has 225 points and 368 missing hours and does not zero-fill | Diagnostic computes missing hours from union of buckets; no synthetic zeros | **MEDIUM** | **HIGH** | `backend/services/render_bandwidth_sources_diagnostic.py:324-341`, `454-463` |
-| The diagnostic’s own HTTP request is outside attribution | `httpx.AsyncClient(timeout=_TIMEOUT)` without egress hooks | **LOW** | **HIGH** | `backend/services/render_bandwidth_sources_diagnostic.py:354` |
-| The 5-minute policy cache can delay a tier crossing | `RENDER_CACHE_TTL_SECONDS = 300`; sync path uses cached snapshot | **LOW** | **HIGH** | `backend/services/outbound_bandwidth_service.py:74`, `428-436`, `733-745` |
-| Telegram upload attribution is payload-level only | Progress callback counts file bytes; doc excludes RPC/TL/encryption/keepalives | **MEDIUM** | **HIGH** | `backend/observability/egress_attribution.py:8-20` |
-| STT reserves once but can upload the same audio multiple times | Reservation before `_run_passes`; pass loop performs sequential requests | **MEDIUM** | **HIGH** | `backend/services/groq_stt_engine.py:558-562`, `620-654`; `speechmatics_stt_engine.py:550-554` |
-| Appearance preview Storage upload is policy-gated but not ledger-reserved | `ensure_action_allowed` only; no `reserve_outbound_bytes` at that seam | **LOW** | **HIGH** | `backend/services/appearance_service.py:1351` |
-| Telegram keepalive sends `get_me` every 60 s | `_INTERVAL = 60.0`; `client.get_me()` in `_probe` | **INFORMATIONAL** | **HIGH** | `backend/runtime/keepalive.py:23-24`, `83` |
-| A meaningful Telegram media operation can be large but is currently blocked at tier 90 | `max_deep_save_mb` default 50, max 500; governed seams reserve per member | **INFORMATIONAL** | **HIGH** (limits); **UNKNOWN** whether used | `backend/services/settings_service.py:39`, `79`, `176`; `backend/services/save_service.py:1969-1980` |
-
----
-
-## 7. Prioritized next investigations or fixes
-
-These are recommendations only. None was implemented in this read-only investigation.
-
-1. **Measure on-wire request bytes for one PostgREST read, then for the per-message path.** The decisive experiment is to count the full serialized request (request line + headers + body + TLS record overhead) at the `httpx` transport, not just `Content-Length`, for a short controlled window. Compare that count with Render NAT for the same window. This directly tests the leading inference and does not require guessing header sizes. The current counter cannot answer it.
-
-2. **Correlate hourly Render NAT deltas with hourly Telegram `NewMessage` counts and PostgREST operation counts.** The existing logs already carry operation counts and message traffic. If NAT rises with message/query count and not with media events, the per-message header path is confirmed. If NAT spikes align with Deep Save/album operations, the media path is confirmed instead. This is the cheapest way to split the two hypotheses without new production instrumentation.
-
-3. **Add a call-site label to the PostgREST attribution category.** Today all PostgREST requests are one `supabase_rest/postgrest` bucket. A bounded label for `task_event`, `task_answer`, `dashboard`, `governor`, and similar call sites would make the 2,300–2,600 count attributable without logging URLs or payloads. This is an observability change, not a behavior change.
-
-4. **Correct the governor’s public semantics and documentation.** Either:
-   - document that the 4 GB hard limit is a local reservation-ledger cap and that the effective Render policy caps at 90%, or
-   - add an explicit `effective >= MONTHLY_TARGET_BYTES` refusal if a true 100% policy is required.
-
-   An explicit 100% policy still would not stop ungoverned PostgREST/Telegram traffic; it would only stop paths that call the governor. The documentation must say that.
-
-5. **Evaluate caching or precomputing the event-task lookup.** `list_event_tasks` is one `GET` per message even when the owner has no event tasks. A bounded cache with correct invalidation on task create/update/delete, or a cheap “has any event task” flag, would remove most of the request volume. This is a fix candidate, but it should be measured first because freshness semantics are deliberate.
-
-6. **Resolve the source diagnostic’s coverage gap.** Determine whether the 368 missing hours are zero-traffic hours or unpublished points, and whether `parts_match_total` is true. Do not treat the source split as a complete month until that is known. This affects any future claim about NAT/HTTP percentages.
-
-7. **Determine the Anti-Edit enabled/populated state and its per-message request count.** The feature can add 3–9 PostgREST calls per eligible private message, but its configuration was not supplied. A single bounded log of `enabled`, archive row count, and requests per captured message would rule this source in or out before optimizing the task-event query.
-
-8. **If PostgREST does not reconcile, instrument Telegram at the connection boundary.** A transport-level byte count (without logging content) is the only way to separate MTProto wire bytes from application payload. Do not infer raw MTProto bytes from `progress_callback` values.
-
-9. **Fix the STT reservation multiplier and the appearance preview reservation gap.** At lower tiers, Groq/Speechmatics can upload the same audio multiple times against one reservation, and the appearance preview upload is not in the ledger. These are accounting gaps, not the observed 90% behavior, but they weaken the ledger’s meaning.
-
----
-
-## 8. Files inspected
-
-**Documentation and repository state**
-
-- `AGENTS.md`
-- `IMPLEMENTATION_REPORT.md`
-- `INVESTIGATION.md` (the previous, stale report; replaced by this file)
-
-**Telegram event and task paths**
+**Event and task paths**
 
 - `backend/bot/handlers/task_events.py`
-- `backend/bot/handlers/anti_edit_delete.py`
-- `backend/services/anti_edit_delete_service.py`
 - `backend/ai/task_event_dispatcher.py`
 - `backend/ai/task_answers.py`
-- `backend/ai/database/task_repository.py`
-- `backend/runtime/supervisor.py`
+- `backend/ai/task_trigger.py`
+- `backend/ai/task_contract.py`
+- `backend/ai/task_execution.py`
 - `backend/ai/task_scheduler.py`
-- `backend/runtime/heartbeat.py`
-- `backend/runtime/keepalive.py`
-- `backend/runtime/tg_retry.py`
-- `backend/bot/handlers/ai_unified.py`
-- `backend/bot/handlers/misc.py`
-
-**Database and attribution**
-
-- `backend/db/transport.py`
-- `backend/db/client.py`
-- `backend/observability/egress_attribution.py`
-- `backend/observability/db_stats.py`
+- `backend/ai/task_creation.py`
+- `backend/ai/task_management.py`
+- `backend/ai/database/task_repository.py`
 - `backend/ai/database/manager.py`
-- `backend/ai/database/session_repository.py`
-- `backend/ai/database/message_repository.py`
+- `backend/ai/tools/task.py`
+- `backend/ai/tools/task_management_tools.py`
+- `backend/bot/handlers/taskloom.py`
+- `backend/bot/handlers/tasks.py`
+- `backend/bot/handlers/todo.py`
+- `backend/runtime/supervisor.py`
+- `backend/bot/router.py`
 
-**Bandwidth, Render, and upload seams**
+**Anti-Edit / Anti-Delete**
+
+- `backend/bot/handlers/anti_edit_delete.py`
+- `backend/services/anti_edit_delete_service.py`
+- `backend/db/client.py` (AED store, shard and dedicated-table functions)
+- `supabase/migrations/20261017000001_create_anti_edit_delete_tables.sql`
+  (schema existence only)
+
+**Per-message gate and database transport**
+
+- `backend/bot/handlers/private_message.py`
+- `backend/services/private_message_service.py`
+- `backend/db/transport.py`
+- `backend/observability/egress_attribution.py`
+- `backend/bot/handlers/ai_unified.py` (cache precedent)
+
+**Schema and tests**
+
+- `supabase/migrations/20260829000001_create_ai_tasks.sql`
+- `supabase/migrations/20260904000001_add_event_schedule_type.sql`
+- `tests/test_external_call_efficiency.py`
+
+**Bandwidth (correction only)**
 
 - `backend/services/outbound_bandwidth_service.py`
-- `backend/services/render_bandwidth_service.py`
-- `backend/services/render_bandwidth_sources_diagnostic.py`
-- `backend/services/save_service.py`
-- `backend/services/retrieve_service.py`
-- `backend/services/appearance_service.py`
-- `backend/services/groq_stt_engine.py`
-- `backend/services/speechmatics_stt_engine.py`
-- `backend/services/settings_service.py`
-- `backend/telegram_api/media.py`
-- `backend/ai/tools/delivery.py`
-
-**Web and dashboard**
-
-- `backend/web/app.py`
-- `src/App.tsx`
-
-**Tests**
-
-- `tests/test_external_call_efficiency.py`
-- `tests/test_outbound_bandwidth_policy.py`
-- `tests/test_outbound_bandwidth_governor.py`
-- `tests/test_outbound_upload_governance.py`
 
 ---
 
-## 9. Files changed
+## 11. Change record
 
-**Only `INVESTIGATION.md`.**
+**Only `INVESTIGATION.md` was replaced by this report.** `IMPLEMENTATION_REPORT.md`
+was updated with an explicit “investigation only — no implementation” note.
 
-No production code, test, configuration, dependency, database, or deployment file was modified. The investigation was read-only; no live Render, Telegram, Supabase, or provider request was made.
-
----
-
-## 10. Unknowns and limitations
-
-1. **Production deployment commit is unknown.** The code at repository HEAD `31406f7` predicts tier 90 at 4 GB, but the running Render commit was not verified from this workspace.
-2. **No live Render logs or credentials.** The supplied observations are treated as evidence; the source diagnostic’s raw points and `parts_match_total` were not re-fetched.
-3. **No per-request byte measurement.** Header sizes, TLS record overhead, retransmissions, and TCP/IP overhead are not measured.
-4. **No Telegram wire-level measurement.** MTProto framing, encryption, ACKs, keepalives, and retransmissions are not measured.
-5. **No production message rate or owner share.** The 7.7–8.7 messages/second figure is derived from the operation count, not observed directly. The Anti-Edit enabled/populated state is also unknown, so its conditional 3–9 calls per eligible private message cannot be ruled in or out from telemetry alone.
-6. **No `governor_monthly_bytes` or `policy_floor_bytes` values.** The effective 5.61 B cannot be decomposed into Render, local ledger, and floor from the supplied snapshot.
-7. **Attribution is process-local and post-enable.** It cannot serve as a month-to-date November baseline and does not aggregate across processes.
-8. **The source split is incomplete.** 225 points and 368 missing hours; missing hours are not zero-filled and may be zero-traffic or unpublished.
-9. **The code is authoritative.** The implementation report’s “≥100%” row conflicts with the current effective-policy code; this report follows the code.
+No production code, test, configuration, dependency, database migration, SQL,
+Supabase state, Render setting or deployment was changed. No live request was
+made.

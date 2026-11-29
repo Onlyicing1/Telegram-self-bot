@@ -18,6 +18,26 @@ setting was changed.
 
 ---
 
+## Latest change: investigation only (2026-11-29)
+
+**Task:** focused source investigation of outbound-request optimization on the
+Telegram `NewMessage` path.
+
+**Status:** **INVESTIGATION ONLY — NO IMPLEMENTATION.**
+
+No production code, test, configuration, schema, SQL, dependency, Supabase or
+Render state was changed for this task. The only files written were
+documentation: `INVESTIGATION.md` was replaced with the focused investigation,
+and this report gained this note.
+
+The implementation described in sections 1-14 below is the earlier,
+already-delivered monthly egress hard-limit work. It is unchanged, and its
+commit, test and verification statements remain exactly as recorded there.
+The current investigation's ranked candidates — none implemented — are in
+`INVESTIGATION.md`.
+
+---
+
 ## 1. Objective
 
 Add a genuine 4 GB monthly egress stop to the existing outbound governor. The
