@@ -1,492 +1,173 @@
-# IMPLEMENTATION REPORT
+# IMPLEMENTATION REPORT — B1 Egress Attribution Investigation
 
-**Reporting date:** 2026-11-26
-
-**Task:** Real, independent 4 GB monthly outbound-egress hard limit
-
+**Stage:** B1 — Egress Attribution Investigation
+**Status:** **Investigation completed, implementation not performed**
+**Date:** 2026-11-29
+**Repository:** `Onlyicing1/Telegram-self-bot`
 **Branch:** `main`
-
-**Base commit:** `0ae8434bed4ffa65ce7c5f94a7b8b75b49d5e0c9`
-
-**Implementation + tests commit:** `c140f92d571a733efe6ff338744f1e8e6a7d48b3`
-
-**Status:** **IMPLEMENTED · TESTED OFFLINE · PUSHED · NOT LIVE VERIFIED.**
-
-No live Render, Supabase, Telegram or AI-provider request was made from this
-workspace. No SQL was executed and no schema, environment variable or Render
-setting was changed.
+**Commit examined:** `050446f379920d8643d01d43a450b4bb0c1b64fe`
+**Canonical investigation:** `INVESTIGATION.md` (replaced in full)
 
 ---
 
-## Latest change: R1/R2/R3 database-request optimizations (2026-11-29)
+## 1. Stage objective
 
-**Task:** remove three verified redundant PostgREST requests from the recurring-task hot path without touching user-configured intervals, scheduler
-cadence, execution semantics or durability guarantees.
+Identify and map the actual controllable outbound-egress paths in the current project, determine what existing attribution measures and what it does not, separate request counts from payload/wire bytes, rank contributors only where evidence supports it, and document every unknown — without changing code, instrumentation, configuration, tests, dependencies, scheduling, features or the database.
 
-**Base verified:** `b06bab4a0f834873adf0547bd4eacb474414f2f4` (`origin/main`).
-
-**Status:** **IMPLEMENTED · TESTED OFFLINE · PUSHED · NOT LIVE VERIFIED.**
-
-No Supabase, PostgREST, Telegram or Render request was made from this
-workspace; no SQL was executed; no schema, task configuration, interval,
-schedule, notification default or environment setting was changed. Request
-counts are source-derived estimates and bandwidth was not measured. Details,
-proofs and limitations: §15 below and `INVESTIGATION.md`. `ROADMAP.md` gained
-the additive B1–B6 bandwidth-reduction stages (§15.7); no existing roadmap
-entry was changed, renumbered or reclassified.
-
-The implementation described in sections 1-14 below is the earlier,
-already-delivered monthly egress hard-limit work. It is unchanged, and its
-commit, test and verification statements remain exactly as recorded there.
+B1 is explicitly investigation-only. This report records an investigation, not an implementation.
 
 ---
 
-## 1. Objective
+## 2. Work performed
 
-Add a genuine 4 GB monthly egress stop to the existing outbound governor. The
-stop had to be independent of the staged 50/60/70/80/90 % policy, had to use the
-effective monthly measurement rather than only the local reservation ledger,
-had to work when a proposed reservation would cross the target, and had to fail
-closed when Render telemetry is missing, stale or partial.
+1. Verified remote, branch, HEAD (`050446f`), worktree state and the pre-existing untracked test file; fetched the remote and confirmed the examined commit.
+2. Read the governing documents (`AGENTS.md`, `ROADMAP.md` B1–B6, current `INVESTIGATION.md`, this report, and the prior bandwidth investigation at `0ae8434`).
+3. Traced every outbound path from trigger through handler/service/repository/client to the external endpoint:
+   - PostgREST transport, DB client, task scheduler, event dispatcher, answers, AI session/history/usage writes, dashboard API.
+   - Telegram self client and helper bot: messages, edits, callbacks, keepalive, profile, media upload/download, albums, rename, voice, forwards.
+   - AI provider manager/dispatcher: candidate pool, per-candidate retry, tool rounds, empty retry, prompt budgets, tool-contract serialization, fallback.
+   - Media: OCR, STT (chunking/passes/attempts/fallback), TTS, appearance image, anti-edit archive, Storage.
+   - Background: scheduler wake, pre-ahead preparation, heartbeat policy refresh, source diagnostic, keepalive, profile, anti-edit.
+   - Web: dashboard polling, `/api/*`, guide, appearance image, health.
+4. Read the measurement modules line by line and their tests: `egress_attribution`, `outbound_bandwidth_service`, `render_bandwidth_service`, `render_bandwidth_sources_diagnostic`, AI metrics/usage.
+5. Separated seven dimensions for each material path: request count, request-body bytes, response-body bytes, upload bytes, download bytes, transport overhead, platform egress. No dimension was collapsed into another.
+6. Recorded the repository's historical production observation as **MEASURED (recorded, not re-measured)**: NAT `5,559,025,983` bytes vs HTTP ≈9–10 MB; ≈2,300–2,600 operations/5 min; ≈7–9 KB measured bodies/5 min; 225 points / 368 missing hours; `tier=90` at ≈5.61 GB.
+7. Audited every existing counter for meaning, persistence, enablement, failure/retry inclusion, cardinality and omissions.
+8. Replaced `INVESTIGATION.md` with the 19-section B1 report and replaced this report.
+9. Validated the diff and changed-file scope; committed and pushed only the two documentation files.
 
-PostgREST request-volume work and Anti-Edit optimisation were explicitly out of
-scope and were not touched.
+No source file, test, dependency, environment variable, SQL asset or runtime setting was modified. No external service was called.
 
-## 2. Root cause
+---
 
-At `0ae8434` the governor enforced two different things:
+## 3. Source-backed findings
 
-1. A durable reservation ledger with a 4 GB monthly refusal
-   (`_precheck_limits`, `_reserve_locked`), which only counts payloads that
-   already call `reserve_outbound_bytes` / `reserve_outbound_bytes_sync`.
-2. A staged monthly policy whose `_policy_tier()` stops at 90 %
-   (`3_600_000_000` bytes). `4_000_000_000` bytes therefore reported tier 90,
-   exactly like any larger value.
+### 3.1 Measurement
 
-`ensure_action_allowed()` denied non-text actions when the active tier reached
-their minimum, so tier 90 happened to deny governed non-text payloads. But
-there was no independent decision that read the effective monthly egress and
-refused at `>= MONTHLY_TARGET_BYTES`; a ledger below 4 GB could not be
-distinguished from a Render month above it, and tier 90 was the only reason an
-upload stopped. There was also no reservation-aware check that a proposed
-reservation would reach the target, and a partial Render month was still
-treated as a complete, trusted measurement.
+- **VERIFIED:** `egress_attribution` is disabled unless `RENDER_EGRESS_ATTRIBUTION` is exactly `"1"`; it is absent from `render.yaml`.
+- **VERIFIED:** it measures HTTP request **body** `Content-Length`, inbound response bodies as consumed, and Telegram file upload/download payloads. It does **not** measure headers, TLS/TCP, MTProto framing, Telegram control RPCs, helper-bot traffic, Supabase Storage downloads, or web responses served to clients.
+- **VERIFIED:** counters are process-local (5-minute and month-to-date dictionaries) and lost on restart/deploy. The governor persists only daily/monthly **reserved payload** totals, not per-category totals.
+- **VERIFIED:** the Telegram upload tracker counts the logical file's high-water mark, so bytes re-sent after a restart are **not** counted; the metric is conservative, not wire-accurate.
+- **VERIFIED:** the Render aggregate reader provides service-level bandwidth only, with `expected_hours`/`missing_hours`/coverage flags; the source-split diagnostic is opt-in and has a fixed startup window plus a 6-hourly current-month window.
+- **VERIFIED:** AI `prompt_chars` excludes the native `tools` array; `ai_usage` stores provider-reported tokens, not bytes.
 
-## 3. Exact files changed
+### 3.2 Paths and bounds
+
+- **VERIFIED:** every new Telegram message event that reaches the handler triggers one `list_event_tasks` PostgREST GET (`MAX_EVENT_TASKS_PER_MESSAGE = 20`). Owner replies add one answer query; non-owner replies do not.
+- **VERIFIED:** the task scheduler issues three PostgREST queries per idle wake (≤60 s); policy refresh is about every 5 minutes (1 Render GET + 1–4 PostgREST); keepalive is one Telegram RPC per 60 s; an open dashboard tab issues 3 HTTP/4 PostgREST per 30 s.
+- **VERIFIED:** per-file Deep Save limit defaults to 50 MiB and is DB-bounded 1–500 MiB; albums hold up to 10 members; rename downloads and re-uploads; appearance Storage upload is 25 MiB; OCR sends ≤8 MiB (base64 ≈10.7 MiB); STT sends ≤20 MiB per payload with up to 4 chunks, 3 passes, 2 attempts and 3-provider/6-attempt fallback; TTS text ≤1,000 chars.
+- **VERIFIED:** the AI tool contract is serialized twice on every request — compact text in the system prompt (source comment: ≈1.9k tokens for the full registry) and the native OpenAI-format array for 58 tools — and both are re-sent on every tool round (≤3), empty retry, and provider/model fallback. The native array's byte size is **UNKNOWN**.
+- **VERIFIED:** an anti-edit media snapshot function exists (`store_media_snapshot`) but has **no call site**; the documented media-archiving path is not live.
+
+### 3.3 Ranking
+
+- **MEASURED (historical, not re-measured):** NAT ≈99.8% vs HTTP ≈0.2% of platform points; NAT = `5,559,025,983` bytes.
+- **ESTIMATED (arithmetic):** measured application bodies of 7–9 KB/5 min are ≤≈1.4% of that total if sustained; ≥≈98.6% is not explained by measured bodies.
+- **CONCLUSION:** no subsystem can be named the largest outbound-byte consumer. The residue includes headers, framing, MTProto and unhooked paths, but its composition is **UNKNOWN**.
+- **What can be ranked:** per-operation ceilings (Telegram media > STT media > appearance Storage > text/JSON) and request-count scaling behavior (per message, per wake, per open tab). Neither is a byte ranking.
+
+### 3.4 Corrections to prior documents
+
+- R1's owner-reply gate is present in current `task_answers.py`; the prior “every owner message queries” description does not match current source.
+- The independent 4 GB hard limit is present in current `outbound_bandwidth_service.py`; the prior “no effective 4 GB stop” description is obsolete.
+- Anti-edit media archiving is not live (no call site).
+- The diagnostic cadence is startup + 6-hourly current-month (with a fixed startup forensic window), not only a one-shot fixed window.
+
+---
+
+## 4. Files changed
 
 | File | Change |
 |---|---|
-| `backend/services/outbound_bandwidth_service.py` | Independent hard-limit decision, explicit measurement status, live-ledger reservation check, structured refusal error/codes |
-| `tests/test_outbound_bandwidth_policy.py` | 31 focused hard-limit, trust, tier-distinction, text and entry-point tests |
-| `tests/test_outbound_upload_governance.py` | 2 real-seam tests (voice send, Deep Save upload seam) |
-| `tests/conftest.py` | Suite snapshot declares the new `measurement_status` metadata explicitly |
-| `IMPLEMENTATION_REPORT.md` | This report (full replacement) |
+| `INVESTIGATION.md` | Replaced in full with the B1 investigation (19 sections + source appendices). |
+| `IMPLEMENTATION_REPORT.md` | Replaced in full with this B1 report. |
 
-No other file was modified. The staged policy thresholds, `_policy_tier`, the
-daily limit, the panel, render service, migrations, `render.yaml` and
-`DATABASE_ARCHITECTURE.md` are unchanged.
-
-## 4. Hard-limit decision semantics
-
-The new decision lives in `_assert_monthly_hard_limit()` and runs **before**
-`_assert_policy_allows()` in both the async and sync action paths. It is not a
-new tier and does not read or modify `_policy_tier()`.
-
-For a governed non-text action with proposed `byte_count`:
-
-```
-baseline = max(snapshot.effective_monthly_bytes, live_governor_month)
-if baseline >= 4_000_000_000:              refuse hard_limit_reached
-elif measurement_status != trusted:        refuse the matching measurement code
-elif baseline + byte_count >= 4_000_000_000:
-                                           refuse reservation_would_exceed_limit
-else:                                      continue to the staged tier policy
-```
-
-Consequences:
-
-- At exactly 4 GB and above, a governed non-text payload is refused even when
-  the local ledger is at zero. Tier 90 is not consulted as permission.
-- At 3.6–3.999… GB, an ordinary tier-90 refusal still occurs; at 4 GB the
-  hard-limit refusal wins. The two decisions are separate and separately
-  testable.
-- At 3.999999999 GB, a one-byte reservation is refused because it would reach
-  the target. The comparison is `>=`, not `>`.
-- Text up to the existing 32 KiB exemption returns before the decision and is
-  unchanged, including a `text` reservation at the target. Text larger than
-  the exemption keeps its existing policy refusal.
-- `_reserve_locked()` repeats a ledger-side `>=` check as the last line of
-  defence and keeps text exempt. A ledger reservation that exceeds 4 GB still
-  raises the pre-existing `OutboundBandwidthExceededError`, preserving that
-  error contract.
-
-## 5. Effective monthly usage and reservation interaction
-
-`refresh_policy_snapshot()` already computes:
-
-```
-effective = max(render_monthly_bytes, governor_monthly_bytes, policy_floor_bytes)
-```
-
-Render and the governor ledger are **never added**. They overlap: a payload
-counted by the governor may later appear in Render's service metric. The
-persisted floor only prevents a delayed/lower reading from lowering the tier.
-
-The hard limit preserves that rule. `_precheck_limits()` now also returns the
-live ledger month, and the decision folds it in with `max`, not addition:
-
-```
-baseline = max(effective_snapshot, live_governor_month)
-refuse if baseline + proposed_reservation >= 4_000_000_000
-```
-
-The proposed reservation is the only value added because it is not yet part of
-either measurement. Bytes already reserved earlier in the month are already in
-the governor month; bytes already transmitted may also be in Render. Taking the
-maximum avoids counting the same byte twice while still refusing when either
-source proves the target is reached.
-
-The reservation ledger is deliberately conservative: reservations are never
-refunded, so a failed upload can keep the governor month higher than actual
-wire traffic. That can refuse a later reservation earlier than the wire total
-would, which is the safe direction for a protection target.
-
-## 6. Telemetry trust, missing, stale and partial behavior
-
-Snapshots now carry `measurement_status` and `measurement_detail`:
-
-| Status | Produced when | Hard-limit behavior for non-text |
-|---|---|---|
-| `trusted` | Render validated (available, current month, finite bytes, fresh `latest_data_at`), governor readable, floor persisted, `monthly_is_partial` false | Normal target/reservation check |
-| `partial` | Same as trusted but Render's 30-day lookback cannot cover the whole calendar month (`monthly_is_partial`) | Refused with `monthly_egress_measurement_partial` |
-| `untrusted` | Render reported data but it is stale (>3 h), from another month, future-dated, malformed, or the floor write could not be confirmed | Refused with `monthly_egress_measurement_untrusted` |
-| `unavailable` | No API key/service id, HTTP/parse failure, no datapoints, or the governor ledger is unreadable | Refused with `monthly_egress_measurement_unavailable` |
-
-A stale cached snapshot (`get_policy_snapshot`) becomes `unavailable`. Missing
-telemetry is never converted to zero: the refusal carries
-`effective_monthly_bytes = 0` only as a diagnostic value, and the operation is
-still denied. Partial is never reported as complete; `trusted` and
-`render_partial` keep their previous meanings for display and the staged
-policy.
-
-Text up to 32 KiB remains available under every status above. No new polling
-loop, scheduler, collector or per-operation Render request was added: the
-decision consumes the existing five-minute snapshot and the existing fresh
-ledger read.
-
-If the Render series has internal hourly gaps, the service already reports
-`missing_hours`/`coverage_complete`, but the authority remains Render's own
-monthly total and the existing three-hour freshness bound. `coverage_complete`
-is routinely false for the in-progress hour, so it is not a usable hard-limit
-gate without an arbitrary gap threshold; that limitation is recorded in
-section 12 rather than hidden.
-
-## 7. Refusal reasons and observability
-
-`OutboundBandwidthHardLimitError` extends `OutboundBandwidthPolicyError` (so
-existing callers keep their bounded refusal path) and adds:
-
-- `reason_code`: one of
-  `monthly_egress_hard_limit_reached`,
-  `monthly_egress_measurement_unavailable`,
-  `monthly_egress_measurement_untrusted`,
-  `monthly_egress_measurement_partial`,
-  `monthly_egress_reservation_would_exceed_limit`
-- `reserved_bytes` (when applicable), `effective_monthly_bytes`, `tier`,
-  `hard_limit_bytes`
-
-One warning line is emitted per refusal:
-
-```
-OUTBOUND_MONTHLY_HARD_LIMIT_DENIED reason=... action=... effective=... reserved=... limit=...
-```
-
-It contains no message text, media, filename, chat id, credential, token or
-session data, and it does not claim the value is an exact wire-byte
-measurement.
-
-## 8. Enforcement coverage
-
-All four public governor entry points enforce the decision:
-
-- `reserve_outbound_bytes()` (async)
-- `reserve_outbound_bytes_sync()` (worker-thread path)
-- `ensure_action_allowed()` (async preflight / action path)
-- `ensure_action_allowed_sync()` (sync preflight / action path)
-
-The private `_reserve_locked()` path repeats the ledger-side check. Verified
-production seams that reach one or both entry points:
-
-| Seam | Entry point |
-|---|---|
-| Deep Save single upload and album member uploads | `reserve_outbound_bytes` |
-| Rename / re-upload | `ensure_action_allowed` + `reserve_outbound_bytes` |
-| Voice notes | `ensure_action_allowed` + `reserve_outbound_bytes` |
-| AI result attachments | `ensure_action_allowed` + `reserve_outbound_bytes` |
-| Gemini OCR/STT (including base64-size upper bound) | `reserve_outbound_bytes_sync` |
-| Groq / Speechmatics STT | `ensure_action_allowed_sync` + `reserve_outbound_bytes_sync` |
-| Anti-Edit Storage snapshot | `reserve_outbound_bytes` |
-| Appearance Storage upload | `ensure_action_allowed` + `reserve_outbound_bytes_sync` |
-| Scheduled/automatic media | same paths, classified `automatic_media` |
-
-Album operations are checked before transfer and per member; a hard-limit
-refusal therefore refuses the whole operation before the first upload. No
-alternative governor entry point was found that performs a governed non-text
-payload without passing through one of the four functions above.
-
-## 9. Tests actually executed and results
-
-Focused governor suites (all passed):
-
-```
-.venv/bin/python -m pytest -q \
-  tests/test_outbound_bandwidth_policy.py \
-  tests/test_outbound_bandwidth_governor.py \
-  tests/test_outbound_upload_governance.py \
-  tests/test_render_bandwidth_service.py
-→ 133 passed
-```
-
-Per file: policy 73, governor 35, upload governance 18, Render service 7.
-
-The new tests cover: below-limit permission and a recorded reservation; exactly
-4 GB and above; Render above 4 GB with the ledger below; ledger plus proposed
-reservation reaching 4 GB; below-limit usage with a crossing reservation; all
-governed action classes; all four public entry points; the locked reservation
-path; missing, stale, untrusted and partial telemetry; missing data not read as
-zero; text availability under every status; tier-90 versus hard-limit
-distinction; and two real seams (voice send and Deep Save).
-
-Relevant attribution/reservation suites:
-
-```
-.venv/bin/python -m pytest -q \
-  tests/test_egress_attribution.py tests/test_bandwidth_panel.py \
-  tests/test_render_bandwidth_panel.py tests/test_save_album_view_once_progress.py \
-  tests/test_save_v2_telegram_sync.py tests/test_12_save_engine.py \
-  tests/test_render_bandwidth_sources_diagnostic.py
-→ 254 passed, 1 failed
-```
-
-The single failure is
-`test_render_bandwidth_sources_diagnostic.py::test_maybe_run_is_bounded_to_six_hours`.
-
-Full suite:
-
-```
-.venv/bin/python -m pytest -q
-→ 8221 passed, 27 skipped, 5 failed in 180.49s
-```
-
-The five failures are pre-existing and were reproduced on an untouched
-extraction of `origin/main` (`0ae8434`) before this delivery's changes:
-
-1. `tests/test_database_architecture_doc.py::test_every_migration_file_is_classified_in_the_audit_section`
-2. `tests/test_database_setup_order.py::test_the_audited_order_is_recorded_in_the_audit_table`
-3. `tests/test_private_message_db_security.py::test_the_documented_counts_match_the_repository`
-4. `tests/test_task_scheduler.py::test_recovered_interrupted_occurrence_is_picked_up_by_run_once`
-5. `tests/test_render_bandwidth_sources_diagnostic.py::test_maybe_run_is_bounded_to_six_hours`
-
-None of them touches the governor, and the same five fail on the pristine base.
-
-## 10. Compilation and diff checks
-
-```
-.venv/bin/python -m compileall -q backend   → exit 0
-git diff --check <base> <commit>            → exit 0 (no whitespace errors)
-```
-
-`py_compile` was also run on the modified test files during development.
-
-## 11. Files intentionally left untouched
-
-- `backend/services/render_bandwidth_service.py` (metric ingestion unchanged)
-- `backend/observability/egress_attribution.py`
-- All Telegram, Supabase, provider and Render integration code
-- `backend/bot/handlers/misc.py` and the bandwidth panel
-- `render.yaml`, `Procfile`, `Dockerfile`, environment configuration
-- Supabase migrations, SQL and `DATABASE_ARCHITECTURE.md`
-- `INVESTIGATION.md`, `AGENTS.md`, `ROADMAP.md`, `LIFEOS_IDEAS.md`
-- All other services, handlers, tests and documentation
-
-## 12. Limitations and unresolved issues
-
-1. **Not an exact wire-byte meter.** The target is enforced against Render's
-   service metric and the governor's payload ledger. HTTP headers, TLS/TCP,
-   MTProto framing, retransmissions, ungoverned PostgREST/Telegram/helper
-   traffic and other egress are not measured by the governor.
-2. **Out-of-scope traffic remains out of scope.** The hard limit refuses
-   governed non-text payload operations only. It does not block PostgREST,
-   ordinary Telegram RPCs, HTTP responses or other traffic; the task explicitly
-   excluded them.
-3. **Partial months block governed media.** Render's lookback cannot cover the
-   first day(s) of a 31-day month. During that window the month total cannot be
-   established, so non-text payloads are refused with
-   `monthly_egress_measurement_partial`. Text remains available. This is
-   intentional and deterministic, not a claim that the missing day was large.
-4. **Missing telemetry blocks governed media.** Without a Render key/service id
-   or a readable ledger, the governor already failed closed; the new decision
-   keeps that behavior with an explicit reason.
-5. **Internal hourly gaps are not separately gated.** `missing_hours` and
-   `coverage_complete` are reported by the Render service, but the in-progress
-   hour makes `coverage_complete` routinely false, so the hard limit relies on
-   Render's monthly total and the existing three-hour freshness bound.
-6. **The ledger is conservative.** Failed reservations are never refunded, so
-   the effective value can exceed actual wire bytes. Refusing early is the safe
-   direction.
-7. **The persisted floor is still a high-water mark.** It prevents a delayed or
-   lower reading from lowering enforcement within the UTC month; it is not a
-   second byte ledger.
-
-## 13. Live Render verification
-
-**NOT PERFORMED.** This workspace has no `RENDER_API_KEY`, no
-`RENDER_SERVICE_ID` and no Render shell/API access. The actual deployed metric
-shape, the deployed commit and a live hard-limit refusal were not observed.
-Production verification requires the deployment to pick up this commit and the
-owner to inspect the bounded `OUTBOUND_MONTHLY_HARD_LIMIT_DENIED` and existing
-`OUTBOUND_POLICY_SNAPSHOT` lines.
-
-## 14. Git delivery
-
-- Base: `0ae8434bed4ffa65ce7c5f94a7b8b75b49d5e0c9`
-- Implementation + tests commit: `c140f92d571a733efe6ff338744f1e8e6a7d48b3`
-- Push result: `0ae8434..c140f92  HEAD -> main` (normal fast-forward; no force,
-  no rebase, no history rewrite)
-- Verified remote `origin/main`: `c140f92d571a733efe6ff338744f1e8e6a7d48b3`
-  (`git ls-remote` and a fresh fetch both returned it; `git merge-base
-  --is-ancestor c140f92 origin/main` exited 0)
-- Cumulative diff of that commit against the base: the four implementation/test
-  files listed in section 3, nothing else.
-
-This report is delivered in the documentation commits immediately following
-`c140f92d571a733efe6ff338744f1e8e6a7d48b3`; the final remote HEAD is reported
-in the delivery summary.
-
-The shared chat worktree's local branch remains at its pre-existing
-`c55efcdfd1905d72df35810cb5669e9d5c66866e` with unrelated modifications
-(`INVESTIGATION.md`, `LIFEOS_IDEAS.md`, `ROADMAP.md`, three handler/service
-files and two test files). Those changes overlap newer upstream content, so
-they were preserved untouched and the delivery was built and tested from an
-isolated extraction of `origin/main`. No unrelated file was staged, committed,
-stashed, reset or discarded.
+No other tracked file was modified. The pre-existing untracked `tests/test_runtime_session_terminal.py` was preserved and not staged.
 
 ---
 
-## 15. R1/R2/R3 database-request optimizations (2026-11-29)
+## 5. Validation performed
 
-**Base verified:** `b06bab4a0f834873adf0547bd4eacb474414f2f4` (`origin/main`).
+| Check | Result |
+|---|---|
+| `git diff --check` | Clean (no whitespace errors) |
+| Full diff review | Reviewed; only the two documentation files changed |
+| `git status` | Only the two docs (before commit) plus the pre-existing untracked test file |
+| `ROADMAP.md` untouched | Verified |
+| Production code untouched | Verified (no `.py` changes) |
+| Tests untouched | Verified |
+| Dependencies untouched | Verified |
+| Runtime config / env untouched | Verified (no file or environment change) |
+| SQL / migrations / `DATABASE_ARCHITECTURE.md` untouched | Verified |
+| Fabricated metrics/rankings audit | No invented numbers; every value is source-derived, labelled MEASURED-historical, or labelled ESTIMATED with its formula |
+| Uncertainty audit | Unknowns and assumptions are explicit in `INVESTIGATION.md` §14–§15 |
 
-**Status:** **IMPLEMENTED · TESTED OFFLINE · PUSHED · NOT LIVE VERIFIED.**
+## 6. Validation not performed
 
-### 15.1 Invariants that had to hold
+- **Tests were not run.** No code changed; B1 is investigation-only. Running tests would create activity without validating a code change.
+- **No live measurements were taken.** No Render, Supabase, Telegram or AI-provider call was made; no production telemetry was read. The historical numbers were not re-derived.
+- **No deployment, load test, traffic experiment or SQL execution** was performed.
+- **No browser/visual check** applies (documentation-only change).
 
-Task intervals and scheduling frequency are entirely user-owned. This phase
-changed no interval, schedule object, timezone, poll/wake cadence, task state or
-recurring-execution semantic; added no minimum/maximum interval; disabled,
-paused or throttled nothing; introduced no second scheduler, executor, loop or
-lifecycle owner; and executed no SQL.
+---
 
-### 15.2 Implemented changes
+## 7. Explicitly untouched areas
 
-| Item | Files | Change |
-|---|---|---|
-| R1 | `backend/ai/task_answers.py` | After the chat/owner gates, `handle_event` returns `False` unless `reply_to_message_id` is a non-bool positive integer. A stored question id is always a positive integer and correlation is exact equality, so the skipped query could only have produced the already-unlogged `answer_not_correlated` refusal. The reply path is unchanged: one query, exact correlation, one `resume_waiting_for_answer` CAS. |
-| R2 | `backend/ai/task_notifications.py`, `backend/ai/task_scheduler.py`, `backend/ai/task_event_dispatcher.py` | `notify_persisted` accepts an optional authoritative `task` row from the caller (the scheduler's due row, the dispatcher's matched row). A row is trusted only when `id` and `owner_id` match; if it proves the task is ineligible (deleted or `notify_on_outcome is not True`), the method returns before **both** reads. Eligible tasks still confirm the persisted occurrence status and notify. The retry path (no row) and foreign rows keep the original read-then-check sequence. Durable writes, outcomes and notification defaults are untouched. |
-| R3 | `backend/ai/database/task_repository.py` | `SupabaseTaskRepository.advance_next_run` issues ONE CAS `PATCH` on `ai_tasks` (`next_run_at`, `version = expected+1`) filtered by `id`, `owner_id`, `version` and `schedule_type <> 'todo'`, with no pre-read. A stale version matches no row and returns `None` exactly as before; a store failure degrades to the in-memory fallback with the same annotation; a non-`datetime`/`None` value raises before any request. `update_task`, merged-row validation for every other edit, and the in-memory repository are unchanged. |
+- `ROADMAP.md` (B1 status left as-is per instruction).
+- `DATABASE_ARCHITECTURE.md` and all migrations/SQL.
+- All production source under `backend/`, `src/`, `scripts/`, `supabase/`.
+- All tests.
+- Dependencies, lockfiles, `requirements*.txt`, `package.json`, `render.yaml`, Docker files.
+- Environment variables and runtime configuration.
+- Feature behavior, scheduling, polling cadence, task semantics, limits and thresholds.
+- No functionality was disabled, restricted, throttled, paused or removed.
 
-### 15.3 Request effect (ESTIMATE — derived from source, not measured)
+---
 
-For a static single-action recurring task: **16 → 13** requests per execution
-when outcome notifications are off (the default), **16 → 14** when they are on;
-the task's own message drops from **2 → 1** read. For the previously reported
-~4-minute cadence this is **−1 440 requests/day (−12.9 %)** from 11 160 to
-9 720, i.e. **−43 200 per 30 days**. Scheduler polling is unchanged (4 680/day).
-The owner's real interval is user-owned and was not read. Bandwidth was **not
-measured**; a 0.5-2 KB/request illustration is an order-of-magnitude estimate
-only.
+## 8. Live traffic and production services
 
-### 15.4 Tests
+**None accessed.** No external request was made by this investigation. No credentials or secrets were read or written. The only production data in the report is the earlier investigation's recorded observation, explicitly labelled as historical and not re-measured.
 
-New file `tests/test_task_request_optimizations.py` — **28 passed**:
+---
 
-- R1: non-reply performs no query (also `None`, `0`, `-1`, `True`, `False`,
-  `"500"`, `500.0`); a valid reply queries once and consumes; an unmatched
-  reply queries once and consumes nothing; a losing resume CAS returns `False`;
-  wrong-chat, non-owner, no-chat and blank-text gates unchanged.
-- R2: ineligible and deleted tasks perform **zero** reads; an eligible task
-  still confirms the occurrence and sends exactly once; an unconfirmed outcome
-  is still not notified; no-row and foreign-row callers keep both reads; both
-  callers forward the row they hold.
-- R3: exactly one `PATCH` and zero `GET`s; payload has `version+1` and the
-  requested boundary; filters include `id`, `owner_id`, `version` and
-  `schedule_type <> 'todo'`; a stale version returns `None`; a failure degrades
-  to the fallback with the version bumped; a non-datetime is refused; the
-  in-memory advance and a real scheduler sweep keep a 240-second interval and
-  bump the version by exactly one.
+## 9. Git delivery and remote verification
 
-Adjacent task/answer/notification/occurrence suites (38 files): **957 passed,
-1 failed** — the pre-existing `test_task_scheduler` bound failure listed below.
+> This section is completed by the follow-up documentation commit after the B1 documents are pushed; it records the delivery commit, the remote `main` HEAD and the ancestry check.
 
-Full suite:
+| Item | Value |
+|---|---|
+| B1 documentation commit | _recorded after push_ |
+| Remote `main` HEAD after push | _recorded after push_ |
+| Ancestry (`B1 commit` is ancestor of remote `main`) | _recorded after push_ |
+| Remote content contains the B1 documents | _recorded after push_ |
+| Final worktree | _recorded after push_ |
 
-```
-.venv/bin/python -m pytest tests/ -q
-→ 8249 passed, 27 skipped, 5 failed in 163.60s
-```
+No rebase, force-push, history rewrite or destructive cleanup was used.
 
-The previous baseline was 8 221 passed, 27 skipped and the same 5 failures
-(`test_database_architecture_doc`, `test_database_setup_order`,
-`test_private_message_db_security`, `test_task_scheduler`,
-`test_render_bandwidth_sources_diagnostic`); the +28 are this phase's new tests,
-and none of the five touches this change.
+---
 
-### 15.5 Compilation, whitespace and diff review
+## 10. Next stage
 
-```
-.venv/bin/python -m compileall -q backend/ai/task_answers.py \
-  backend/ai/task_notifications.py backend/ai/task_scheduler.py \
-  backend/ai/task_event_dispatcher.py backend/ai/database/task_repository.py \
-  tests/test_task_request_optimizations.py          → exit 0
-git diff --check                                     → exit 0
-```
+**B2 — Egress measurement and attribution instrumentation**, per `ROADMAP.md`, conditional on B1.
 
-The complete diff was reviewed: five implementation files, one new test file
-and the two documentation files. No schema, migration, SQL, interval, schedule,
-cadence, notification-default, `ROADMAP.md` or `DATABASE_ARCHITECTURE.md`
-change.
+B2 should first determine whether the existing counters can be extended rather than duplicated. The minimum justified additions (not implemented here) are:
 
-### 15.6 Not live verified
+1. HTTP header/request-line bytes and web server-response bytes.
+2. Persisted per-category totals (restart-safe).
+3. Trigger/outcome dimensions: interactive/background/scheduled, first/retry/fallback, success/failure.
+4. Telegram RPC counts (and MTProto frames only if a stable seam exists), helper traffic, Storage downloads.
+5. AI per-attempt breakdown separating compact tools, native tools, history and output.
+6. Daily reconciliation against Render with an explicit residual and coverage flags.
 
-No live Supabase/PostgREST, Telegram or Render request was made; request counts
-are source-derived; the owner's interval and real post-change traffic were not
-observed; bandwidth was not measured; R3's update-returning-row contract was
-exercised against a fake client, not a real PostgREST response.
+B3 (baseline/hotspot identification) cannot produce a trustworthy byte ranking until this exists; it must not substitute request counts for bandwidth.
 
-### 15.7 Roadmap record (additive)
+---
 
-`ROADMAP.md` was updated by **insertion only**: one new top-level section,
-"Bandwidth reduction roadmap: attribution → measurement → targeted
-optimization", was added between the existing "Current objective" priority
-block (ending with Priority 5) and `## Current delivery: G4-A / F1 —
-Single-source evidence foundation`. It records:
+## 11. Reporting integrity
 
-- **B1** — egress attribution investigation (**next priority**);
-- **B2** — measurement/attribution instrumentation, conditional on B1;
-- **B3** — baseline and hotspot identification;
-- **B4** — targeted egress optimization, evidence-gated;
-- **B5** — validation and regression prevention;
-- **B6** — the low-priority database request backend, where R1–R3 are recorded
-  as implemented, tested offline and pushed, with no measured bandwidth claim.
-
-No existing roadmap phase, status, number, ordering, deferred item or open
-question was edited, renumbered, summarized away, marked complete or
-reclassified. The pre-existing unfinished items — G4-A/F2, G4-B, G4-C, G4-D,
-G5-A, Scheduled History Phases 6/7, the General AI Execution Orchestrator,
-UI-001, the Appearance Stage 2 checks and the carried-over open items — remain
-present and unchanged in substance. `DATABASE_ARCHITECTURE.md` and
-`LIFEOS_IDEAS.md` were not modified.
-
-The roadmap states explicitly that database request-count work is subordinate
-to egress attribution and measured bandwidth reduction, and that no bandwidth
-saving was measured for R1–R3.
+- This is **not** a code implementation and is not presented as one.
+- No bandwidth saving is claimed.
+- No subsystem is claimed to be the largest egress consumer.
+- The project is not claimed to be optimized.
+- Every important conclusion in `INVESTIGATION.md` cites a source path/symbol, a test, or an explicitly identified historical measurement.
+- The recorded production numbers are marked as recorded, with their provenance and limits; they were not re-measured by B1.
