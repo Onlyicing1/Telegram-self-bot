@@ -31,7 +31,9 @@ No Supabase, PostgREST, Telegram or Render request was made from this
 workspace; no SQL was executed; no schema, task configuration, interval,
 schedule, notification default or environment setting was changed. Request
 counts are source-derived estimates and bandwidth was not measured. Details,
-proofs and limitations: §15 below and `INVESTIGATION.md`.
+proofs and limitations: §15 below and `INVESTIGATION.md`. `ROADMAP.md` gained
+the additive B1–B6 bandwidth-reduction stages (§15.7); no existing roadmap
+entry was changed, renumbered or reclassified.
 
 The implementation described in sections 1-14 below is the earlier,
 already-delivered monthly egress hard-limit work. It is unchanged, and its
@@ -460,3 +462,31 @@ No live Supabase/PostgREST, Telegram or Render request was made; request counts
 are source-derived; the owner's interval and real post-change traffic were not
 observed; bandwidth was not measured; R3's update-returning-row contract was
 exercised against a fake client, not a real PostgREST response.
+
+### 15.7 Roadmap record (additive)
+
+`ROADMAP.md` was updated by **insertion only**: one new top-level section,
+"Bandwidth reduction roadmap: attribution → measurement → targeted
+optimization", was added between the existing "Current objective" priority
+block (ending with Priority 5) and `## Current delivery: G4-A / F1 —
+Single-source evidence foundation`. It records:
+
+- **B1** — egress attribution investigation (**next priority**);
+- **B2** — measurement/attribution instrumentation, conditional on B1;
+- **B3** — baseline and hotspot identification;
+- **B4** — targeted egress optimization, evidence-gated;
+- **B5** — validation and regression prevention;
+- **B6** — the low-priority database request backend, where R1–R3 are recorded
+  as implemented, tested offline and pushed, with no measured bandwidth claim.
+
+No existing roadmap phase, status, number, ordering, deferred item or open
+question was edited, renumbered, summarized away, marked complete or
+reclassified. The pre-existing unfinished items — G4-A/F2, G4-B, G4-C, G4-D,
+G5-A, Scheduled History Phases 6/7, the General AI Execution Orchestrator,
+UI-001, the Appearance Stage 2 checks and the carried-over open items — remain
+present and unchanged in substance. `DATABASE_ARCHITECTURE.md` and
+`LIFEOS_IDEAS.md` were not modified.
+
+The roadmap states explicitly that database request-count work is subordinate
+to egress attribution and measured bandwidth reduction, and that no bandwidth
+saving was measured for R1–R3.

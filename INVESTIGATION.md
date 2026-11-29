@@ -393,7 +393,10 @@ read-before-CAS in `claim_occurrence`/`transition_occurrence` (R6), replacing
 the per-wake `next_run_hint` request (R7), the redundant `get_task` inside
 `create_occurrence` (R8), a positive event-task snapshot cache (R9), Anti-Edit
 capture reads (R10), occurrence retention (R11), and the 60-second poll ceiling
-(R12). No caching, indexing, retention, schema or cadence change was made.
+(R12, which is not a candidate without a separate explicit owner decision).
+No caching, indexing, retention, schema or cadence change was made. They are
+recorded as the low-priority backlog in `ROADMAP.md` B6, subordinate to the
+egress-attribution stages B1–B5.
 
 ---
 
@@ -409,6 +412,41 @@ capture reads (R10), occurrence retention (R11), and the 60-second poll ceiling
 | `tests/test_task_request_optimizations.py` | 28 focused tests |
 | `INVESTIGATION.md` | this document |
 | `IMPLEMENTATION_REPORT.md` | this phase's addendum |
+| `ROADMAP.md` | additive B1–B6 bandwidth-reduction stages; R1–R3 recorded as low-priority completed work (§10) |
 
-No schema, migration, SQL, interval, schedule, cadence, notification-default,
-`ROADMAP.md` or `DATABASE_ARCHITECTURE.md` change.
+No schema, migration, SQL, interval, schedule, cadence, notification-default or
+`DATABASE_ARCHITECTURE.md` change.
+
+---
+
+## 10. Roadmap placement and the bandwidth priority
+
+`ROADMAP.md` now records the next project phase as
+**Egress attribution → measurement/baseline → identify the largest verified
+sources → targeted optimization → validate actual savings** (stages B1–B5),
+with the database request-count work placed in B6 as a **low-priority**
+backlog. That ordering is deliberate:
+
+- R1–R3 reduce authenticated PostgREST requests. They do **not** measure or
+  establish a bandwidth reduction, and they do not address high-volume
+  media/Telegram/provider traffic.
+- Supabase usage warnings make the attribution stages the primary objective;
+  the most frequently called service is not assumed to be the largest byte
+  consumer, and neither media nor AI is blamed without evidence.
+- B1 must separate request counts, request/response body bytes, upload and
+  download bytes, transport overhead and (where available) measured
+  platform-level bandwidth. B2 adds instrumentation only if the existing
+  counters cannot attribute traffic; B3 establishes a baseline and hotspots;
+  B4 optimizes only measured/verified sources; B5 validates the change and
+  separates request reduction from byte reduction.
+- No stage authorizes disabling AI, media processing, Telegram features,
+  automation or database functionality, and no stage authorizes an interval or
+  scheduler-cadence change.
+
+The roadmap insertion is additive: no existing phase, status, number, ordering,
+deferred item or open question was edited, renumbered, marked complete or
+reclassified.
+
+**Still unmeasured:** actual Render/Supabase/Telegram bandwidth and the real
+per-path byte contribution. Until B1–B3 produce measurements, every bandwidth
+statement in this repository remains an estimate or an unknown.

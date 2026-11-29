@@ -67,6 +67,151 @@ silently replace or reinterpret existing limits. Any future change to limits
 or resource policy must be based on verified platform data and the actual
 project implementation.
 
+## Bandwidth reduction roadmap: attribution → measurement → targeted optimization
+
+Status: **PLANNED / NOT IMPLEMENTED (recorded 2026-11-29).** This is the primary
+follow-up direction of the current resource-optimization objective and Priority
+2 above. Nothing in B1–B5 has been implemented, measured or approved by this
+entry; it records the required order of work. The one completed item in this
+area is the low-priority database request-count work recorded in B6.
+
+Standing rules for every stage below:
+
+- **Request count is not bandwidth.** A lower request count is a real reduction,
+  but it is not evidence about bytes.
+- **Egress must not be assumed.** The most frequently called service is not
+  necessarily the largest consumer, and media or AI must not be blamed without
+  evidence.
+- **No stage authorizes disabling AI, media processing, Telegram features,
+  automation or database functionality.**
+- Existing limits and policies (Priority 5) remain in force and are not
+  reinterpreted.
+- No task interval, schedule, scheduler wake/poll cadence or execution semantic
+  may change as part of bandwidth work.
+- Estimates and measurements must be labelled as such, with their uncertainty
+  stated.
+
+### B1 — Egress attribution investigation (NEXT PRIORITY)
+
+**Status:** Planned / Not implemented
+**Priority:** High
+
+Objective: identify which subsystems and operations are responsible for actual
+outbound bandwidth consumption.
+
+Map every controllable outbound path, at least: Supabase/PostgREST; the Telegram
+API (messages, media, RPCs, callbacks, inline results); AI providers; media
+upload/download/processing pipelines; file forwarding/re-upload operations;
+storage operations; retry and fallback traffic; background tasks and scheduled
+jobs.
+
+For each path distinguish, separately and explicitly:
+
+- request counts;
+- request body bytes;
+- response body bytes;
+- upload bytes;
+- download bytes;
+- estimated transport overhead (headers, framing, retransmission);
+- measured platform-level bandwidth, where a measurement actually exists.
+
+Deliverable: an evidence-based egress map, ranked by estimated/measured
+contribution, with every uncertainty and every missing measurement documented.
+No optimization is proposed by B1 itself.
+
+### B2 — Egress measurement and attribution instrumentation
+
+**Status:** Planned / Pending B1 findings
+**Priority:** High, conditional on B1
+
+Determine whether the existing counters, logs and platform metrics already
+attribute traffic. Only if they do not, plan the minimal bounded instrumentation
+that distinguishes the categories and directions B1 identifies.
+
+Future implementation requirements: never log private message content; never log
+credentials, tokens, session strings or sensitive payloads; no unbounded
+logging; no per-request log spam; prefer aggregate counters and bounded
+measurements; distinguish measured bytes from estimates; keep overhead low; do
+not duplicate existing metrics.
+
+Not implemented by this entry.
+
+### B3 — Egress baseline and hotspot identification
+
+**Status:** Planned / Pending attribution data
+**Priority:** High
+
+Establish a trustworthy baseline and answer, with evidence: which service
+consumes the most outbound bandwidth; which operation types contribute most;
+which transfers repeat; which requests carry large payloads; which
+retries/fallbacks generate unnecessary traffic; which traffic is required for
+core functionality; and which can be optimized without removing capability.
+Prioritize measured contribution, not call frequency.
+
+### B4 — Targeted egress optimization
+
+**Status:** Planned / Pending B1–B3 evidence
+**Priority:** High
+
+Optimize only the largest verified sources of controllable egress. Candidate
+areas, admissible ONLY with source and measurement evidence: duplicate uploads,
+repeated media transfers, unnecessary file re-uploads, oversized AI payloads,
+redundant API requests, inefficient response payloads, retry amplification,
+unnecessary external requests, and repeated processing/transmission of identical
+media.
+
+Each optimization must be individually evidence-based, scoped, tested and
+validated. Do not preemptively disable AI, media processing, Telegram features,
+automation, database functionality or any useful capability.
+
+### B5 — Bandwidth validation and regression prevention
+
+**Status:** Planned / Pending implementation
+**Priority:** High
+
+Compare against the B3 baseline; verify the measured change wherever a
+measurement exists; separate request reduction from byte reduction; separate
+estimated savings from observed savings; check that no useful functionality was
+degraded; review retries, failure rates and runtime stability; and establish a
+lightweight regression-monitoring approach.
+
+**A bandwidth reduction must never be claimed from fewer requests alone.**
+
+### B6 — Low-priority database request optimization backlog
+
+**Status:** **R1–R3 IMPLEMENTED, TESTED OFFLINE AND PUSHED (2026-11-29).
+LOW PRIORITY relative to B1–B5.**
+
+R1–R3 remove requests, not measured bytes, and they do not address the
+high-volume outbound traffic B1–B5 target. Source-derived counts for one static,
+single-action recurring task, before → after: **16 → 13** requests per
+execution when outcome notifications are off (the default) and **16 → 14** when
+they are on; a task's own message from **2 → 1** read. For the previously
+reported ~4-minute cadence that is an estimated **−1,440 requests/day (−12.9 %)**;
+scheduler polling is unchanged. The owner's real interval is user-owned and was
+not read, and **no bandwidth saving was measured**. Detail:
+`IMPLEMENTATION_REPORT.md` §15 and `INVESTIGATION.md`.
+
+Delivered: `TaskAnswerResolver` reply-target gate (no waiting-answer query for a
+message that cannot correlate); `TaskOutcomeNotifier` opt-out proved from the
+authoritative task row its caller already holds (eligible tasks still confirm
+the persisted status and notify); and a one-request CAS `advance_next_run`
+(id + owner + version + `schedule_type <> 'todo'`, same `version+1` bump, same
+fallback). Full suite at delivery: 8,249 passed, 27 skipped, the same 5
+pre-existing failures.
+
+Remaining verified request-count candidates, **unimplemented and subordinate to
+B1–B5**: a negative event-task cache with write-through invalidation; the
+missing `ai_task_occurrences` indexes; collapsing the read-before-CAS in
+`claim_occurrence`/`transition_occurrence`; replacing the per-wake
+`next_run_hint` request; the redundant task read inside `create_occurrence`; a
+positive event-task snapshot cache; Anti-Edit capture-read elimination; and
+retention for terminal occurrences. Wake/poll cadence is deliberately NOT a
+candidate here: it is user/owner-facing behavior and any change would require a
+separate explicit owner decision.
+
+No additional database optimization is implemented by this entry.
+
 ## Current delivery: G4-A / F1 — Single-source evidence foundation
 
 Status: **G4-A/F1 database schema and privilege hardening are applied to the
