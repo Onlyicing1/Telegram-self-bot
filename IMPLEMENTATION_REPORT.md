@@ -18,23 +18,24 @@ setting was changed.
 
 ---
 
-## Latest change: investigation only (2026-11-29)
+## Latest change: R1/R2/R3 database-request optimizations (2026-11-29)
 
-**Task:** focused source investigation of outbound-request optimization on the
-Telegram `NewMessage` path.
+**Task:** remove three verified redundant PostgREST requests from the recurring-task hot path without touching user-configured intervals, scheduler
+cadence, execution semantics or durability guarantees.
 
-**Status:** **INVESTIGATION ONLY — NO IMPLEMENTATION.**
+**Base verified:** `b06bab4a0f834873adf0547bd4eacb474414f2f4` (`origin/main`).
 
-No production code, test, configuration, schema, SQL, dependency, Supabase or
-Render state was changed for this task. The only files written were
-documentation: `INVESTIGATION.md` was replaced with the focused investigation,
-and this report gained this note.
+**Status:** **IMPLEMENTED · TESTED OFFLINE · PUSHED · NOT LIVE VERIFIED.**
+
+No Supabase, PostgREST, Telegram or Render request was made from this
+workspace; no SQL was executed; no schema, task configuration, interval,
+schedule, notification default or environment setting was changed. Request
+counts are source-derived estimates and bandwidth was not measured. Details,
+proofs and limitations: §15 below and `INVESTIGATION.md`.
 
 The implementation described in sections 1-14 below is the earlier,
 already-delivered monthly egress hard-limit work. It is unchanged, and its
 commit, test and verification statements remain exactly as recorded there.
-The current investigation's ranked candidates — none implemented — are in
-`INVESTIGATION.md`.
 
 ---
 
@@ -367,3 +368,95 @@ files and two test files). Those changes overlap newer upstream content, so
 they were preserved untouched and the delivery was built and tested from an
 isolated extraction of `origin/main`. No unrelated file was staged, committed,
 stashed, reset or discarded.
+
+---
+
+## 15. R1/R2/R3 database-request optimizations (2026-11-29)
+
+**Base verified:** `b06bab4a0f834873adf0547bd4eacb474414f2f4` (`origin/main`).
+
+**Status:** **IMPLEMENTED · TESTED OFFLINE · PUSHED · NOT LIVE VERIFIED.**
+
+### 15.1 Invariants that had to hold
+
+Task intervals and scheduling frequency are entirely user-owned. This phase
+changed no interval, schedule object, timezone, poll/wake cadence, task state or
+recurring-execution semantic; added no minimum/maximum interval; disabled,
+paused or throttled nothing; introduced no second scheduler, executor, loop or
+lifecycle owner; and executed no SQL.
+
+### 15.2 Implemented changes
+
+| Item | Files | Change |
+|---|---|---|
+| R1 | `backend/ai/task_answers.py` | After the chat/owner gates, `handle_event` returns `False` unless `reply_to_message_id` is a non-bool positive integer. A stored question id is always a positive integer and correlation is exact equality, so the skipped query could only have produced the already-unlogged `answer_not_correlated` refusal. The reply path is unchanged: one query, exact correlation, one `resume_waiting_for_answer` CAS. |
+| R2 | `backend/ai/task_notifications.py`, `backend/ai/task_scheduler.py`, `backend/ai/task_event_dispatcher.py` | `notify_persisted` accepts an optional authoritative `task` row from the caller (the scheduler's due row, the dispatcher's matched row). A row is trusted only when `id` and `owner_id` match; if it proves the task is ineligible (deleted or `notify_on_outcome is not True`), the method returns before **both** reads. Eligible tasks still confirm the persisted occurrence status and notify. The retry path (no row) and foreign rows keep the original read-then-check sequence. Durable writes, outcomes and notification defaults are untouched. |
+| R3 | `backend/ai/database/task_repository.py` | `SupabaseTaskRepository.advance_next_run` issues ONE CAS `PATCH` on `ai_tasks` (`next_run_at`, `version = expected+1`) filtered by `id`, `owner_id`, `version` and `schedule_type <> 'todo'`, with no pre-read. A stale version matches no row and returns `None` exactly as before; a store failure degrades to the in-memory fallback with the same annotation; a non-`datetime`/`None` value raises before any request. `update_task`, merged-row validation for every other edit, and the in-memory repository are unchanged. |
+
+### 15.3 Request effect (ESTIMATE — derived from source, not measured)
+
+For a static single-action recurring task: **16 → 13** requests per execution
+when outcome notifications are off (the default), **16 → 14** when they are on;
+the task's own message drops from **2 → 1** read. For the previously reported
+~4-minute cadence this is **−1 440 requests/day (−12.9 %)** from 11 160 to
+9 720, i.e. **−43 200 per 30 days**. Scheduler polling is unchanged (4 680/day).
+The owner's real interval is user-owned and was not read. Bandwidth was **not
+measured**; a 0.5-2 KB/request illustration is an order-of-magnitude estimate
+only.
+
+### 15.4 Tests
+
+New file `tests/test_task_request_optimizations.py` — **28 passed**:
+
+- R1: non-reply performs no query (also `None`, `0`, `-1`, `True`, `False`,
+  `"500"`, `500.0`); a valid reply queries once and consumes; an unmatched
+  reply queries once and consumes nothing; a losing resume CAS returns `False`;
+  wrong-chat, non-owner, no-chat and blank-text gates unchanged.
+- R2: ineligible and deleted tasks perform **zero** reads; an eligible task
+  still confirms the occurrence and sends exactly once; an unconfirmed outcome
+  is still not notified; no-row and foreign-row callers keep both reads; both
+  callers forward the row they hold.
+- R3: exactly one `PATCH` and zero `GET`s; payload has `version+1` and the
+  requested boundary; filters include `id`, `owner_id`, `version` and
+  `schedule_type <> 'todo'`; a stale version returns `None`; a failure degrades
+  to the fallback with the version bumped; a non-datetime is refused; the
+  in-memory advance and a real scheduler sweep keep a 240-second interval and
+  bump the version by exactly one.
+
+Adjacent task/answer/notification/occurrence suites (38 files): **957 passed,
+1 failed** — the pre-existing `test_task_scheduler` bound failure listed below.
+
+Full suite:
+
+```
+.venv/bin/python -m pytest tests/ -q
+→ 8249 passed, 27 skipped, 5 failed in 163.60s
+```
+
+The previous baseline was 8 221 passed, 27 skipped and the same 5 failures
+(`test_database_architecture_doc`, `test_database_setup_order`,
+`test_private_message_db_security`, `test_task_scheduler`,
+`test_render_bandwidth_sources_diagnostic`); the +28 are this phase's new tests,
+and none of the five touches this change.
+
+### 15.5 Compilation, whitespace and diff review
+
+```
+.venv/bin/python -m compileall -q backend/ai/task_answers.py \
+  backend/ai/task_notifications.py backend/ai/task_scheduler.py \
+  backend/ai/task_event_dispatcher.py backend/ai/database/task_repository.py \
+  tests/test_task_request_optimizations.py          → exit 0
+git diff --check                                     → exit 0
+```
+
+The complete diff was reviewed: five implementation files, one new test file
+and the two documentation files. No schema, migration, SQL, interval, schedule,
+cadence, notification-default, `ROADMAP.md` or `DATABASE_ARCHITECTURE.md`
+change.
+
+### 15.6 Not live verified
+
+No live Supabase/PostgREST, Telegram or Render request was made; request counts
+are source-derived; the owner's interval and real post-change traffic were not
+observed; bandwidth was not measured; R3's update-returning-row contract was
+exercised against a fake client, not a real PostgREST response.

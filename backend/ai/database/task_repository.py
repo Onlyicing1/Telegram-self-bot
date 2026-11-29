@@ -1297,7 +1297,32 @@ class SupabaseTaskRepository(TaskRepository):
                 lambda: self._fallback.update_task(owner_id,task_id,expected_version,updates),
             )
             return self._annotate_fallback(updated)
-    async def advance_next_run(self, owner_id, task_id, expected_version, next_run_at): return await self.update_task(owner_id,task_id,expected_version,{"next_run_at":next_run_at})
+    async def advance_next_run(self, owner_id, task_id, expected_version, next_run_at):
+        """Advance ONLY the boundary: ONE CAS write, no pre-read.
+
+        ``update_task`` reads the row first in order to merge and validate the
+        whole definition and to check a status transition. An advance changes
+        exactly one column, so the version predicate is the only authority it
+        needs: a stale writer matches no row and gets ``None``, precisely like
+        ``update_task``, and the same ``version + 1`` bump is written. The
+        ``schedule_type <> 'todo'`` predicate keeps the "a todo has no next
+        run" invariant that merged-row validation used to enforce, and
+        ``next_run_at`` itself is validated here because it is the only value
+        being written.
+        """
+        if next_run_at is not None and not isinstance(next_run_at, datetime):
+            raise ValueError("next_run_at must be a datetime or None")
+        outgoing={"next_run_at":_serialize(next_run_at),"version":expected_version+1}
+        try:
+            result=await self._run(lambda:self._client.table("ai_tasks").update(outgoing).eq("id",task_id).eq("owner_id",owner_id).eq("version",expected_version).neq("schedule_type","todo").execute());row=getattr(result,"data",None);self._mark_supabase_ok();return _task_from_row(row[0] if isinstance(row,list) else row) if row else None
+        except (ValueError,TypeError):raise
+        except Exception as exc:
+            self._degrade("Supabase task advance failed; using fallback: %s",exc)
+            updated=await self._fallback_for(
+                "advance_next_run",
+                lambda: self._fallback.advance_next_run(owner_id,task_id,expected_version,next_run_at),
+            )
+            return self._annotate_fallback(updated)
     async def transition_task(self, owner_id, task_id, status, expected_version=None):
         current=await self.get_task(owner_id,task_id)
         if not current:return None
