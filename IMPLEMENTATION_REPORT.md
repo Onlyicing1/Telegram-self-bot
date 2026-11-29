@@ -136,11 +136,14 @@ No other tracked file was modified. The pre-existing untracked `tests/test_runti
 
 | Item | Value |
 |---|---|
-| B1 documentation commit | _recorded after push_ |
-| Remote `main` HEAD after push | _recorded after push_ |
-| Ancestry (`B1 commit` is ancestor of remote `main`) | _recorded after push_ |
-| Remote content contains the B1 documents | _recorded after push_ |
-| Final worktree | _recorded after push_ |
+| B1 documentation commit | `914e9564959336f44878dc36c8d3a3a15a2c5168` |
+| Push result | `050446f..914e956  HEAD -> main` to `https://github.com/Onlyicing1/Telegram-self-bot.git` |
+| Remote `main` HEAD after push | `914e9564959336f44878dc36c8d3a3a15a2c5168`, read back with a fresh fetch |
+| Ancestry (`B1 commit` is ancestor of remote `main`) | Verified: `git merge-base --is-ancestor 914e956 FETCH_HEAD` exited 0 |
+| Remote content contains the B1 documents | Verified: `git show FETCH_HEAD:INVESTIGATION.md` begins with the B1 title; `git show FETCH_HEAD:IMPLEMENTATION_REPORT.md` begins with the B1 report heading |
+| Final worktree | Clean for tracked files; only the pre-existing untracked `tests/test_runtime_session_terminal.py` remains |
+
+This table is updated by a follow-up documentation commit that records the verified delivery above; that follow-up is itself pushed and verified, and the remote `main` HEAD at the end of the task is reported in the task completion message.
 
 No rebase, force-push, history rewrite or destructive cleanup was used.
 
