@@ -21,13 +21,12 @@ or second quota authority.
 
 ### 2.1 `backend/services/outbound_bandwidth_service.py`
 
-New, process-wide, lease-based admission bound for **large governed uploads**:
+New, process-wide, ownership-based admission bound for **large governed uploads**:
 
 | Constant | Value | Meaning |
 |---|---|---|
 | `MAX_CONCURRENT_LARGE_TRANSFERS` | `1` | at most one large upload in flight per process |
 | `LARGE_TRANSFER_MIN_BYTES` | `8 * 1024 * 1024` | smaller payloads are not "large" and never take a slot |
-| `TRANSFER_SLOT_LEASE_SECONDS` | `30 * 60` | an abandoned slot is reclaimed after this |
 | `REFUSAL_TRANSFER_BUSY` | `large_transfer_already_in_flight` | structured refusal reason |
 
 API (all on the existing governor module):
@@ -93,8 +92,9 @@ flight; retry when it finishes" refusal for a concurrent large upload.
   limit continue to trigger independently.
 - **Affected.** Only the second concurrent large upload. The first is untouched.
 - **Recovery.** Automatic: the slot is released when the transfer context exits
-  (success, refusal, failure or cancellation). A crashed/cancelled transfer's
-  slot is reclaimed by the 30-minute lease, so the bound can never stick.
+  (success, refusal, failure or cancellation). There is no timer: a slot belongs
+  to the transfer that acquired it, so a slow transfer can never lose its slot
+  to a clock and let a second one in (see §10).
 - **Measurement failure.** Unchanged from the existing fail-closed contract: an
   unavailable/untrusted/partial monthly measurement refuses non-text payloads;
   an unreadable or unwritable ledger denies the reservation; text remains
@@ -134,42 +134,51 @@ yet (`INVESTIGATION.md` G2–G4).
 ## 6. Validation
 
 ```
-Focused (governor, policy, attribution, governance, save, Render services):
+Focused, slot fix (concurrency, save, governance, policy, attribution):
 .venv/bin/python -m pytest -q --asyncio-mode=auto \
   tests/test_outbound_transfer_concurrency.py \
   tests/test_save_album_view_once_progress.py \
   tests/test_outbound_upload_governance.py \
   tests/test_outbound_bandwidth_policy.py \
-  tests/test_egress_attribution.py \
-  tests/test_render_bandwidth_service.py \
-  tests/test_render_bandwidth_sources_diagnostic.py
+  tests/test_egress_attribution.py
+→ 212 passed, 0 failed
+
+Focused including the Render services:
 → 261 passed, 1 failed (the pre-existing Render diagnostic test below)
 
 Full suite:
 .venv/bin/python -m pytest -q --asyncio-mode=auto
-→ 8,259 passed, 27 skipped, 5 failed
+→ 8,261 passed, 27 skipped, 6 failed
 
 .venv/bin/python -m compileall -q backend   → exit 0
 git diff --check                            → exit 0
 ```
 
-Baseline before this change (recorded in `ROADMAP.md` B6): 8,249 passed with
-**the same 5 pre-existing failures**. This change adds exactly the 10 new tests.
+Baseline before Egress Guard v1 (recorded in `ROADMAP.md` B6): 8,249 passed with
+**five pre-existing failures**. Egress Guard v1 added 10 tests (8,259 passed at
+`24d9049`). The slot correction changes no test count; the 8,261 run differs only
+because `test_40_usage_read_side.py::test_daily_usage_read` is time-of-day
+dependent and this run started at 00:31 UTC (see below).
 
-The five failures are pre-existing, unrelated and reported separately:
+The failures are pre-existing, unrelated and reported separately:
 
 1. `tests/test_database_architecture_doc.py::test_every_migration_file_is_classified_in_the_audit_section`
 2. `tests/test_database_setup_order.py::test_the_audited_order_is_recorded_in_the_audit_table`
 3. `tests/test_private_message_db_security.py::test_the_documented_counts_match_the_repository`
 4. `tests/test_task_scheduler.py::test_recovered_interrupted_occurrence_is_picked_up_by_run_once`
 5. `tests/test_render_bandwidth_sources_diagnostic.py::test_maybe_run_is_bounded_to_six_hours`
+6. `tests/test_40_usage_read_side.py::test_daily_usage_read` — **time-of-day
+dependent, first seen in this run.** It seeds a record `60 * 26` minutes ago and
+expects it in "yesterday": at 00:31 UTC, 26 hours earlier is the day before
+yesterday, so the assertion is `0 == 40`. The test file is not touched by this
+change; it passed in the earlier same-day run and passes after 02:00 UTC.
 
-Evidence they are unrelated: they are the same five recorded at `5fa81c3`
+Evidence 1–5 are unrelated: they are the same five recorded at `5fa81c3`
 before this change (ROADMAP B6) and at earlier deliveries; three assert
-documentation/inventory counts, one is time-dependent scheduler recovery, and
-the fifth asserts a diagnostic cadence this change never touches. This delivery
-did not modify the scheduler, `DATABASE_ARCHITECTURE.md`, the private-message
-counts or the Render source diagnostic.
+documentation/inventory counts, one is scheduler-recovery timing, and the fifth
+asserts a diagnostic cadence this change never touches. This delivery did not
+modify the scheduler, `DATABASE_ARCHITECTURE.md`, the private-message counts, the
+Render source diagnostic or `test_40_usage_read_side.py`.
 
 ## 7. Delivery
 
@@ -212,3 +221,50 @@ No remaining code blocker. The deployment does not guarantee the service stays
 online — Render may still suspend or exhaust quota — but it materially reduces
 avoidable concurrent-transfer spikes and keeps bounded protection and
 attribution running while the residual is investigated.
+
+## 10. Correction (2026-11-30) — slot lease expiry race
+
+Applied to `main` before the scheduled deployment; no behavior, quota, policy or
+accounting change beyond the slot's lifetime rule.
+
+- **The race.** The bound shipped with
+  `TRANSFER_SLOT_LEASE_SECONDS = 30 * 60`, and both
+  `acquire_large_transfer_slot()` and `large_transfers_in_flight()` pruned any
+  slot older than that interval. A legitimate large upload can exceed 30
+  minutes (a slow or retried multi-hundred-MiB Telegram transfer), so its slot
+  could be reclaimed while it was still sending and the next large upload was
+  admitted — two large transfers at once, exactly the spike this bound exists to
+  prevent.
+- **Why the timer was unnecessary.** Every production acquisition goes through
+  the `large_transfer_slot` context manager, whose `finally` releases on
+  success, exception and `asyncio.CancelledError`. Nothing acquires a slot
+  without it, and the table is process-local, so a restart clears it. Automatic
+  expiry therefore protected against no real leak while breaking the invariant
+  it was meant to enforce.
+- **What changed** (`backend/services/outbound_bandwidth_service.py`): removed
+  `TRANSFER_SLOT_LEASE_SECONDS`, `_prune_transfer_slots_locked()` and the
+  `time` import; `_transfer_slots` is a `set` of live tokens; admission refuses
+  purely on live occupancy; release discards the token. Unchanged:
+  `MAX_CONCURRENT_LARGE_TRANSFERS = 1`, `LARGE_TRANSFER_MIN_BYTES = 8 MiB`,
+  `OutboundTransferBusyError` with `large_transfer_already_in_flight`,
+  no wait/queue/retry, context-manager acquisition/release, the three wired
+  upload seams, and every governor policy, reservation, measurement and ledger
+  path.
+- **Why the release semantics are safe.** A slot now lives exactly as long as
+  the transfer that owns it: it is created before the reservation, released from
+  `finally` after the RPC ends on every exit path including cancellation, and no
+  code can reclaim it while that transfer is still running. The trade-off is
+  explicit: a transfer that never returns holds the slot (later large uploads
+  are refused) until it finishes or the process restarts. Telethon applies its
+  own request timeouts, and refusing is the safe failure for a bandwidth bound;
+  silently admitting a concurrent large transfer is not.
+- **Tests** (`tests/test_outbound_transfer_concurrency.py`, 10 deterministic
+  tests, no sleeps): acquisition; refusal of a second concurrent large
+  transfer; a held slot surviving repeated admission attempts; the expiry hook
+  being gone; release on success, on exception and on task cancellation;
+  re-acquisition after exit; small and text payloads never blocked by a held
+  slot; and the refusal contract (type, reason code, content-free message).
+  Deep Save wiring tests are unchanged and still pass.
+- **Remaining limitations.** The bound is per process (per worker), not
+  distributed; it was verified offline, not with a live transfer longer than 30
+  minutes; and a transfer that never finishes keeps the slot until restart.

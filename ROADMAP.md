@@ -107,9 +107,10 @@ Intended behavior (all on the EXISTING governor and lifecycle):
 - the staged monthly policy (50/60/70/80/90 %) and the independent 4 GB monthly
   hard limit stay in force, unchanged;
 - text and owner control paths remain exempt and prioritized;
-- a large governed upload (≥ 8 MiB) now holds a process-wide, lease-based slot,
-  so two large uploads cannot run concurrently; the second is refused with a
-  bounded, content-free policy error and can be retried when the first finishes;
+- a large governed upload (≥ 8 MiB) now holds a process-wide slot for its whole
+  duration, so two large uploads cannot run concurrently; the second is refused
+  with a bounded, content-free policy error and can be retried when the first
+  finishes;
 - the existing heartbeat keeps flushing bounded aggregate counters (outbound
   bodies, inbound bodies, operations, failures, month totals and the Render
   residual) with no per-request logging.

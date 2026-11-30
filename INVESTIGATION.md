@@ -31,9 +31,8 @@ attribution layer with inbound/outbound and residual reporting.
 **One verified protection gap remained:** the policy bounds a *month*, but
 nothing bounded concurrent large transfers, so two big uploads could run at the
 same time and turn an ordinary hour into an egress spike. Egress Guard v1 adds a
-process-wide, lease-based admission bound for large governed uploads (one in
-flight), on the existing governor, with no new scheduler, worker or quota
-authority.
+process-wide admission bound for large governed uploads (one in flight), on the
+existing governor, with no new scheduler, worker or quota authority.
 
 No NAT composition was established. No byte reduction is claimed. No quota
 threshold, policy tier, schedule or feature was changed.
@@ -182,7 +181,7 @@ These are the largest part of the historical residual and remain **UNKNOWN**.
 
 ## 8. Protection added by Egress Guard v1
 
-A process-wide, lease-based admission bound for LARGE governed uploads:
+A process-wide admission bound for LARGE governed uploads:
 
 - large = declared payload ≥ 8 MiB (`LARGE_TRANSFER_MIN_BYTES`);
 - at most 1 in flight (`MAX_CONCURRENT_LARGE_TRANSFERS`);
@@ -192,15 +191,16 @@ A process-wide, lease-based admission bound for LARGE governed uploads:
   existing callers already handle as an honest refusal;
 - the slot is held across the reservation **and** the upload RPC and released
   on success, refusal, failure and cancellation (`large_transfer_slot`);
-- a 30-minute lease (`TRANSFER_SLOT_LEASE_SECONDS`) reclaims a slot abandoned by
-  a crashed/cancelled transfer, so the bound can never stick forever;
+- the slot has no time-based expiry: it is owned by its transfer until that
+  transfer exits, because a timer cannot distinguish a crashed transfer from a
+  slow one and would admit a second large transfer while the first still sends;
 - small and text payloads never take a slot, so ordinary interactive use is
   unaffected;
 - wired at the three verified large upload seams: Deep Save single, Deep Save
   album member, and file-name re-upload.
 
 Recovery is automatic: the next transfer is admitted as soon as the slot is
-released (or its lease expires).
+released by the transfer that owns it.
 
 ## 9. Egress attribution — what is measured, what is not
 
