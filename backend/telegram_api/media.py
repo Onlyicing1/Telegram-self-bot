@@ -153,38 +153,49 @@ async def send_voice(
         )
     except Exception as exc:  # noqa: BLE001 — policy denial refuses the RPC
         raise TelegramAPIError(f"send_voice refused: {exc}") from exc
-    await _reserve_voice_bytes(len(audio))
-    effective = _effective_upload_timeout(timeout)
-    upload_egress = egress.telegram_upload("telegram_self_upload", "voice")
-    upload_kwargs: dict[str, Any] = {}
-    progress_cb = upload_egress.wrap(None)
-    if progress_cb is not None:
-        upload_kwargs["progress_callback"] = progress_cb
+    from backend.services import egress_emergency
+
     try:
-        with upload_egress:
-            message = await guarded_await(
-                client.send_file(
-                    chat_id,
-                    io.BytesIO(bytes(audio)),
-                    voice_note=True,
-                    force_document=False,
-                    mime_type=mime_type,
-                    **upload_kwargs,
-                ),
-                name="telegram:send_voice",
-                timeout=effective,
-            )
-    except asyncio.TimeoutError:
-        logger.error(
-            "TELEGRAM_VOICE_TIMEOUT timeout=%.1fs — voice note was not sent in time",
-            effective,
+        admission = await egress_emergency.admit_transfer(
+            len(audio), label="voice", hold_slot=True,
         )
-        raise TelegramTimeoutError(f"send_voice timed out after {effective}s")
-    except Exception as exc:
-        if isinstance(exc, TelegramAPIError):
-            raise
-        raise TelegramAPIError(f"send_voice failed: {exc}") from exc
-    return serialize_message(message)
+    except egress_emergency.EgressEmergencyDenied as exc:
+        raise TelegramAPIError(f"send_voice refused: {exc.owner_message}") from exc
+    try:
+        await _reserve_voice_bytes(len(audio))
+        effective = _effective_upload_timeout(timeout)
+        upload_egress = egress.telegram_upload("telegram_self_upload", "voice")
+        upload_kwargs: dict[str, Any] = {}
+        progress_cb = upload_egress.wrap(None)
+        if progress_cb is not None:
+            upload_kwargs["progress_callback"] = progress_cb
+        try:
+            with upload_egress:
+                message = await guarded_await(
+                    client.send_file(
+                        chat_id,
+                        io.BytesIO(bytes(audio)),
+                        voice_note=True,
+                        force_document=False,
+                        mime_type=mime_type,
+                        **upload_kwargs,
+                    ),
+                    name="telegram:send_voice",
+                    timeout=effective,
+                )
+        except asyncio.TimeoutError:
+            logger.error(
+                "TELEGRAM_VOICE_TIMEOUT timeout=%.1fs — voice note was not sent in time",
+                effective,
+            )
+            raise TelegramTimeoutError(f"send_voice timed out after {effective}s")
+        except Exception as exc:
+            if isinstance(exc, TelegramAPIError):
+                raise
+            raise TelegramAPIError(f"send_voice failed: {exc}") from exc
+        return serialize_message(message)
+    finally:
+        admission.release()
 
 
 def _effective_upload_timeout(timeout: float | None) -> float:

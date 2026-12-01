@@ -159,6 +159,21 @@ Deliverable: an evidence-based egress map, ranked by estimated/measured
 contribution, with every uncertainty and every missing measurement documented.
 No optimization is proposed by B1 itself.
 
+### Emergency egress containment — protective intervention (IMPLEMENTED 2026-12-01)
+
+**Status:** **Implemented, tested offline and pushed.** This is not B3/B4
+optimization and makes no bandwidth-saving claim.
+
+While attribution and baseline work continue, a conservative admission layer
+(`backend/services/egress_emergency.py`) adds a per-transfer size ceiling and a
+daily governed-payload cap on top of the existing governor, and reuses the
+existing one-at-a-time large-transfer lease for concurrency (it does not create
+a second slot table). It is configuration-only (a restart is required to
+change it), preserves essential Telegram/runtime traffic, fails closed when
+accounting is unavailable in emergency mode, and can be disabled with
+`EGRESS_EMERGENCY_MODE=0`. Defaults and rationale are recorded in
+`INVESTIGATION.md`; validation is recorded in `IMPLEMENTATION_REPORT.md`.
+
 ### B2 — Egress measurement and attribution instrumentation
 
 **Status:** **Opt-in Telethon transport + HTTP-body attribution implemented and

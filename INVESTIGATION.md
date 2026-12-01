@@ -4,8 +4,9 @@
 
 **Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS), `main`
 
-**Base commit examined:** `f43de9cce1b0f62e9b859fb29536b5359ddbcc50`
-(`origin/main` at the start of this task)
+**Base commits:** examined at `f43de9cce1b0f62e9b859fb29536b5359ddbcc50`; integrated
+with `origin/main` `7992d8bbd6366ffa5b81ea703ea4b9c56da80b0d` (the emergency egress
+containment delivery) before this change was committed
 
 **Scope:** a read-only review of the deployed code paths, counters and panels,
 plus the smallest panel fix/redesign that the evidence supports. No Render API,
@@ -63,6 +64,10 @@ workspace, with the exact missing evidence named.
    Telegram's 1024-character caption ceiling, so the edit failed with
    "caption too long". **VERIFIED.**
 
+7. **An emergency containment layer now exists** (`backend/services/egress_emergency.py`,
+   merged from `origin/main`). The panel reports its real state read-only in the
+   Emergency Egress category; this investigation did not change it. **VERIFIED.**
+
 ---
 
 ## 2. What each source measures (VERIFIED)
@@ -72,6 +77,7 @@ workspace, with the exact missing evidence named.
 | Render `/v1/metrics/bandwidth` | All service egress the platform classifies | Hourly points, current UTC month (query clamped to 29 days) | Per Render service |
 | Render `/v1/metrics/bandwidth-sources` | `total` and its `http`/`websocket`/`nat`/`privatelink` classes | Hourly points | Per Render service |
 | Governor (`outbound_bandwidth_service`) | Upload payload it **admitted** through the guarded seams | UTC day / UTC month | Process + durable state |
+| Emergency containment (`egress_emergency`) | Governed transfer admission: mode, single-transfer and daily caps, concurrency, refusals | Restart-loaded config; process counters since restart | Per process |
 | Egress attribution (`observability/egress_attribution.py`) | Framed MTProto bytes per Telethon connection; HTTP request/response bodies | Process window + UTC month | Process memory, reset on restart |
 | FastAPI responses | Nothing on the application side | — | — |
 | Inbound traffic | Downloaded media and HTTP response bodies are recorded as **inbound** | — | Never egress; free on Render |
@@ -105,7 +111,7 @@ Consequences that matter for reconciliation:
 |---|---|---|
 | Dashboard/API responses (`backend/web/app.py`, `src/App.tsx`) | The dashboard polls `/api/saves`, `/api/bio`, `/api/logs` every 30 s; responses use `select("*")`, no compression middleware exists, and the API has no authentication. A left-open tab is a steady stream; a reload pulls the SPA bundle. | **No** |
 | Appearance image renditions (`/appearance/image/...`) | An eligible main page with a preview is delivered as an inline PHOTO whose web document Telegram fetches from Render; the rendition can be up to the 5 MB Telegram photo cap. Every new panel message can trigger a fetch. | **No** |
-| Telegram media uploads (Deep Save, albums, bulk send, renames, AI attachments) | The full media payload is uploaded to Telegram. Albums multiply by member count. | **Yes** (Governor) |
+| Telegram media uploads (Deep Save, albums, bulk send, renames, AI attachments) | The full media payload is uploaded to Telegram. Albums multiply by member count. | **Yes** (Governor + the emergency containment gate) |
 | Other MTProto traffic (panel sends/edits, callback answers, keepalives, profile updates, updates) | Small per operation, persistent while panels are open or the profile scheduler runs. | **No** |
 | Supabase and AI/STT/TTS HTTP requests | Request bodies (prompts, metadata, audio) and multipart framing; provider fan-out and retries multiply them. | Partly (media seams only) |
 | Render metrics calls | One metrics request per policy refresh (5-minute cache) and the opt-in source diagnostic (≤ every 6 h). | **No** (small) |
@@ -195,10 +201,12 @@ so it can cross 1024. The failure is a caption-limit defect, not a data defect.
 * Refresh re-reads only the selected view; it never expands another category.
 * An unknown/stale category key falls back to the overview with an explicit
   notice; owner authorization and the single callback router are unchanged.
-* **"Emergency Egress" is reported as "Egress Containment"** because this build
-  has no separate Emergency Mode. The category shows the real Governor policy
-  tier, durable floor, effective monthly observation, trust state and in-flight
-  large transfers, and states that no threshold or admission rule is changed.
+* **Emergency Egress** reads `egress_emergency.get_status()` (read-only): mode,
+  single-transfer limit, active/peak concurrency, in-flight bytes, the daily
+  governed cap when configured, whether new governed transfers are currently
+  allowed or refused and why, admissions/refusals since restart, and whether the
+  accounting it evaluates is trusted. A misconfiguration is shown as
+  "governed transfers are refused" with its reason, never as a normal state.
 
 ---
 
@@ -210,13 +218,14 @@ so it can cross 1024. The failure is a caption-limit defect, not a data defect.
   categories collapsed, one-at-a-time opening, Back, Refresh, owner rejection,
   stale keys, missing metrics, media/transport separation, HTTP aggregation,
   policy display, containment wording, traffic-source display, caption retry.
-* Related suites (`test_egress_attribution`, `test_egress_nat_attribution`,
-  `test_render_bandwidth_service`, `test_render_bandwidth_sources_diagnostic`,
-  `test_outbound_bandwidth_governor`, `test_outbound_bandwidth_policy`,
-  `test_outbound_transfer_concurrency`, `test_outbound_upload_governance`):
-  281 passed, 2 failed — both pre-existing and environment/date dependent (see
-  §9).
-* Full suite: **8,279 passed, 27 skipped, 6 failed** — the same six failures the
+* Related suites (`test_bandwidth_panel`, `test_render_bandwidth_panel`,
+  `test_egress_attribution`, `test_egress_nat_attribution`,
+  `test_egress_emergency`, `test_render_bandwidth_service`,
+  `test_render_bandwidth_sources_diagnostic`, `test_outbound_bandwidth_governor`,
+  `test_outbound_bandwidth_policy`, `test_outbound_transfer_concurrency`,
+  `test_outbound_upload_governance`): **318 passed, 2 failed** — both
+  pre-existing and environment/date dependent (see §9).
+* Full suite: **8,316 passed, 27 skipped, 6 failed** — the same six failures the
   repository already had before this task.
 * `compileall` and `git diff --check`: clean.
 
@@ -234,281 +243,408 @@ so it can cross 1024. The failure is a caption-limit defect, not a data defect.
   `test_private_message_db_security` and the `test_task_scheduler` recovery test
   were already failing at the base commit (documented repository state, not this
   change).
+* The emergency containment layer's own investigation and policy record is
+  preserved as Part 2 below; it was delivered before this panel work.
 
 ---
 
-# Part 2 — NAT egress attribution (prior investigation, preserved)
+# Part 2 — Emergency egress containment (prior investigation, preserved)
 
-**Date:** 2026-12-01
+# Emergency Egress Containment — Investigation and Policy Record
 
-**Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)
-
+**Investigation date:** 2026-12-01
+**Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS Telegram self-bot)
 **Branch:** `main`
+**Base commit examined:** `5fa81c366678b622fa2e22c9f1f9f9687af778bb`
+**Implementation commit:** recorded in `IMPLEMENTATION_REPORT.md` §9
+**Status:** Emergency containment implemented, tested offline and documented. No
+deployment was performed. No bandwidth reduction is claimed.
 
-**Base commit examined:** `a7570cb001a5b552f7f133fb955336ea66c8e79d`
-(source references re-checked at that commit; the investigation began at
-`050446f379920d8643d01d43a450b4bb0c1b64fe`)
+**Evidence labels**
 
-**Stage:** B1/B2 — NAT attribution investigation and the smallest supporting
-instrumentation
-
-**Status:** Investigation complete; a bounded, opt-in attribution seam is
-implemented, tested offline and not deployed. No Governor threshold, policy,
-cadence or feature behavior changed.
-
-No Render API, Supabase project, Telegram account, AI provider or web endpoint
-was contacted. No SQL was executed and no traffic was generated. The historical
-NAT/HTTP percentages quoted below are context supplied with the task; this
-workspace holds no stored diagnostic result and no `RENDER_API_KEY`, so they
-were **not** re-measured here.
-
-**Evidence labels:** **VERIFIED** = read directly from the current source at
-the base commit. **MEASURED** = an actual local, offline measurement.
-**ESTIMATED** = arithmetic from verified constants. **UNKNOWN** = not
-establishable from the workspace.
-
----
-
-## 1. Executive summary
-
-1. **Render cannot break NAT down.** The service exposes a monthly bandwidth
-   total (`/v1/metrics/bandwidth`) and a source-class split
-   (`/v1/metrics/bandwidth-sources`) whose only label is `trafficSource`, one of
-   `total`, `http`, `websocket`, `nat`, `privatelink`. There is no destination,
-   connection, host, protocol or per-subsystem breakdown. Once bytes are
-   classified as `nat`, Render offers no further decomposition. **VERIFIED.**
-2. **NAT is therefore not attributable from platform data alone.** It can only
-   be estimated from inside the process, at the boundaries where the process
-   hands bytes to a transport.
-3. **A reliable, bounded seam exists for the dominant candidate.** All Telegram
-   traffic — update reception, RPCs, media parts — travels over the Telethon
-   `Connection` objects. A counting subclass of the configured connection
-   therefore sees the MTProto payload bytes for both the self account and the
-   helper account, without packet capture, a proxy or a second client.
-   **VERIFIED** against Telethon 1.43.0 (`ConnectionTcpFull.send/recv`).
-4. **HTTP payloads are already measured** by the opt-in
-   `RENDER_EGRESS_ATTRIBUTION` hooks (exact request `Content-Length` and consumed
-   response bytes). Combining those bodies with the new transport counters gives
-   a defensible attribution of *measured application traffic* and a quantified
-   residual.
-5. **What this is not.** It is not an exact NAT meter. The transport counter
-   sees the framed MTProto payload handed to the connection codec; it does not
-   see TCP/IP headers, TLS records, DNS, retransmissions or connection setup.
-   The residual (`Render total − measured transport − measured HTTP bodies`) is
-   reported as a residual, never as a category, and may be negative when
-   Render's figure is partial or the measurement windows differ.
-6. **The mechanism is opt-in and off by default.** With
-   `RENDER_EGRESS_ATTRIBUTION` unset, the factory returns the original
-   `ConnectionTcpFull` class and the clients are constructed exactly as before.
-   **VERIFIED** by test.
-
----
-
-## 2. Root technical limitation: why NAT was previously unclassified
-
-The existing diagnostic correctly separates Render's egress into source classes,
-but a source class is not a destination. `nat` is a bucket, not an attribution:
-
-- Render reports one series per `trafficSource` for one service.
-- The application's existing counters measured **payload**, not wire bytes:
-  HTTP bodies through `httpx` hooks, Telegram media through Telethon's progress
-  callbacks. Those counters explain only part of the HTTP payload class and none
-  of the MTProto control/update traffic that shares the NAT connection.
-- Ordinary application counters cannot see TCP/IP headers, TLS records, DNS
-  queries, retransmissions or connection establishment, and they cannot see
-  traffic generated inside a library that does not expose a request boundary.
-
-Consequently the previous breakdown left NAT as one opaque 99.75% bucket even
-though the application itself is the only producer of that traffic. The missing
-piece was not a better platform query; it was a **transport boundary** inside
-the process.
-
-The historical diagnostic window (`RENDER_BANDWIDTH_SOURCES_DIAGNOSTIC=1`,
-`_WINDOW_START` 2026-11-07 to `_WINDOW_END` 2026-11-13) and the current-month
-mode both read the same source-class series. Neither can produce a finer split
-because Render does not publish one. **VERIFIED** from
-`backend/services/render_bandwidth_sources_diagnostic.py`.
-
----
-
-## 3. What Render actually exposes (source-verified)
-
-| Capability | Endpoint / symbol | Granularity | Limits |
-|---|---|---|---|
-| Service bandwidth total | `/v1/metrics/bandwidth` (`render_bandwidth_service.py`) | one series for the service, daily/monthly bytes | 8 s timeout; 29-day lookback; partial-month flags; duplicate timestamps rejected |
-| Bandwidth by source class | `/v1/metrics/bandwidth-sources` (`render_bandwidth_sources_diagnostic.py`) | one series per `trafficSource` | same window/lookback limits; opt-in diagnostic; read-only |
-| Source classes | `_TRAFFIC_SOURCES = ("total","http","websocket","nat","privatelink")` | aggregate per class | no destination, host, port, connection or service label |
-| Destination-level data | — | **not exposed** | no API in the inspected source reads one |
-| Protocol-level data | — | **not exposed** | `http` vs `websocket` vs `nat` is the finest class |
-| Per-connection data | — | **not exposed** | no connection identifiers |
-
-Both readers validate that the label `resource` (or `service`) equals the
-Render-injected `RENDER_SERVICE_ID`, so the metric can only be read for this
-service. Neither reader accepts a caller-supplied service id. **VERIFIED.**
-
-Interpretation of the classes is only as precise as the label name: `nat` is
-traffic that Render classifies as NAT, not necessarily "all Telegram traffic".
-The documentation available inside the repository does not define whether an
-outbound HTTPS API call is counted as `http` or `nat`; therefore this
-investigation does **not** equate either class with a subsystem.
-
----
-
-## 4. Network paths inspected
-
-| Path | Transport | Can the process count its bytes? | Existing coverage |
-|---|---|---|---|
-| Telegram self account: updates, RPCs, control | MTProto over TCP (Telethon `ConnectionTcpFull`) | **Yes**, at `Connection.send/recv` | new transport counter |
-| Telegram self media upload/download | same MTProto connection | **Yes** at transport; payload separately via progress callback | transport + `telegram_upload` / `record_telegram_download` |
-| Telegram helper account: RPCs, inline results, panel edits | MTProto over TCP | **Yes**, same seam, separate bucket | new transport counter |
-| Supabase PostgREST | HTTPS via `httpx` (HTTP/1.1 pinned) | **Yes**, request body / consumed response body | existing HTTP hooks |
-| Supabase Storage | HTTPS via `httpx` | **Yes**, same hooks | existing HTTP hooks |
-| AI providers, discovery | HTTPS via `httpx` | **Yes**, same hooks | existing HTTP hooks |
-| STT/TTS providers | HTTPS via `httpx` | **Yes**, same hooks | existing HTTP hooks |
-| Render metrics API | HTTPS via `httpx` | **Yes**, same hooks | existing HTTP hooks |
-| Web search | HTTPS via `httpx` | **Yes**, same hooks | existing HTTP hooks |
-| Web server responses (SPA, guide, appearance image) | inbound request → response body | **No** app-side egress counter; Render counts the response | none |
-| DNS | resolver, library-internal | **No** | none |
-| TLS records / TCP-IP headers / retransmits | kernel/stack | **No** (without packet capture) | none |
-
-Telethon constructs one TCP connection per client and multiplexes every RPC and
-media part over it; the helper bot uses a second client and therefore a second
-connection. No proxy or custom transport is configured in either factory.
-**VERIFIED** (`backend/bot/client.py`, `backend/helper/client.py`).
-
----
-
-## 5. Attribution feasibility
-
-### 5.1 Mechanisms evaluated
-
-| Mechanism | Verdict | Reason |
-|---|---|---|
-| Render `/bandwidth-sources` | Insufficient | source class only; no destination split |
-| Application payload counters alone | Insufficient for NAT | measure payload, not wire; miss control/update traffic |
-| Packet capture / eBPF / privileged networking | Rejected | not supported by the Render runtime model and out of scope |
-| Forward proxy | Rejected | adds a hop, new failure mode and its own traffic; not justified |
-| `httpx` event hooks | Adopted (already exists) | exact body sizes at the request boundary, no packet inspection |
-| Telethon `Connection` subclass | **Adopted** | sees all MTProto payloads for both clients, delegates unchanged |
-| `MTProtoSender` instrumentation | Rejected | deeper coupling and does not add destination information |
-
-### 5.2 What is measurable, and how exactly
-
-- **Telegram transport bytes**: `len(data)` on `Connection.send` after the base
-  call accepts it, and `len(data)` on `Connection.recv` when it returns a
-  frame. This is the framed MTProto payload; the TCPFull 4-byte length prefix
-  (when that mode is used), TCP/IP headers, TLS (if a proxy adds it), DNS and
-  retransmissions are **not** included. It is exact for what the codec was
-  handed, not for link-layer bytes.
-- **HTTP outbound bodies**: `Content-Length` of the request httpx actually
-  sends, including JSON/multipart framing. Headers, TLS and TCP are excluded.
-- **HTTP inbound bodies**: bytes consumed by the application; separate channel,
-  never added to egress.
-- **Media payload**: existing progress/down­load trackers; a **subset** of the
-  Telegram transport, reported for visibility and never added to it.
-
-### 5.3 What remains impossible without provider support
-
-Destination-level NAT attribution, per-connection breakdown, DNS bytes,
-retransmission volume, TLS/TCP overhead, and a split of Telegram transport into
-"updates vs RPC vs media" beyond the media payload subset. These are stated as
-limitations, not estimated into the report.
-
----
-
-## 6. Selected mechanism
-
-**A counting subclass of the configured Telethon `Connection`, installed only
-when `RENDER_EGRESS_ATTRIBUTION=1`, plus a bounded report line built from the
-existing counters.**
-
-Why this is the smallest viable design:
-
-- It reuses the existing opt-in flag, lock, window/month model, reset semantics
-  and flush lifecycle. No new scheduler, client, loop, task or poll.
-- It adds no network request. The bytes are counted where the library already
-  hands them to the socket; nothing is read, copied or re-sent.
-- It preserves the exact connection class, its constructor, proxy support and
-  error behavior. Disabled, the factory returns the original class unchanged.
-- It measures the only path that can plausibly dominate NAT (the long-lived
-  Telegram MTProto connections) and keeps the already-measured HTTP bodies
-  separate.
-
-Categories:
-
-| Category | Meaning |
+| Label | Meaning |
 |---|---|
-| `telegram_self_transport` | outbound/inbound framed MTProto bytes for the self account |
-| `telegram_helper_transport` | the same for the helper bot |
-| `telegram_self_upload` | media payload uploaded (existing; subset of transport) |
-| `telegram_download` | media payload downloaded (existing; inbound only) |
-| `supabase_rest`, `supabase_storage`, `ai_provider`, `ai_discovery`, `stt_provider`, `tts_provider`, `render_api`, `other_known_http` | HTTP request bodies (existing) |
-
-Report shape (one line per flush, fixed fields, no free text):
-
-```
-[EGRESS_ATTRIBUTION_REPORT] window=… method=telethon_transport+http_body
-scope=process coverage=partial period_start=… period_end=…
-telegram_self_out_bytes=… telegram_self_in_bytes=…
-telegram_helper_out_bytes=… telegram_helper_in_bytes=…
-telegram_media_payload_out_bytes=… telegram_download_payload_in_bytes=…
-other_http_out_bytes=… other_http_in_bytes=…
-render_monthly_bytes=… attributed_month_bytes=… residual_bytes=…
-note=transport_excludes_tcp_tls_dns_retransmits
-```
-
-`residual_bytes` is `render_monthly_bytes − (transport outbound month + other
-HTTP outbound month)`. It is `-` when Render's value is unavailable, and it is
-never assigned to a category. It can legitimately be negative when the month is
-partial or the two windows do not align.
-
-**Reset behavior:** window counters flush at most every 300 s through the
-existing heartbeat, month counters roll on the UTC month, and all counters reset
-to zero on process restart. Nothing is persisted; a restart is a new measurement
-period, exactly as the module already documents.
+| **VERIFIED** | Established directly from the current source, tests or configuration at the examined commit. |
+| **REPORTED** | A production observation supplied with the task or recorded by an earlier investigation; not re-measured here. |
+| **ESTIMATED** | Arithmetic from verified or reported values, with the method shown. |
+| **UNKNOWN** | Cannot be established from the available evidence. |
 
 ---
 
-## 7. Overhead
+## 1. Why an emergency layer exists
 
-| Resource | Cost |
-|---|---|
-| Network | **None** — no request is made for attribution |
-| CPU | one `len()` plus one short lock-protected dict update per `send`/`recv` frame; disabled by default |
-| Memory | two categories × five integers × two windows (window + month) |
-| Logging | at most one aggregate line per 300 s (existing flush), plus the new single report line at the same flush; no per-frame logs, no payload content |
-| Latency | a bounded lock hold (microseconds) after the base send/recv completes; no extra await on the I/O path beyond the counter |
-| Failure impact | every measurement path is wrapped; a failure increments the existing bounded `measurement_failures` and never changes the transfer |
+The deployed Self Bot's Render outbound bandwidth is rising faster than the
+project can attribute it. The task supplied these observations:
 
-During a large media transfer the counter is exercised once per MTProto frame
-(part), not once per byte. That is the lowest practical granularity at this
-seam.
+- Render classifies nearly all outbound bandwidth as Service-Initiated/NAT.
+- The latest dashboard snapshot showed approximately **143 MB** of monthly
+  usage (**REPORTED**, not re-measured by this task).
+- Application-level attribution is deployed, but a substantial part of
+  Render's bandwidth remains unexplained.
+- Telegram Self MTProto is a significant measured contributor.
+- HTTP body traffic is measurable and can spike.
+- Large Telegram media transfers can produce multi-megabyte bursts.
+
+Waiting for a full month of attribution before acting was explicitly rejected.
+This stage therefore adds a **conservative, reversible, configuration-only
+admission layer** on top of the existing governor. It reduces the blast radius
+of the controllable, high-cost payload paths without touching Telegram
+connectivity, update reception, the runtime supervisor, scheduling cadence or
+any essential control traffic.
+
+The layer is containment, not optimization. It does not establish which
+subsystem consumes the most bandwidth, and it does not claim to solve the
+bandwidth problem.
 
 ---
 
-## 8. Remaining unknowns and what live data must resolve
+## 2. Scope and explicit non-goals
 
-| Question | Status | Evidence needed |
+### In scope
+
+- Inspect the deployed transfer paths and the existing governor/policy.
+- Add admission for large or potentially expensive payload transfers.
+- Add an explicitly named, reversible emergency mode.
+- Reuse the existing ledger, reservations, hard limit and staged policy.
+- Expose bounded status through the existing Bandwidth Usage panel.
+- Add focused tests and document limits, defaults and remaining risk.
+
+### Not done (explicitly prohibited or out of scope)
+
+- No change to Telegram update reception, connection lifecycle, reconnect,
+  keepalive, heartbeat cadence or `RuntimeSupervisor`.
+- No second scheduler, executor, Telegram client, quota engine or accounting
+  ledger.
+- No change to `Taskloom`/scheduler polling cadence or task semantics.
+- No disabling of AI, media, automation, the helper bot or database features.
+- No Supabase schema change, SQL execution or migration.
+- No change to the existing daily/monthly limits, staged tiers or 4 GB hard
+  limit.
+- No modification of `DATABASE_ARCHITECTURE.md`.
+- No deployment to Render.
+- No live traffic experiment and no fresh production measurement.
+
+---
+
+## 3. Current limits and governor behavior (VERIFIED)
+
+`backend/services/outbound_bandwidth_service.py` is the single accounting and
+policy authority.
+
+| Item | Value | Behavior |
 |---|---|---|
-| What share of Render's `nat` is Telegram self transport? | **UNKNOWN** | enable the flag in production for a full UTC month; compare `telegram_self_out_bytes` with `bandwidth-sources` `nat` |
-| What share is the helper bot? | **UNKNOWN** | same run, `telegram_helper_out_bytes` |
-| What share is outbound HTTP (Supabase, AI, STT/TTS)? | **UNKNOWN** | `other_http_out_bytes` vs `nat`/`http` classes and the total |
-| How large is TLS/TCP/DNS/retransmission overhead? | **UNKNOWN** | residual over a month, with the platform total not partial |
-| Which Telegram operation dominates: updates, RPCs or media? | **UNKNOWN** | media payload subset gives a lower bound only; a finer split would need sender-level tagging, not implemented |
-| Does Render count outbound API calls as `nat` or `http`? | **UNKNOWN** | compare a known HTTP-only period against both classes |
-| Is the historical 99.75% NAT figure still representative? | **UNKNOWN** | a fresh `bandwidth-sources` read over the same window |
+| Daily ledger limit | `150_000_000` bytes | A reservation above it raises `OutboundBandwidthExceededError(period="daily")`. |
+| Monthly ledger limit | `4_000_000_000` bytes | Same, `period="monthly"`. |
+| Monthly hard limit | `4_000_000_000` bytes (`MONTHLY_HARD_LIMIT_BYTES`) | Independent stop; reached or crossed by a proposed reservation refuses governed non-text payloads. |
+| Staged policy | 50 / 60 / 70 / 80 / 90 % at 2.0 / 2.4 / 2.8 / 3.2 / 3.6 GB | Cumulative action-class restrictions (automatic media → bulk → provider media → uploads → text-only). |
+| Text exemption | ≤ 32 KiB explicitly accounted | Larger "text" payloads are treated as unknown media. |
+| Persistence | `panel_settings.outbound_bandwidth_state` JSONB | Reservations survive restart; no separate RAM ledger. |
+| Serialization | Process-wide `threading.Lock` | Read → check → write → confirm inside one process; **not** a distributed lock. |
+| Measurement | `max(Render month, governor month, persisted floor)` | Never summed, so a byte counted by both is not double-counted. |
+| Trust | Render must be fresh (≤ 3 h), same UTC month, well-formed; governor state must be readable | Media is denied when the measurement is unavailable, untrusted or partial. |
 
-No optimization decision is justified until at least the first four rows have
-live data.
+The governor is fail-closed: no database, an unreadable/malformed row, a refused
+or unconfirmed write, and an unavailable/untrusted measurement all deny the
+payload rather than being read as zero.
+
+### Existing admission points
+
+An existing process-wide **large-transfer lease** (`large_transfer_slot`,
+`MAX_CONCURRENT_LARGE_TRANSFERS = 1`, threshold `LARGE_TRANSFER_MIN_BYTES =
+8 MiB`) is held by Deep Save and file-name rename around their reservation and
+the transfer RPC. It bounds simultaneous large uploads. This stage REUSES that
+lease and does not add a second slot table.
+
+| Path | Existing protection before this stage |
+|---|---|
+| Deep Save (single) | Declared-size policy check before download; reservation before upload. |
+| Deep Save (album) | Pre-flight per-member declared-size check and policy check; reservation per member before its upload. |
+| Save by Link | Follows `execute_save`; same as above. |
+| File-name rename (download → re-upload) | Policy check before download; reservation after download, before upload. |
+| Voice note | Policy + reservation before upload. |
+| AI result attachment | Policy + reservation before upload. |
+| OCR / STT provider upload | Policy + reservation (including base64 expansion for Gemini); STT fallback re-reserves per attempt. |
+| Appearance Storage upload | Reservation before upload. |
+| Anti-edit Storage snapshot | Reservation before upload (path currently has no call site — see §7). |
 
 ---
 
-## 9. Explicit non-goals honored
+## 4. Gaps the emergency layer closes (VERIFIED)
 
-No packet capture, proxy, second client, extra update loop, scheduler, daemon or
-periodic poll was introduced. No Governor threshold, percentage, hard limit,
-reservation, admission policy, concurrency limit, size threshold or slot was
-changed. No scheduling, polling, AI quota, media quota or Telegram behavior was
-changed. No feature was disabled or throttled. No SQL, migration or Supabase
-change was made. No deployment was performed. `DATABASE_ARCHITECTURE.md` was not
-modified.
+1. **No admission before download.** The existing lease bounds simultaneity at
+   the upload boundary, but a large transfer could download first and only then
+   discover that the lease was busy. Admission now consults the lease before a
+   download, and holds that same lease for paths that do not acquire it at
+   upload.
+2. **No global per-transfer ceiling.** A single Deep Save could carry the
+   configured `max_deep_save_mb` (default 50 MiB; DB-bounded 1–500 MiB), and an
+   album up to 10 such members. The ledger bounded the month, not one transfer.
+3. **No post-download size check for a single Deep Save.** `_deep_save_one`
+   checked the *declared* `file_size` before download; a message that declared
+   less than it carried could still be downloaded and then uploaded. (The album
+   path already re-checked each member after download.)
+4. **No pre-download check for rename.** The saved item was downloaded before
+   its size was reconsidered; only the upload reservation bounded it.
+5. **No stricter emergency daily sub-budget.** The daily ledger allows
+   150,000,000 bytes; there was no way to hold governed transfers to a smaller
+   daily figure during an incident.
+6. **No single, named, reversible switch** that tightens all of the above
+   without changing code.
+
+The existing ledger already prevented *collective* budget overrun at the
+reservation boundary; the gap was burst shape, transfer size and pre-download
+behavior, not double spending.
+
+---
+
+## 5. Emergency containment design
+
+`backend/services/egress_emergency.py` adds only admission decisions:
+
+- a hard per-transfer size ceiling;
+- a pre-download check of the existing large-transfer lease, and holding that
+  same lease for paths that do not already acquire it (no second slot table);
+- a stricter daily governed-payload cap evaluated against the **same persisted
+  daily ledger**;
+- deterministic refusal codes and a bounded status snapshot.
+
+It never reserves, records or refunds bytes. Every transfer still calls
+`reserve_outbound_bytes` exactly once immediately before transmission, so a
+transfer is counted once.
+
+### Admission order
+
+1. Configuration must be valid; otherwise refuse (`emergency_invalid_configuration`).
+2. The requested/declared size must fit the configured ceiling
+   (`emergency_transfer_too_large`).
+3. If a daily cap is configured or emergency mode is on, the existing ledger
+   must be readable (`emergency_accounting_unavailable` otherwise — fail closed).
+4. `daily_used + size` must fit the configured daily cap
+   (`emergency_daily_transfer_budget`).
+5. `monthly_used + size` must stay below the existing 4 GB hard limit
+   (`emergency_monthly_egress_budget`).
+6. For a large transfer (≥ 8 MiB), the existing one-at-a-time lease must be
+   free (`emergency_concurrent_transfers`); denial is immediate, never queued.
+   Paths that do not acquire the lease at upload hold it from admission; Deep
+   Save and rename re-check it authoritatively at upload.
+
+Admission reads only the local persisted ledger. It makes **no HTTP request**
+and never calls the Render API.
+
+### Fail-closed rules
+
+- In emergency mode, unavailable accounting refuses the transfer before any
+  download.
+- In normal mode, unavailable accounting without a configured cap defers to the
+  governor, whose reservation still fails closed before the payload leaves.
+- A configured cap that cannot be evaluated (accounting unavailable) refuses;
+  it is never treated as unlimited.
+- Invalid configuration refuses all governed transfers rather than silently
+  falling back to permissive defaults.
+- A refusal does not leave the existing lease held: a lease acquired by
+  admission is released when a later check refuses, and otherwise by the
+  caller's `finally`.
+
+### What remains unchanged
+
+- The governor, its ledger, its limits, its tiers and its hard limit.
+- The existing large-transfer lease: same one-at-a-time bound, same 8 MiB
+  threshold, same acquisition/release semantics. Admission never loosens it and
+  never creates a second lease.
+- The staged policy snapshot and its five-minute refresh in the existing
+  heartbeat (no new polling).
+- Telegram connectivity, update loops, keepalive, reconnect and supervisor.
+- The task scheduler and every polling cadence.
+- Text messaging, AI text requests, PostgREST traffic and web endpoints.
+
+---
+
+## 6. Configuration and defaults
+
+All variables are optional. A change requires a process restart/redeploy:
+Render does not hot-reload environment variables into a running process.
+
+| Variable | Default | Valid range | Meaning |
+|---|---|---|---|
+| `EGRESS_EMERGENCY_MODE` | off | `1/true/yes/on` or `0/false/no/off` | Enables emergency limits. Any other value is invalid and refuses transfers. |
+| `EGRESS_EMERGENCY_MAX_TRANSFER_MB` | `10` | 1–500 | Per-transfer ceiling while emergency mode is on. |
+| `EGRESS_EMERGENCY_DAILY_MB` | `64` | 1–150 | Daily governed-payload cap while emergency mode is on. |
+| `EGRESS_TRANSFER_MAX_MB` | `0` (disabled) | 0–500 | Additional per-transfer ceiling in normal mode. |
+| `EGRESS_TRANSFER_DAILY_MB` | `0` (disabled) | 0–150 | Additional daily governed-payload cap in normal mode. |
+
+Concurrency is **not** a new configuration dimension. The existing lease fixes
+one large transfer (≥ 8 MiB) in flight; this stage neither raises that bound nor
+introduces a competing one.
+
+`MB` in these names means MiB (1024 × 1024 bytes), matching
+`max_deep_save_mb`. The existing governor limits are decimal bytes; the
+effective cap is always the lower of the two, never a replacement.
+
+When both normal and emergency ceilings are configured, the tighter one wins.
+
+### Why these defaults
+
+- **10 MiB per transfer:** below the 50 MiB Deep Save default and far below the
+  500 MiB DB maximum; large enough for ordinary photos, voice notes and short
+  documents. It does not change the configured `max_deep_save_mb`; it adds an
+  independent ceiling.
+- **One large transfer in flight:** inherited unchanged from the existing
+  lease. It prevents a burst of simultaneous large uploads; the owner can retry
+  after the active transfer finishes, and refusals are immediate and
+  deterministic.
+- **64 MiB/day:** 42.7 % of the existing 150,000,000-byte daily ledger. Even if
+  sustained for a 31-day month it is ≈2.18 GB, leaving headroom below the 4 GB
+  monthly hard limit for non-governed traffic. This is a ceiling, not an
+  expected usage figure.
+
+No new monthly quota is introduced. The existing 4 GB hard limit and the staged
+policy remain authoritative.
+
+---
+
+## 7. Path coverage
+
+### Protected by the new layer
+
+Every row below also consults the existing lease before a large (≥ 8 MiB)
+operation and holds that same lease where its upload path does not already
+acquire it.
+
+| Path | Admission point | Size signal | Reservation still applied |
+|---|---|---|---|
+| Deep Save (single) | `execute_save`, before `_deep_save_one` | Declared size; re-checked from real downloaded bytes before upload | Yes, before upload |
+| Deep Save (album) | `execute_save`, before `_deep_save_album` | Sum of declared member sizes; each member re-checked after download | Yes, per member |
+| Save by Link | Same `execute_save` pipeline | Same | Yes |
+| File-name rename | Before download, from the saved row's `file_size`; actual size re-checked after download | Row metadata / real bytes | Yes |
+| Voice note | Before upload | Real audio buffer | Yes |
+| AI result attachment | Before upload | Real payload | Yes |
+| OCR provider upload | Before recognition | Real image bytes | Yes (engine) |
+| STT provider upload | Before recognition (one admission for the whole chunk/pass/fallback operation) | Real audio bytes | Yes (per engine attempt) |
+| Appearance Storage upload | Before upload | Real object bytes | Yes |
+
+### Not protected, by design or because there is no local payload
+
+| Path | Why |
+|---|---|
+| Telegram update reception, RPCs, keepalive, reconnect | Essential connectivity; explicitly preserved. |
+| Text messages, panel edits, callbacks, inline results | Small control payloads; restricting them would risk controllability. |
+| PostgREST reads/writes, AI text requests, web responses | Not media transfers; request bodies are small and already bounded elsewhere. Response bytes are ingress, not outbound request-body egress. |
+| Telegram forward/copy retrieval (`do_retrieve`) | Telegram performs the forward server-side; the bot uploads no media payload. Existing staged policy still applies. |
+| Helper bot panels | Text/inline results only; no media upload path in the helper. |
+| Anti-edit Storage snapshot | Its function currently has **no call site**; its existing reservation remains if it is ever wired. |
+| Single Deep Save in normal mode, declared size wrong | Normal mode has no containment ceiling, so only the existing `max_deep_save_mb` declared-size check applies. This is unchanged behavior; emergency mode closes it. |
+| MTProto/NAT traffic, TLS/TCP overhead, un-hooked HTTP | The application cannot selectively throttle these without altering connectivity. Their composition remains **UNKNOWN**. |
+| Web response bodies | Served to clients; not an outbound *request* payload and not part of this admission layer. |
+
+---
+
+## 8. Essential traffic deliberately preserved
+
+- `RuntimeSupervisor`, `client.run_until_disconnected()`, reconnect/rebuild and
+  the recovery lock.
+- Telegram update handlers, `NewMessage` dispatch, callback gate and panel
+  lifecycle.
+- Heartbeat (30 s), keepalive (existing cadence), failsafe and profile scheduler.
+- Task scheduler cadence, occurrence claiming, Taskloom execution and answers.
+- Helper bot lifecycle and inline control panels.
+- Text commands (`Menu`) and AI text requests.
+- Database/PostgREST behavior and the read-only dashboard API.
+
+The containment layer is invoked only by payload-transfer operations. It cannot
+deny an update, a callback, a heartbeat, a scheduler wake or a text response.
+
+---
+
+## 9. Measurement trust and limits
+
+- Admission reads the **governor ledger**, which counts only governed
+  application payloads that call `reserve_outbound_bytes`. It is not a
+  measurement of Render's total egress.
+- Render's platform metric remains the only aggregate source. Its
+  `trafficSource` semantics (`nat` vs `http`) are **UNKNOWN** in this
+  repository. The historical observation (NAT ≈ 99.8 % of reported points,
+  HTTP ≈ 0.2 %) is **REPORTED**, not re-measured here.
+- The existing staged policy still requires a trusted Render observation for
+  media at runtime; admission does not replace or relax that check.
+- A limited ledger can be below the platform total while still being accurate
+  for what it counts. Admission decisions are therefore conservative for
+  governed payloads, not proof about the remaining platform traffic.
+- No fresh production measurement, API call or live experiment was performed.
+
+---
+
+## 10. Counters, restart and refusal behavior
+
+- The active large-transfer count comes from the existing governor lease.
+  Admission counters (`admitted`, `refused`, per-reason counts, in-flight
+  bytes) are **process-local** and reset on restart/redeploy.
+- The persisted ledger is unchanged and survives restart. Reservations are never
+  refunded by this layer.
+- Slots are released in `finally`, including cancellation and exceptions;
+  release is idempotent and cannot make the active count negative.
+- A denied transfer returns a deterministic reason code and a bounded sentence.
+  Deep Save/rename/voice/attachment/OCR/STT surface it through their existing
+  error channel; a Storage upload raises and is not performed.
+- The Bandwidth Usage panel shows: mode, effective transfer ceiling, concurrent
+  active/max/peak, accounting trust, daily governed cap and remaining (when
+  configured and trusted), whether new transfers are allowed, the current
+  refusal reason, and process totals since restart.
+- Refusal logs are one bounded `WARNING` line with reason, internal label and
+  byte counts. They contain no message content, file names, chat ids,
+  credentials or session data.
+
+---
+
+## 11. Remaining risks
+
+1. **NAT/MTProto dominance is not addressed.** The layer cannot reduce
+   connection, keepalive or protocol traffic without risking connectivity.
+2. **The configured ceilings are policy, not measured optima.** 10 MiB and
+   64 MiB/day are conservative choices; real workload data may justify
+   different values.
+3. **Normal-mode Deep Save still trusts the declared size** for its
+   `max_deep_save_mb` check. Emergency mode adds an actual-size check, but
+   normal mode does not. Raising this as a separate change requires evidence.
+4. **Provider request bodies can exceed the raw input ceiling** after base64
+   encoding (Gemini). Admission caps the raw payload; the reservation counts
+   the expanded payload. The two are intentionally separate and documented.
+5. **The ledger and the large-transfer lease are process-serialized, not
+   distributed.** A multi-instance deployment would not share them. The project
+   deploys one runtime.
+6. **Configuration errors refuse transfers** until corrected and restarted. That
+   is deliberate fail-closed behavior, but it is an operational footgun if a
+   typo is deployed.
+7. **Small transfers can still be frequent.** The daily cap bounds total
+   transfer volume, not request frequency.
+8. **No savings are claimed.** The effect on Render's monthly number is unknown
+   until production data is compared.
+
+---
+
+## 12. Test evidence
+
+- New focused tests: `tests/test_egress_emergency.py` (36 tests) — mode parsing,
+  invalid configuration, size ceilings, concurrency, concurrent daily-cap
+  admission, actual-size re-check and growth, unavailable accounting, no
+  reservation double-count, no Render call, status/refusal reporting,
+  exception-safe release, and a pre-download Deep Save refusal.
+- Merged focused suites (new + transfer-concurrency + save/rename/album/panel):
+  **208 passed**.
+- Media/voice/appearance suites: **587 passed**.
+- Full suite (excluding the unrelated pre-existing untracked test file):
+  **8,319 passed, 6 failed, 27 skipped**. All six failures were reproduced on the
+  base commit `5fa81c3` and are pre-existing; none is caused by this change.
+  The exact list is in `IMPLEMENTATION_REPORT.md` §8.
+
+---
+
+## 13. Next action
+
+1. Deploy with emergency mode enabled and the documented defaults, then observe
+   the existing Bandwidth Usage panel and Render's metric.
+2. Keep `RENDER_EGRESS_ATTRIBUTION=1` enabled for a bounded observation window
+   and reconcile the ledger against Render's aggregate.
+3. Use that evidence before changing any default, adding a new limit, or
+   claiming a bandwidth reduction.
+4. Do not treat this containment as B4 optimization: B3 (baseline/hotspots) and
+   B5 (measured validation) are still required.

@@ -46,7 +46,7 @@ CATEGORIES: tuple[tuple[str, str], ...] = (
     ("helper", "Helper Traffic"),
     ("http", "HTTP Traffic"),
     ("governor", "Governor Accounting"),
-    ("containment", "Egress Containment"),
+    ("emergency", "Emergency Egress"),
     ("daily", "Daily Statistics"),
     ("monthly", "Monthly Statistics"),
     ("diagnostics", "Diagnostics"),
@@ -83,6 +83,15 @@ def _percent(used, limit) -> str:
     if limit_i <= 0:
         return "—"
     return f"{used_i / limit_i * 100:.1f}%"
+
+
+def _mib(value) -> str:
+    """A byte count in MiB, as the containment configuration states it."""
+    try:
+        count = max(0, int(value))
+    except (TypeError, ValueError):
+        return "—"
+    return f"{count / (1024 * 1024):.1f} MiB"
 
 
 def _number(value) -> str:
@@ -561,39 +570,85 @@ async def _governor_view() -> tuple[str, str, list]:
     return title, _compose(lines, title=title), _refresh_button("governor")
 
 
-async def _containment_view() -> tuple[str, str, list]:
-    from backend.services import outbound_bandwidth_service as governor_service
+async def _emergency_view() -> tuple[str, str, list]:
+    """The real emergency egress containment status, read-only."""
+    from backend.services import egress_emergency
 
     governor = await _governor_usage()
-    policy = _policy_snapshot()
     try:
-        in_flight = governor_service.large_transfers_in_flight()
-    except Exception:  # noqa: BLE001
-        in_flight = None
-    tier = policy.get("tier", governor.get("policy_tier"))
+        status = await egress_emergency.get_status(usage=governor)
+        status = status if isinstance(status, dict) else {"valid": False, "error": "unexpected containment status"}
+    except Exception as exc:  # noqa: BLE001 — never fabricate a state
+        status = {
+            "valid": False,
+            "error": f"containment status read failed ({type(exc).__name__})",
+        }
+
+    if status.get("valid") is False:
+        lines = [
+            f"{sym.STATE_WARNING} **Misconfigured — governed transfers are refused**",
+            str(status.get("error") or "The containment configuration could not be read."),
+            "",
+            "_Nothing was changed by opening this view._",
+        ]
+        title = "Emergency Egress"
+        return title, _compose(lines, title=title), _refresh_button("emergency")
+
+    limits = status.get("limits") or {}
+    process = status.get("process") or {}
+    usage = status.get("usage") or {}
+    max_transfer = limits.get("max_transfer_bytes")
+    daily_cap = limits.get("daily_cap_bytes")
+    max_concurrent = int(limits.get("max_concurrent") or 0)
+    active = int(process.get("active") or 0)
+    inflight = int(process.get("inflight_bytes") or 0)
+    mode = "ON" if status.get("enabled") else "OFF"
+
     lines = [
-        "**Egress containment**",
-        "_No separate Emergency Mode exists in this build. Containment is the "
-        "Governor's staged policy tier applied to governed uploads; this panel "
-        "reports it and changes nothing._",
-        "",
-        f"Tier {_period(tier)}% (0 = no stage reached)",
-        f"Effective month {_format_bytes(policy.get('effective_monthly_bytes'))}",
-        f"Durable floor {_format_bytes(policy.get('policy_floor_bytes', governor.get('policy_floor_bytes')))}",
-        f"Policy trusted {'yes' if policy.get('trusted') else 'no'}",
+        f"**Mode:** {mode} · a change requires a restart/redeploy",
+        "**Single-transfer limit:** "
+        + (_mib(max_transfer) if max_transfer else "existing per-path limit only"),
+        f"**Concurrent transfers:** {active} active of {max_concurrent} "
+        f"(peak {int(process.get('peak_active') or 0)})",
+        "**Accounting:** " + ("trusted" if usage.get("available") else "unavailable"),
     ]
-    if policy.get("measurement_status"):
-        lines.append(f"Measurement {_period(policy.get('measurement_status'))}")
-    if policy.get("measurement_detail"):
-        lines.append(str(policy.get("measurement_detail")))
+    if inflight:
+        lines.append(f"**In-flight:** {_format_bytes(inflight)}")
+    if daily_cap:
+        used = int(usage.get("daily_used_bytes") or 0)
+        remaining = usage.get("daily_remaining_bytes")
+        line = (
+            "**Daily governed cap:** "
+            f"used {_format_bytes(used)} of {_format_bytes(daily_cap)}"
+        )
+        if remaining is not None:
+            line += f" · remaining {_format_bytes(remaining)}"
+        lines.append(line)
+
+    allowed = status.get("transfers_allowed") is True
+    large_allowed = status.get("large_transfers_allowed") is True
+    if not allowed:
+        line = f"refused ({status.get('refusal_reason') or 'unavailable'})"
+    elif not large_allowed:
+        large_min = limits.get("large_transfer_min_bytes")
+        line = (
+            f"allowed below {_mib(large_min)} · large transfers refused "
+            "(large upload already in flight)"
+        )
+    else:
+        line = "allowed"
     lines.extend([
+        f"**New governed transfers:** {line}",
+        "**Since restart:** "
+        f"{int(process.get('admitted') or 0)} admitted · "
+        f"{int(process.get('refused') or 0)} refused"
+        + (f" · last {process.get('last_refusal')}" if process.get("last_refusal") else ""),
         "",
-        f"Large transfer slots {_number(in_flight)} in flight (max 1 at ≥8 MiB)",
-        "_Thresholds, reservations, admission rules and transfer behaviour are "
-        "unchanged by this view._",
+        "_Status comes from the existing containment service; this view changes "
+        "no threshold, limit or admission rule._",
     ])
-    title = "Egress Containment"
-    return title, _compose(lines, title=title), _refresh_button("containment")
+    title = "Emergency Egress"
+    return title, _compose(lines, title=title), _refresh_button("emergency")
 
 
 async def _daily_view() -> tuple[str, str, list]:
@@ -725,7 +780,7 @@ _VIEWS = {
     "helper": _helper_view,
     "http": _http_view,
     "governor": _governor_view,
-    "containment": _containment_view,
+    "emergency": _emergency_view,
     "daily": _daily_view,
     "monthly": _monthly_view,
     "diagnostics": _diagnostics_view,

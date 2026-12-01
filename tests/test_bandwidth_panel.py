@@ -29,6 +29,7 @@ from backend.bot.handlers import misc
 from backend.helper.panel_registry import get_panel_parent, has_panel
 from backend.helper.panels import get_action, get_panel
 from backend.observability import egress_attribution as attribution_mod
+from backend.services import egress_emergency
 from backend.services import outbound_bandwidth_service as governor
 from backend.services import render_bandwidth_service as render_bw
 from backend.services import render_bandwidth_sources_diagnostic as sources_mod
@@ -156,7 +157,38 @@ def _attribution(**overrides) -> dict:
     return base
 
 
-def _stub(monkeypatch, *, usage=None, render=None, policy=None, snapshot=None, sources=None):
+def _emergency(**overrides) -> dict:
+    base = {
+        "valid": True,
+        "enabled": True,
+        "limits": {
+            "max_transfer_bytes": 10 * 1024 * 1024,
+            "daily_cap_bytes": 64 * 1024 * 1024,
+            "max_concurrent": 1,
+            "large_transfer_min_bytes": 8 * 1024 * 1024,
+        },
+        "process": {
+            "active": 0,
+            "inflight_bytes": 0,
+            "peak_active": 1,
+            "admitted": 3,
+            "refused": 1,
+            "last_refusal": "emergency_daily_transfer_budget",
+        },
+        "usage": {
+            "available": True,
+            "daily_used_bytes": 20_000_000,
+            "daily_remaining_bytes": 44_000_000,
+        },
+        "transfers_allowed": True,
+        "large_transfers_allowed": False,
+        "refusal_reason": "",
+    }
+    base.update(overrides)
+    return base
+
+
+def _stub(monkeypatch, *, usage=None, render=None, policy=None, snapshot=None, sources=None, emergency=None):
     monkeypatch.setattr(governor, "get_outbound_usage", AsyncMock(return_value=usage or _usage()))
     monkeypatch.setattr(
         render_bw, "get_render_bandwidth_usage", AsyncMock(return_value=render or _render_usage())
@@ -174,6 +206,9 @@ def _stub(monkeypatch, *, usage=None, render=None, policy=None, snapshot=None, s
     })
     monkeypatch.setattr(attribution_mod, "snapshot", lambda: snapshot or _attribution())
     monkeypatch.setattr(sources_mod, "last_snapshot", lambda: sources)
+    monkeypatch.setattr(
+        egress_emergency, "get_status", AsyncMock(return_value=emergency or _emergency())
+    )
 
 
 # ── 1. Entry point and registration ─────────────────────────────────────────
@@ -258,6 +293,7 @@ async def test_every_category_view_fits_the_caption_limit(monkeypatch):
         usage={"available": False, "detail": long_text},
         render={"available": False, "detail": long_text},
         policy={"trusted": False, "detail": long_text, "measurement_detail": long_text},
+        emergency={"valid": False, "error": long_text},
         snapshot=_attribution(
             status="measurement_incomplete",
             month_totals=_bucket(unmeasured_operations=99, failed_operation_count=99),
@@ -284,7 +320,7 @@ async def test_all_categories_are_collapsed_in_the_overview(monkeypatch):
     assert buttons[sym.label(sym.OP_REFRESH, "Refresh")] == "action:bandwidth_refresh:overview"
 
     # No category's detail leaks into the default view.
-    for marker in ("Transport out", "**HTTP bodies**", "Durable floor", "Largest outbound labels"):
+    for marker in ("Transport out", "**HTTP bodies**", "**Mode:**", "Largest outbound labels"):
         assert marker not in body
 
 
@@ -482,12 +518,32 @@ async def test_governor_view_shows_the_cached_policy_observation(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_containment_view_reports_the_governor_stage_without_inventing_a_mode(monkeypatch):
+async def test_emergency_view_reports_the_real_containment_status(monkeypatch):
     _stub(monkeypatch)
-    _, body, _ = await bw._view_handler(None, "containment")
-    assert "No separate Emergency Mode exists" in body
-    assert "Tier 0%" in body
-    assert "unchanged" in body
+    title, body, _ = await bw._view_handler(None, "emergency")
+    assert title == "Emergency Egress"
+    assert "**Mode:** ON" in body
+    assert "**Single-transfer limit:** 10.0 MiB" in body
+    assert "0 active of 1" in body
+    assert "used 20.000 MB of 67.109 MB" in body
+    assert "remaining 44.000 MB" in body
+    assert "large transfers refused" in body
+    assert "3 admitted · 1 refused" in body
+    assert "no threshold" in body.lower() or "changes no threshold" in body
+
+
+@pytest.mark.asyncio
+async def test_emergency_view_reports_a_misconfiguration_honestly(monkeypatch):
+    _stub(
+        monkeypatch,
+        emergency={
+            "valid": False,
+            "error": "invalid EGRESS_EMERGENCY_MAX_TRANSFER_MB",
+        },
+    )
+    _, body, _ = await bw._view_handler(None, "emergency")
+    assert "Misconfigured" in body
+    assert "invalid EGRESS_EMERGENCY_MAX_TRANSFER_MB" in body
 
 
 @pytest.mark.asyncio
