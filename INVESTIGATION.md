@@ -97,6 +97,12 @@ payload rather than being read as zero.
 
 ### Existing admission points
 
+An existing process-wide **large-transfer lease** (`large_transfer_slot`,
+`MAX_CONCURRENT_LARGE_TRANSFERS = 1`, threshold `LARGE_TRANSFER_MIN_BYTES =
+8 MiB`) is held by Deep Save and file-name rename around their reservation and
+the transfer RPC. It bounds simultaneous large uploads. This stage REUSES that
+lease and does not add a second slot table.
+
 | Path | Existing protection before this stage |
 |---|---|
 | Deep Save (single) | Declared-size policy check before download; reservation before upload. |
@@ -113,10 +119,11 @@ payload rather than being read as zero.
 
 ## 4. Gaps the emergency layer closes (VERIFIED)
 
-1. **No concurrent-transfer ceiling.** Any number of owner-initiated media
-   operations could run at once. Each reserved its own bytes, so the ledger
-   stayed exact, but several large uploads could begin together and consume a
-   large share of the monthly budget in one burst.
+1. **No admission before download.** The existing lease bounds simultaneity at
+   the upload boundary, but a large transfer could download first and only then
+   discover that the lease was busy. Admission now consults the lease before a
+   download, and holds that same lease for paths that do not acquire it at
+   upload.
 2. **No global per-transfer ceiling.** A single Deep Save could carry the
    configured `max_deep_save_mb` (default 50 MiB; DB-bounded 1–500 MiB), and an
    album up to 10 such members. The ledger bounded the month, not one transfer.
@@ -143,8 +150,8 @@ behavior, not double spending.
 `backend/services/egress_emergency.py` adds only admission decisions:
 
 - a hard per-transfer size ceiling;
-- a process-wide concurrent-transfer ceiling (a slot taken before the transfer
-  and released in `finally`);
+- a pre-download check of the existing large-transfer lease, and holding that
+  same lease for paths that do not already acquire it (no second slot table);
 - a stricter daily governed-payload cap evaluated against the **same persisted
   daily ledger**;
 - deterministic refusal codes and a bounded status snapshot.
@@ -164,8 +171,10 @@ transfer is counted once.
    (`emergency_daily_transfer_budget`).
 5. `monthly_used + size` must stay below the existing 4 GB hard limit
    (`emergency_monthly_egress_budget`).
-6. A slot must be free (`emergency_concurrent_transfers`); denial is immediate,
-   never queued.
+6. For a large transfer (≥ 8 MiB), the existing one-at-a-time lease must be
+   free (`emergency_concurrent_transfers`); denial is immediate, never queued.
+   Paths that do not acquire the lease at upload hold it from admission; Deep
+   Save and rename re-check it authoritatively at upload.
 
 Admission reads only the local persisted ledger. It makes **no HTTP request**
 and never calls the Render API.
@@ -180,12 +189,16 @@ and never calls the Render API.
   it is never treated as unlimited.
 - Invalid configuration refuses all governed transfers rather than silently
   falling back to permissive defaults.
-- A denial before a slot is taken does not change the active count; a slot held
-  by a refused later check is released by the caller's `finally`.
+- A refusal does not leave the existing lease held: a lease acquired by
+  admission is released when a later check refuses, and otherwise by the
+  caller's `finally`.
 
 ### What remains unchanged
 
 - The governor, its ledger, its limits, its tiers and its hard limit.
+- The existing large-transfer lease: same one-at-a-time bound, same 8 MiB
+  threshold, same acquisition/release semantics. Admission never loosens it and
+  never creates a second lease.
 - The staged policy snapshot and its five-minute refresh in the existing
   heartbeat (no new polling).
 - Telegram connectivity, update loops, keepalive, reconnect and supervisor.
@@ -203,11 +216,13 @@ Render does not hot-reload environment variables into a running process.
 |---|---|---|---|
 | `EGRESS_EMERGENCY_MODE` | off | `1/true/yes/on` or `0/false/no/off` | Enables emergency limits. Any other value is invalid and refuses transfers. |
 | `EGRESS_EMERGENCY_MAX_TRANSFER_MB` | `10` | 1–500 | Per-transfer ceiling while emergency mode is on. |
-| `EGRESS_EMERGENCY_MAX_CONCURRENT` | `1` | 1–8 | Maximum simultaneous governed transfers while emergency mode is on. |
 | `EGRESS_EMERGENCY_DAILY_MB` | `64` | 1–150 | Daily governed-payload cap while emergency mode is on. |
 | `EGRESS_TRANSFER_MAX_MB` | `0` (disabled) | 0–500 | Additional per-transfer ceiling in normal mode. |
-| `EGRESS_TRANSFER_MAX_CONCURRENT` | `4` | 1–8 | Simultaneous governed transfers in normal mode. |
 | `EGRESS_TRANSFER_DAILY_MB` | `0` (disabled) | 0–150 | Additional daily governed-payload cap in normal mode. |
+
+Concurrency is **not** a new configuration dimension. The existing lease fixes
+one large transfer (≥ 8 MiB) in flight; this stage neither raises that bound nor
+introduces a competing one.
 
 `MB` in these names means MiB (1024 × 1024 bytes), matching
 `max_deep_save_mb`. The existing governor limits are decimal bytes; the
@@ -221,15 +236,14 @@ When both normal and emergency ceilings are configured, the tighter one wins.
   500 MiB DB maximum; large enough for ordinary photos, voice notes and short
   documents. It does not change the configured `max_deep_save_mb`; it adds an
   independent ceiling.
-- **1 concurrent transfer:** prevents a burst of simultaneous uploads. The
-  owner can retry after the active transfer finishes; refusals are immediate
-  and deterministic.
+- **One large transfer in flight:** inherited unchanged from the existing
+  lease. It prevents a burst of simultaneous large uploads; the owner can retry
+  after the active transfer finishes, and refusals are immediate and
+  deterministic.
 - **64 MiB/day:** 42.7 % of the existing 150,000,000-byte daily ledger. Even if
   sustained for a 31-day month it is ≈2.18 GB, leaving headroom below the 4 GB
   monthly hard limit for non-governed traffic. This is a ceiling, not an
   expected usage figure.
-- **Normal concurrency 4:** a conservative process-wide bound; it does not
-  claim to be an optimum and does not alter any per-path limit.
 
 No new monthly quota is introduced. The existing 4 GB hard limit and the staged
 policy remain authoritative.
@@ -239,6 +253,10 @@ policy remain authoritative.
 ## 7. Path coverage
 
 ### Protected by the new layer
+
+Every row below also consults the existing lease before a large (≥ 8 MiB)
+operation and holds that same lease where its upload path does not already
+acquire it.
 
 | Path | Admission point | Size signal | Reservation still applied |
 |---|---|---|---|
@@ -305,8 +323,9 @@ deny an update, a callback, a heartbeat, a scheduler wake or a text response.
 
 ## 10. Counters, restart and refusal behavior
 
-- Active-transfer slots and process counters (`admitted`, `refused`, per-reason
-  counts, peak) are **process-local** and reset on restart/redeploy.
+- The active large-transfer count comes from the existing governor lease.
+  Admission counters (`admitted`, `refused`, per-reason counts, in-flight
+  bytes) are **process-local** and reset on restart/redeploy.
 - The persisted ledger is unchanged and survives restart. Reservations are never
   refunded by this layer.
 - Slots are released in `finally`, including cancellation and exceptions;
@@ -337,8 +356,9 @@ deny an update, a callback, a heartbeat, a scheduler wake or a text response.
 4. **Provider request bodies can exceed the raw input ceiling** after base64
    encoding (Gemini). Admission caps the raw payload; the reservation counts
    the expanded payload. The two are intentionally separate and documented.
-5. **The ledger is process-serialized, not distributed.** A multi-instance
-   deployment would not share admission slots. The project deploys one runtime.
+5. **The ledger and the large-transfer lease are process-serialized, not
+   distributed.** A multi-instance deployment would not share them. The project
+   deploys one runtime.
 6. **Configuration errors refuse transfers** until corrected and restarted. That
    is deliberate fail-closed behavior, but it is an operational footgun if a
    typo is deployed.
@@ -351,18 +371,16 @@ deny an update, a callback, a heartbeat, a scheduler wake or a text response.
 
 ## 12. Test evidence
 
-- New focused tests: `tests/test_egress_emergency.py` (34 tests) — mode parsing,
+- New focused tests: `tests/test_egress_emergency.py` (35 tests) — mode parsing,
   invalid configuration, size ceilings, concurrency, concurrent daily-cap
   admission, actual-size re-check and growth, unavailable accounting, no
   reservation double-count, no Render call, status/refusal reporting,
   exception-safe release, and a pre-download Deep Save refusal.
-- Existing governor/policy/panel/attribution/save suites: **314 passed, 1
-  pre-existing failure** (`test_utc_month_rollover_ignores_the_previous_month_floor`),
-  which reproduces on the base commit `5fa81c3` because the test derives its
-  month from the current date and now runs in December.
+- Merged focused suites (governor/policy/panel/transfer-concurrency/save/
+  retrieve/media): **273 passed**.
 - Media/voice/appearance suites: **587 passed**.
 - Full suite (excluding the unrelated pre-existing untracked test file):
-  **8,282 passed, 6 failed, 27 skipped**. All six failures were reproduced on the
+  **8,318 passed, 6 failed, 27 skipped**. All six failures were reproduced on the
   base commit `5fa81c3` and are pre-existing; none is caused by this change.
   The exact list is in `IMPLEMENTATION_REPORT.md` §8.
 

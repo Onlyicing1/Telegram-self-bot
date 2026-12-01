@@ -1539,3 +1539,67 @@ async def test_album_uploads_nothing_when_the_member_reservation_is_denied(monke
     assert getattr(result, "saved", False) is False
     assert client.upload_calls == []
     assert client.send_calls == []
+
+
+# ── bounded concurrent large transfers (Egress Guard v1) ──
+
+
+def _large_document(msg_id: int):
+    size = 12 * MIB
+    return document_message(
+        msg_id, size=size, mime="video/mp4", name=f"big_{msg_id}.mp4",
+        download_size=size, text="big",
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_second_large_save_is_refused_before_the_upload():
+    from backend.services import outbound_bandwidth_service as bw
+
+    big = _large_document(171)
+    client = FakeClient([big])
+    token = bw.acquire_large_transfer_slot("telegram_media", 12 * MIB)
+    try:
+        result = await save_service.execute_save(client, OWNER, big, "UTC")
+    finally:
+        bw.release_large_transfer_slot(token)
+
+    assert getattr(result, "saved", False) is False
+    assert "already in flight" in result
+    # No Telegram upload was attempted and nothing was persisted.
+    assert client.send_calls == []
+    assert _rows() == []
+    assert bw.large_transfers_in_flight() == 0
+
+
+@pytest.mark.asyncio
+async def test_a_large_save_holds_then_releases_the_slot():
+    from backend.services import outbound_bandwidth_service as bw
+
+    big = _large_document(172)
+    client = FakeClient([big])
+
+    result = await save_service.execute_save(client, OWNER, big, "UTC")
+
+    assert getattr(result, "saved", False) is True, result
+    assert len(client.send_calls) == 1
+    assert len(_rows()) == 1
+    # The slot is returned on the success path too.
+    assert bw.large_transfers_in_flight() == 0
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_photo_is_never_bounded():
+    from backend.services import outbound_bandwidth_service as bw
+
+    small = photo_message(173, text="small")
+    client = FakeClient([small])
+    token = bw.acquire_large_transfer_slot("telegram_media", 12 * MIB)
+    try:
+        result = await save_service.execute_save(client, OWNER, small, "UTC")
+    finally:
+        bw.release_large_transfer_slot(token)
+
+    # A small interactive save is not blocked by an unrelated large transfer.
+    assert getattr(result, "saved", False) is True, result
+    assert len(client.send_calls) == 1

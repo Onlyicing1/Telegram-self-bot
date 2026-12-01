@@ -48,6 +48,9 @@ remainder is now controlled.
   confirm under one process-wide lock.
 - `ensure_action_allowed`: central action-class policy evaluated against the
   higher of Render, the governor and the persisted floor (never summed).
+- The existing large-transfer lease (`large_transfer_slot`,
+  `MAX_CONCURRENT_LARGE_TRANSFERS = 1`, 8 MiB threshold), held by Deep Save and
+  rename around reservation and the RPC. Reused, never duplicated or loosened.
 - Existing attribution and Render readers: unchanged; no new monitoring request
   or polling loop was added.
 - Existing transfer call sites: Deep Save, album, link save, rename, voice, AI
@@ -64,8 +67,9 @@ New module: `backend/services/egress_emergency.py`.
 It adds an **admission layer** only:
 
 1. A hard per-transfer size ceiling.
-2. A process-wide ceiling on simultaneous governed transfers; a slot is taken
-   before the transfer and released in `finally` (idempotent).
+2. A pre-download check of the existing one-at-a-time large-transfer lease,
+   and holding that same lease for paths that do not already acquire it. No
+   second slot table or competing bound is created.
 3. A stricter daily governed-payload cap evaluated against the SAME persisted
    daily ledger.
 4. A preflight monthly hard-limit check.
@@ -105,11 +109,12 @@ scheduler cadence or task semantic was changed.
 |---|---|---|---|
 | `EGRESS_EMERGENCY_MODE` | off | boolean spellings only | Enables the emergency ceilings below. |
 | `EGRESS_EMERGENCY_MAX_TRANSFER_MB` | 10 | 1–500 | Maximum size of one governed transfer. |
-| `EGRESS_EMERGENCY_MAX_CONCURRENT` | 1 | 1–8 | Maximum simultaneous governed transfers. |
 | `EGRESS_EMERGENCY_DAILY_MB` | 64 | 1–150 | Maximum daily governed payload, from the existing ledger. |
 | `EGRESS_TRANSFER_MAX_MB` | 0 (off) | 0–500 | Additional normal-mode per-transfer ceiling. |
-| `EGRESS_TRANSFER_MAX_CONCURRENT` | 4 | 1–8 | Normal-mode simultaneous-transfer ceiling. |
 | `EGRESS_TRANSFER_DAILY_MB` | 0 (off) | 0–150 | Additional normal-mode daily cap. |
+
+Concurrency is not a new variable. The existing large-transfer lease allows one
+large transfer (≥ 8 MiB) in flight; this stage reuses it and cannot raise it.
 
 - The tighter of normal/emergency ceilings always wins.
 - The existing daily/monthly limits, staged tiers and 4 GB hard limit are
@@ -121,12 +126,17 @@ scheduler cadence or task semantic was changed.
 - **64 MiB/day:** 42.7 % of the existing daily ledger; even sustained for 31
   days it is ≈2.18 GB, leaving headroom below the 4 GB hard limit for
   non-governed traffic. It is a ceiling, not an expected usage figure.
-- **1 concurrent (emergency) / 4 (normal):** conservative burst bounds; no
-  per-path limit is altered.
+- **One large transfer in flight:** inherited unchanged from the existing
+  lease; no per-path limit is altered and the bound cannot be raised by these
+  variables.
 
 ---
 
 ## 5. Protected transfer paths
+
+Every row below also consults the existing lease before a large (≥ 8 MiB)
+operation and holds that same lease where its upload path does not already
+acquire it.
 
 | Path | Protected before download? | Byte reservation |
 |---|---|---|
@@ -147,6 +157,7 @@ blanket media disable.
 
 ## 6. Essential traffic deliberately preserved
 
+- The existing large-transfer lease: same bound, threshold and semantics.
 - Telegram update reception, `NewMessage` handling and callback dispatch.
 - Telegram connection lifecycle, reconnect, recovery lock, `RuntimeSupervisor`.
 - Heartbeat (30 s), keepalive, failsafe and the profile scheduler.
@@ -188,10 +199,10 @@ Environment: fresh cloud VM, Python 3.12.3, project requirements installed from
 | Check | Result |
 |---|---|
 | `python -m compileall -q backend tests/test_egress_emergency.py` | exit 0 |
-| New `tests/test_egress_emergency.py` | **34 passed** |
-| Existing governor/policy/panel/attribution/save suites | **314 passed, 1 pre-existing failure** |
+| New `tests/test_egress_emergency.py` | **35 passed** |
+| Merged focused suites (governor/policy/panel/transfer-concurrency/save/retrieve/media) | **273 passed** |
 | Media/voice/appearance suites (13 files) | **587 passed** |
-| Full suite (excluding the pre-existing untracked test file) | **8,282 passed, 6 pre-existing failures, 27 skipped** |
+| Full suite (excluding the pre-existing untracked test file) | **8,318 passed, 6 pre-existing failures, 27 skipped** |
 | `git diff --check` | recorded in §9 |
 
 **Pre-existing failures (not regressions).** All six were reproduced on the
@@ -239,18 +250,12 @@ Default (recommended for the emergency period):
 ```text
 EGRESS_EMERGENCY_MODE=1
 EGRESS_EMERGENCY_MAX_TRANSFER_MB=10
-EGRESS_EMERGENCY_MAX_CONCURRENT=1
 EGRESS_EMERGENCY_DAILY_MB=64
 ```
 
-Normal-mode concurrency (applies whether or not emergency mode is on):
-
-```text
-EGRESS_TRANSFER_MAX_CONCURRENT=4
-```
-
 Do **not** change `EGRESS_TRANSFER_MAX_MB` or `EGRESS_TRANSFER_DAILY_MB` unless a
-tighter normal-mode policy is intended; `0` disables each.
+tighter normal-mode policy is intended; `0` disables each. Concurrency needs no
+variable: the existing lease fixes one large transfer in flight.
 
 Keep the existing governor configuration and the 4 GB hard limit unchanged. Do
 not paste secrets into these variables; they are plain policy numbers.
@@ -261,8 +266,7 @@ To disable emergency mode later:
 EGRESS_EMERGENCY_MODE=0
 ```
 
-The normal-mode concurrency ceiling remains in force; `EGRESS_TRANSFER_MAX_CONCURRENT`
-can be adjusted only if a different bound is intended.
+The existing concurrency lease remains in force; this layer never loosens it.
 
 ---
 
@@ -294,8 +298,9 @@ reservations and hard limit are unaffected by the switch.
   workload data may justify different values.
 - **Operational footgun:** an invalid configuration refuses governed transfers
   until fixed and restarted. This is deliberate fail-closed behavior.
-- **Single-runtime assumption:** admission slots are process-local; they are not
-  a distributed lock. The project deploys one runtime.
+- **Single-runtime assumption:** the ledger and the existing large-transfer
+  lease are process-local; they are not a distributed lock. The project deploys
+  one runtime.
 - **Small-but-frequent traffic** is bounded by the daily cap, not by request
   count.
 - **Normal-mode Deep Save** still trusts the declared size for its own path

@@ -1063,7 +1063,9 @@ async def _extract_image_content(
 
     await _bw.ensure_action_allowed(_bw.ACTION_PROVIDER_MEDIA, len(data))
     try:
-        admission = await egress_emergency.admit_transfer(len(data), label="ocr")
+        admission = await egress_emergency.admit_transfer(
+            len(data), label="ocr", hold_slot=True,
+        )
     except egress_emergency.EgressEmergencyDenied as exc:
         raise MediaError(exc.owner_message, stage=MEDIA_STAGE_VALIDATION) from exc
     try:
@@ -1483,7 +1485,9 @@ async def _extract_audio_content(
 
     await _bw.ensure_action_allowed(_bw.ACTION_PROVIDER_MEDIA, len(data))
     try:
-        admission = await egress_emergency.admit_transfer(len(data), label="stt")
+        admission = await egress_emergency.admit_transfer(
+            len(data), label="stt", hold_slot=True,
+        )
     except egress_emergency.EgressEmergencyDenied as exc:
         raise MediaError(exc.owner_message, stage=MEDIA_STAGE_VALIDATION) from exc
     try:

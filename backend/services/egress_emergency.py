@@ -1,20 +1,26 @@
 """Emergency egress containment for large outbound transfers.
 
-This module is an ADMISSION layer, not a second accounting system. Byte
-accounting, the persistent daily/monthly ledger and the independent 4 GB
-hard limit stay owned by :mod:`backend.services.outbound_bandwidth_service`:
-every governed transfer still calls ``reserve_outbound_bytes`` exactly once,
-immediately before transmission. Admission never reserves, records or refunds
-bytes, so a transfer is never counted twice.
+This module is an ADMISSION layer, not a second accounting or transfer-slot
+system.
 
-What admission adds is the decision the ledger cannot make on its own:
+* Byte accounting, the persistent daily/monthly ledger and the independent 4 GB
+  hard limit stay owned by :mod:`backend.services.outbound_bandwidth_service`.
+  Every governed transfer still calls ``reserve_outbound_bytes`` exactly once,
+  immediately before transmission. Admission never reserves, records or refunds
+  ledger bytes, so a transfer is never counted twice.
+* Concurrency stays owned by the governor's existing
+  ``large_transfer_slot`` lease (one large transfer in flight, enforced at the
+  upload boundary). Admission only PEEKS at that lease to refuse a large
+  transfer before its download when the slot is already busy; it never takes a
+  second slot and never changes the lease's bound.
+
+What admission adds is the decision the ledger and the lease cannot make at the
+start of an operation:
 
 * a hard per-transfer size ceiling (configurable, tighter in emergency mode);
-* a process-wide ceiling on simultaneous governed transfers (a slot is taken
-  before the transfer and released in a ``finally``);
 * a stricter daily payload cap evaluated against the SAME persisted daily
-  ledger (never a second counter);
-* a clear, deterministic refusal reason before a download or upload starts.
+  ledger, including bytes admitted by transfers that have not reserved yet;
+* a clear, deterministic refusal reason before a download starts.
 
 Everything here is process-local and configuration-only. No new scheduler,
 executor, Telegram client, database table, column or migration is introduced.
@@ -26,10 +32,12 @@ Defaults are deliberately conservative and grounded in the existing policy:
 
 * the existing ledger already allows 150,000,000 bytes/day and 4,000,000,000
   bytes/month, with an independent 4 GB hard stop;
+* the existing lease allows one large transfer at a time, where "large" starts
+  at 8 MiB;
 * a Deep Save is limited to 50 MiB per file by default (DB-bounded 1-500 MiB);
-* emergency mode therefore allows one 10 MiB transfer at a time and 64 MiB of
-  governed payload per UTC day - far below the existing ceilings, so it cannot
-  raise or bypass them.
+* emergency mode therefore allows a 10 MiB transfer and 64 MiB of governed
+  payload per UTC day - far below the existing ceilings, so it cannot raise or
+  bypass them.
 """
 from __future__ import annotations
 
@@ -46,25 +54,20 @@ MIB = 1024 * 1024
 
 ENV_MODE = "EGRESS_EMERGENCY_MODE"
 ENV_EMERGENCY_MAX_MB = "EGRESS_EMERGENCY_MAX_TRANSFER_MB"
-ENV_EMERGENCY_MAX_CONCURRENT = "EGRESS_EMERGENCY_MAX_CONCURRENT"
 ENV_EMERGENCY_DAILY_MB = "EGRESS_EMERGENCY_DAILY_MB"
 ENV_MAX_MB = "EGRESS_TRANSFER_MAX_MB"
-ENV_MAX_CONCURRENT = "EGRESS_TRANSFER_MAX_CONCURRENT"
 ENV_DAILY_MB = "EGRESS_TRANSFER_DAILY_MB"
 
 #: Emergency-mode defaults (see the module docstring for the rationale).
 DEFAULT_EMERGENCY_MAX_MB = 10
-DEFAULT_EMERGENCY_MAX_CONCURRENT = 1
 DEFAULT_EMERGENCY_DAILY_MB = 64
 
-#: Normal-mode defaults: one ceiling for simultaneous large transfers, no
-#: additional size/daily cap beyond the existing per-path and governor limits.
+#: Normal-mode defaults: no additional size/daily cap beyond the existing
+#: per-path limits, the governor ledger and the existing large-transfer lease.
 DEFAULT_MAX_MB = 0
-DEFAULT_MAX_CONCURRENT = 4
 DEFAULT_DAILY_MB = 0
 
 MAX_TRANSFER_MB_CEILING = 500
-MAX_CONCURRENT_CEILING = 8
 MAX_DAILY_MB_CEILING = 150
 
 REFUSAL_INVALID_CONFIGURATION = "emergency_invalid_configuration"
@@ -112,10 +115,8 @@ class EmergencyConfig:
     valid: bool
     error: str
     max_transfer_bytes: Optional[int]
-    max_concurrent: int
     daily_cap_bytes: Optional[int]
     emergency_max_transfer_bytes: int
-    emergency_max_concurrent: int
     emergency_daily_cap_bytes: int
 
 
@@ -169,13 +170,6 @@ def load_config() -> EmergencyConfig:
     if error:
         errors.append(error)
 
-    emergency_max_concurrent, error = _parse_int(
-        os.getenv(ENV_EMERGENCY_MAX_CONCURRENT), ENV_EMERGENCY_MAX_CONCURRENT,
-        DEFAULT_EMERGENCY_MAX_CONCURRENT, 1, MAX_CONCURRENT_CEILING,
-    )
-    if error:
-        errors.append(error)
-
     emergency_daily_mb, error = _parse_int(
         os.getenv(ENV_EMERGENCY_DAILY_MB), ENV_EMERGENCY_DAILY_MB,
         DEFAULT_EMERGENCY_DAILY_MB, 1, MAX_DAILY_MB_CEILING,
@@ -186,13 +180,6 @@ def load_config() -> EmergencyConfig:
     max_mb, error = _parse_int(
         os.getenv(ENV_MAX_MB), ENV_MAX_MB, DEFAULT_MAX_MB,
         0, MAX_TRANSFER_MB_CEILING,
-    )
-    if error:
-        errors.append(error)
-
-    max_concurrent, error = _parse_int(
-        os.getenv(ENV_MAX_CONCURRENT), ENV_MAX_CONCURRENT,
-        DEFAULT_MAX_CONCURRENT, 1, MAX_CONCURRENT_CEILING,
     )
     if error:
         errors.append(error)
@@ -209,7 +196,9 @@ def load_config() -> EmergencyConfig:
 
     # The effective ceiling is the tighter configured one; a disabled cap is
     # absent, never zero (zero would refuse every transfer).
-    candidates = [value for value in (max_mb, emergency_max_mb if enabled else 0) if value > 0]
+    candidates = [
+        value for value in (max_mb, emergency_max_mb if enabled else 0) if value > 0
+    ]
     max_transfer_bytes = min(candidates) * MIB if candidates else None
 
     daily_candidates = [
@@ -222,36 +211,32 @@ def load_config() -> EmergencyConfig:
         valid=valid,
         error="; ".join(errors),
         max_transfer_bytes=max_transfer_bytes,
-        max_concurrent=emergency_max_concurrent if enabled else max_concurrent,
         daily_cap_bytes=daily_cap_bytes,
         emergency_max_transfer_bytes=emergency_max_bytes,
-        emergency_max_concurrent=emergency_max_concurrent,
         emergency_daily_cap_bytes=emergency_daily_mb * MIB,
     )
 
 
-# ── process-local admission state ───────────────────────────────────────────
+# ── process-local admission bookkeeping ─────────────────────────────────────
+#
+# ``_inflight_bytes`` is admission bookkeeping only: bytes admitted by
+# transfers that have not released yet. It is never persisted, never replaces
+# the governor ledger, and is subtracted on release, so no byte is counted
+# twice. It exists so two admissions that both pass preflight cannot together
+# exceed a configured daily cap before either reserves.
 
 _lock = threading.Lock()
-_active = 0
-_peak_active = 0
 _admitted = 0
 _refused = 0
 _refusals: Dict[str, int] = {}
 _last_refusal = ""
-#: Bytes admitted by transfers that have not released their slot yet. This is
-#: ADMISSION bookkeeping only - it is not persisted, never replaces the
-#: governor ledger and is subtracted on release, so no byte is counted twice.
 _inflight_bytes = 0
 
 
 def _reset_process_state() -> None:
-    """Testing seam: clear slots and counters (never called in production)."""
-    global _active, _peak_active, _admitted, _refused, _refusals, _last_refusal
-    global _inflight_bytes
+    """Testing seam: clear counters (never called in production)."""
+    global _admitted, _refused, _refusals, _last_refusal, _inflight_bytes
     with _lock:
-        _active = 0
-        _peak_active = 0
         _admitted = 0
         _refused = 0
         _refusals = {}
@@ -319,15 +304,74 @@ def _monthly_limit_bytes() -> int:
     return int(governor.MONTHLY_HARD_LIMIT_BYTES)
 
 
+def _large_transfer_limits() -> tuple[int, int]:
+    """The existing lease's ``(minimum_bytes, maximum_in_flight)``."""
+    from backend.services import outbound_bandwidth_service as governor
+
+    return (
+        int(governor.LARGE_TRANSFER_MIN_BYTES),
+        int(governor.MAX_CONCURRENT_LARGE_TRANSFERS),
+    )
+
+
+def _large_transfer_in_flight() -> int:
+    """The existing lease's current holder count (peek only, no acquisition)."""
+    try:
+        from backend.services import outbound_bandwidth_service as governor
+
+        return int(governor.large_transfers_in_flight())
+    except Exception:  # noqa: BLE001 — a status read must never break a transfer
+        return 0
+
+
+def _try_acquire_lease(label: str, size: int) -> Optional[int]:
+    """Acquire the EXISTING large-transfer lease, or refuse deterministically.
+
+    Only used by paths that do not already hold the lease themselves; Save and
+    rename acquire it at their upload boundary. The bound and its semantics are
+    the governor's, never a second slot table.
+    """
+    from backend.services import outbound_bandwidth_service as governor
+
+    try:
+        return governor.acquire_large_transfer_slot(label, size)
+    except governor.OutboundTransferBusyError as exc:
+        raise _deny(
+            REFUSAL_CONCURRENT_TRANSFERS,
+            "a large outbound transfer is already in flight; retry when it finishes.",
+            label=label,
+            size_bytes=size,
+            limit_bytes=governor.MAX_CONCURRENT_LARGE_TRANSFERS,
+        ) from exc
+
+
+def _release_lease(token: Optional[int]) -> None:
+    if token is None:
+        return
+    try:
+        from backend.services import outbound_bandwidth_service as governor
+
+        governor.release_large_transfer_slot(token)
+    except Exception:  # noqa: BLE001 — release must never mask the transfer result
+        pass
+
+
 class TransferAdmission:
-    """One admitted transfer's slot; release is idempotent and mandatory."""
+    """One admitted transfer's admission record; release is idempotent."""
 
-    __slots__ = ("_config", "_label", "_size_bytes", "_released")
+    __slots__ = ("_config", "_label", "_size_bytes", "_slot_token", "_released")
 
-    def __init__(self, config: EmergencyConfig, label: str, size_bytes: int) -> None:
+    def __init__(
+        self,
+        config: EmergencyConfig,
+        label: str,
+        size_bytes: int,
+        slot_token: Optional[int] = None,
+    ) -> None:
         self._config = config
         self._label = label
         self._size_bytes = max(0, int(size_bytes))
+        self._slot_token = slot_token
         self._released = False
 
     @property
@@ -355,6 +399,10 @@ class TransferAdmission:
                 size_bytes=size,
                 limit_bytes=limit,
             )
+        if self._slot_token is None:
+            large_min, _ = _large_transfer_limits()
+            if size >= large_min:
+                self._slot_token = _try_acquire_lease(self._label, size)
         with _lock:
             delta = size - self._size_bytes
             self._size_bytes = size
@@ -362,14 +410,15 @@ class TransferAdmission:
                 _inflight_bytes = max(0, _inflight_bytes + delta)
 
     def release(self) -> None:
-        global _active, _inflight_bytes
+        global _inflight_bytes
         with _lock:
             if self._released:
                 return
             self._released = True
-            if _active > 0:
-                _active -= 1
             _inflight_bytes = max(0, _inflight_bytes - self._size_bytes)
+            token = self._slot_token
+            self._slot_token = None
+        _release_lease(token)
 
     def __enter__(self) -> "TransferAdmission":
         return self
@@ -386,8 +435,14 @@ class TransferAdmission:
         return False
 
 
-def _admit(size_bytes: Any, label: str, usage: Dict[str, Any]) -> TransferAdmission:
-    global _active, _peak_active, _admitted, _inflight_bytes
+def _admit(
+    size_bytes: Any,
+    label: str,
+    usage: Dict[str, Any],
+    *,
+    hold_slot: bool = False,
+) -> TransferAdmission:
+    global _admitted, _inflight_bytes
     size = max(0, int(size_bytes or 0))
     config = load_config()
 
@@ -425,42 +480,56 @@ def _admit(size_bytes: Any, label: str, usage: Dict[str, Any]) -> TransferAdmiss
     monthly_used = max(0, int(usage.get("monthly_used_bytes") or 0)) if available else 0
     daily_cap = config.daily_cap_bytes
     monthly_limit = _monthly_limit_bytes() if available else 0
+    large_min, large_max = _large_transfer_limits()
+    in_flight = _large_transfer_in_flight()
 
-    refusal: Optional[tuple[str, str, Optional[int]]] = None
-    with _lock:
-        inflight = _inflight_bytes
-        if _active >= config.max_concurrent:
-            refusal = (
-                REFUSAL_CONCURRENT_TRANSFERS,
-                f"{_active} governed transfer(s) are already active "
-                f"(limit {config.max_concurrent}).",
-                config.max_concurrent,
-            )
-        elif (
-            available
-            and daily_cap is not None
-            and daily_used + inflight + size > daily_cap
-        ):
-            refusal = (
-                REFUSAL_DAILY_BUDGET,
-                f"{_format_mib(daily_used + inflight + size)} would exceed the "
-                f"{_format_mib(daily_cap)} daily governed-transfer cap.",
-                daily_cap,
-            )
-        elif available and monthly_used + inflight + size >= monthly_limit:
-            refusal = (
-                REFUSAL_MONTHLY_BUDGET,
-                "the monthly egress hard limit would be reached.",
-                monthly_limit,
-            )
-        else:
-            _active += 1
-            _peak_active = max(_peak_active, _active)
-            _admitted += 1
-            _inflight_bytes += size
-            admission = TransferAdmission(config, label, size)
+    token: Optional[int] = None
+    try:
+        if hold_slot and size >= large_min:
+            # This path does not acquire the lease itself, so admission holds
+            # the EXISTING lease through the transfer.
+            token = _try_acquire_lease(label, size)
+
+        refusal: Optional[tuple[str, str, Optional[int]]] = None
+        with _lock:
+            inflight = _inflight_bytes
+            if (size >= large_min and token is None
+                    and in_flight >= large_max):
+                # A pre-download courtesy check for paths whose upload boundary
+                # re-checks authoritatively under `large_transfer_slot`.
+                refusal = (
+                    REFUSAL_CONCURRENT_TRANSFERS,
+                    f"{in_flight} large transfer(s) are already in flight "
+                    f"(limit {large_max}); this one was refused before its download.",
+                    large_max,
+                )
+            elif (
+                available
+                and daily_cap is not None
+                and daily_used + inflight + size > daily_cap
+            ):
+                refusal = (
+                    REFUSAL_DAILY_BUDGET,
+                    f"{_format_mib(daily_used + inflight + size)} would exceed the "
+                    f"{_format_mib(daily_cap)} daily governed-transfer cap.",
+                    daily_cap,
+                )
+            elif available and monthly_used + inflight + size >= monthly_limit:
+                refusal = (
+                    REFUSAL_MONTHLY_BUDGET,
+                    "the monthly egress hard limit would be reached.",
+                    monthly_limit,
+                )
+            else:
+                _admitted += 1
+                _inflight_bytes += size
+                admission = TransferAdmission(config, label, size, token)
+    except BaseException:
+        _release_lease(token)
+        raise
 
     if refusal is not None:
+        _release_lease(token)
         reason, detail, refusal_limit = refusal
         raise _deny(
             reason, detail,
@@ -471,21 +540,29 @@ def _admit(size_bytes: Any, label: str, usage: Dict[str, Any]) -> TransferAdmiss
     return admission
 
 
-async def admit_transfer(size_bytes: Any, *, label: str) -> TransferAdmission:
+async def admit_transfer(
+    size_bytes: Any, *, label: str, hold_slot: bool = False,
+) -> TransferAdmission:
     """Admit one governed transfer, or raise :class:`EgressEmergencyDenied`.
 
-    Only the local persisted ledger is read (off the event loop); no HTTP
-    request and no Render API call is made. On success the caller owns the
-    returned slot and MUST release it in a ``finally``.
+    Only the local persisted ledger and the existing lease's in-flight count are
+    read; no HTTP request and no Render API call is made. On success the caller
+    owns the returned admission and MUST release it in a ``finally``.
     """
     usage = await asyncio.to_thread(_read_usage)
-    return _admit(size_bytes, str(label or "transfer"), usage)
+    return _admit(
+        size_bytes, str(label or "transfer"), usage, hold_slot=bool(hold_slot),
+    )
 
 
-def admit_transfer_sync(size_bytes: Any, *, label: str) -> TransferAdmission:
+def admit_transfer_sync(
+    size_bytes: Any, *, label: str, hold_slot: bool = False,
+) -> TransferAdmission:
     """Synchronous admission for callers already running in a worker thread."""
     usage = _read_usage()
-    return _admit(size_bytes, str(label or "transfer"), usage)
+    return _admit(
+        size_bytes, str(label or "transfer"), usage, hold_slot=bool(hold_slot),
+    )
 
 
 def check_transfer_size(byte_count: Any, *, label: str) -> None:
@@ -511,10 +588,18 @@ def check_transfer_size(byte_count: Any, *, label: str) -> None:
 
 
 def _process_snapshot() -> Dict[str, Any]:
+    try:
+        from backend.services import outbound_bandwidth_service as governor
+
+        active = int(governor.large_transfers_in_flight())
+        maximum = int(governor.MAX_CONCURRENT_LARGE_TRANSFERS)
+    except Exception:  # noqa: BLE001 — status is read-only and never raises
+        active = 0
+        maximum = 1
     with _lock:
         return {
-            "active": _active,
-            "peak_active": _peak_active,
+            "active": active,
+            "max_concurrent": maximum,
             "inflight_bytes": _inflight_bytes,
             "admitted": _admitted,
             "refused": _refused,
@@ -536,6 +621,11 @@ def _status(
     daily_cap = config.daily_cap_bytes
     remaining = max(0, daily_cap - daily_used) if daily_cap is not None and available else None
 
+    large_min, large_max = _large_transfer_limits()
+    large_allowed = int(process.get("active") or 0) < int(
+        process.get("max_concurrent") or large_max
+    )
+
     allowed = True
     reason = ""
     if not config.valid:
@@ -550,8 +640,9 @@ def _status(
     elif available and monthly_used >= _monthly_limit_bytes():
         allowed = False
         reason = REFUSAL_MONTHLY_BUDGET
-    elif process.get("active", 0) >= config.max_concurrent:
-        allowed = False
+    elif not large_allowed:
+        # The existing lease is busy; a LARGE transfer would be refused. Small
+        # transfers remain allowed, so this is reported, not a global block.
         reason = REFUSAL_CONCURRENT_TRANSFERS
 
     return {
@@ -560,12 +651,12 @@ def _status(
         "error": config.error,
         "limits": {
             "max_transfer_bytes": config.max_transfer_bytes,
-            "max_concurrent": config.max_concurrent,
             "daily_cap_bytes": daily_cap,
+            "large_transfer_min_bytes": large_min,
+            "large_transfer_max": large_max,
         },
         "emergency_limits": {
             "max_transfer_bytes": config.emergency_max_transfer_bytes,
-            "max_concurrent": config.emergency_max_concurrent,
             "daily_cap_bytes": config.emergency_daily_cap_bytes,
         },
         "usage": {
@@ -576,6 +667,7 @@ def _status(
         },
         "process": process,
         "transfers_allowed": allowed,
+        "large_transfers_allowed": large_allowed,
         "refusal_reason": reason,
     }
 

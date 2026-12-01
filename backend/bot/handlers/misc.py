@@ -679,10 +679,18 @@ def _egress_emergency_body(status: dict) -> str:
                if remaining is not None else "")
         )
     allowed = status.get("transfers_allowed") is True
-    lines.append(
-        "**New governed transfers:** "
-        + ("allowed" if allowed else f"refused ({status.get('refusal_reason') or 'unavailable'})")
-    )
+    large_allowed = status.get("large_transfers_allowed") is True
+    if not allowed:
+        line = f"refused ({status.get('refusal_reason') or 'unavailable'})"
+    elif not large_allowed:
+        large_min = limits.get("large_transfer_min_bytes")
+        line = (
+            f"allowed below {_format_transfer_mib(large_min)} · "
+            "large transfers refused (large upload already in flight)"
+        )
+    else:
+        line = "allowed"
+    lines.append("**New governed transfers:** " + line)
     lines.append(
         "**Since restart:** "
         f"{int(process.get('admitted') or 0)} admitted · "

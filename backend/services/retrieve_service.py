@@ -1420,19 +1420,21 @@ async def do_change_file_name(
         try:
             # The replacement is a REAL upload of the downloaded bytes, so it
             # is accounted before Telegram receives any of them.
-            await _reserve_reupload_bytes(os.path.getsize(tmp_path))
-            upload_egress = egress.telegram_upload("telegram_self_upload", "rename_reupload")
-            upload_kwargs = save_service._upload_kwargs_for_media(media, mime, name)
-            progress_cb = upload_egress.wrap(None)
-            if progress_cb is not None:
-                upload_kwargs["progress_callback"] = progress_cb
-            with upload_egress:
-                sent = await client.send_file(
-                    "me",
-                    tmp_path,
-                    caption=new_caption,
-                    **upload_kwargs,
-                )
+            reupload_bytes = os.path.getsize(tmp_path)
+            with _bw.large_transfer_slot("telegram_media", reupload_bytes):
+                await _reserve_reupload_bytes(reupload_bytes)
+                upload_egress = egress.telegram_upload("telegram_self_upload", "rename_reupload")
+                upload_kwargs = save_service._upload_kwargs_for_media(media, mime, name)
+                progress_cb = upload_egress.wrap(None)
+                if progress_cb is not None:
+                    upload_kwargs["progress_callback"] = progress_cb
+                with upload_egress:
+                    sent = await client.send_file(
+                        "me",
+                        tmp_path,
+                        caption=new_caption,
+                        **upload_kwargs,
+                    )
         except Exception as exc:  # noqa: BLE001
             logger.warning("saved file-name re-upload failed for %s: %s", code, exc)
             return f"{sym.STATE_FAILED} Could not re-upload the saved media ({exc}). The saved item is unchanged."

@@ -18,10 +18,8 @@ MIB = 1024 * 1024
 ENV_VARS = (
     ec.ENV_MODE,
     ec.ENV_EMERGENCY_MAX_MB,
-    ec.ENV_EMERGENCY_MAX_CONCURRENT,
     ec.ENV_EMERGENCY_DAILY_MB,
     ec.ENV_MAX_MB,
-    ec.ENV_MAX_CONCURRENT,
     ec.ENV_DAILY_MB,
 )
 
@@ -57,7 +55,6 @@ def test_defaults_are_normal_mode_with_one_concurrency_ceiling():
     assert config.enabled is False
     assert config.max_transfer_bytes is None
     assert config.daily_cap_bytes is None
-    assert config.max_concurrent == ec.DEFAULT_MAX_CONCURRENT
 
 
 @pytest.mark.parametrize("raw", ["1", "true", "YES", "on"])
@@ -84,7 +81,8 @@ def test_malformed_or_out_of_range_limit_is_invalid(monkeypatch):
     assert ec.load_config().valid is False
     monkeypatch.setenv(ec.ENV_EMERGENCY_MAX_MB, "0")
     assert ec.load_config().valid is False
-    monkeypatch.setenv(ec.ENV_EMERGENCY_MAX_CONCURRENT, "99")
+    monkeypatch.setenv(ec.ENV_EMERGENCY_MAX_MB, "10")
+    monkeypatch.setenv(ec.ENV_EMERGENCY_DAILY_MB, "0")
     assert ec.load_config().valid is False
 
 
@@ -131,18 +129,40 @@ def test_the_tighter_of_normal_and_emergency_limits_wins(monkeypatch):
     assert config.max_transfer_bytes == 4 * MIB
 
 
-def test_concurrency_refuses_without_waiting_or_queueing(monkeypatch):
-    monkeypatch.setenv(ec.ENV_MODE, "1")
+def test_the_existing_large_transfer_lease_refuses_before_download(monkeypatch):
+    """Admission peeks at the governor's lease and never takes a second slot."""
+    from backend.services import outbound_bandwidth_service as bw
+
     _use(monkeypatch)
-    first = asyncio.run(_admit(MIB))
+    token = bw.acquire_large_transfer_slot("telegram_media", 10 * MIB)
     try:
         with pytest.raises(ec.EgressEmergencyDenied) as caught:
-            asyncio.run(_admit(MIB))
+            asyncio.run(_admit(10 * MIB))
+        assert caught.value.reason_code == ec.REFUSAL_CONCURRENT_TRANSFERS
+        # Below the lease's own threshold is not a "large" transfer.
+        small = asyncio.run(_admit(MIB))
+        small.release()
+    finally:
+        bw.release_large_transfer_slot(token)
+    large = asyncio.run(_admit(10 * MIB))
+    large.release()
+
+
+def test_hold_slot_acquires_and_releases_the_existing_lease(monkeypatch):
+    from backend.services import outbound_bandwidth_service as bw
+
+    _use(monkeypatch)
+    admission = asyncio.run(
+        ec.admit_transfer(10 * MIB, label="stt", hold_slot=True)
+    )
+    try:
+        assert bw.large_transfers_in_flight() == 1
+        with pytest.raises(ec.EgressEmergencyDenied) as caught:
+            asyncio.run(ec.admit_transfer(10 * MIB, label="stt", hold_slot=True))
         assert caught.value.reason_code == ec.REFUSAL_CONCURRENT_TRANSFERS
     finally:
-        first.release()
-    second = asyncio.run(_admit(MIB))
-    second.release()
+        admission.release()
+    assert bw.large_transfers_in_flight() == 0
 
 
 def test_release_is_idempotent_and_never_goes_negative(monkeypatch):
@@ -151,8 +171,7 @@ def test_release_is_idempotent_and_never_goes_negative(monkeypatch):
     admission = asyncio.run(_admit(MIB))
     admission.release()
     admission.release()
-    status = ec.get_status_sync()
-    assert status["process"]["active"] == 0
+    assert ec.get_status_sync()["process"]["inflight_bytes"] == 0
 
 
 def test_daily_cap_is_evaluated_from_the_existing_ledger(monkeypatch):
@@ -285,23 +304,30 @@ def test_admission_and_status_never_call_render(monkeypatch):
 
 
 def test_status_reports_limits_counters_and_trust(monkeypatch):
+    from backend.services import outbound_bandwidth_service as bw
+
     monkeypatch.setenv(ec.ENV_MODE, "1")
     _use(monkeypatch, daily=4 * MIB)
-    admission = asyncio.run(_admit(MIB))
+    token = bw.acquire_large_transfer_slot("telegram_media", 10 * MIB)
     try:
+        admission = asyncio.run(_admit(MIB))  # small: the lease does not apply
+        admission.release()
         status = ec.get_status_sync()
         assert status["enabled"] is True
         assert status["limits"]["max_transfer_bytes"] == 10 * MIB
-        assert status["process"]["active"] == 1
+        assert status["process"]["active"] == 1  # the existing lease
+        assert status["process"]["max_concurrent"] == 1
         assert status["process"]["admitted"] == 1
         assert status["usage"]["available"] is True
-        assert status["transfers_allowed"] is False  # the only slot is taken
+        # Small transfers remain allowed; the LARGE class is what is refused.
+        assert status["transfers_allowed"] is True
+        assert status["large_transfers_allowed"] is False
         assert status["refusal_reason"] == ec.REFUSAL_CONCURRENT_TRANSFERS
     finally:
-        admission.release()
+        bw.release_large_transfer_slot(token)
     after = ec.get_status_sync()
     assert after["process"]["active"] == 0
-    assert after["transfers_allowed"] is True
+    assert after["large_transfers_allowed"] is True
 
 
 def test_status_reports_a_refusal_deterministically(monkeypatch):
@@ -358,4 +384,4 @@ def test_release_in_a_finally_survives_an_exception(monkeypatch):
 
     with pytest.raises(RuntimeError):
         asyncio.run(_use_slot())
-    assert ec.get_status_sync()["process"]["active"] == 0
+    assert ec.get_status_sync()["process"]["inflight_bytes"] == 0

@@ -1079,7 +1079,9 @@ def _upload_sync(key: str, data: bytes, mime: str) -> None:
     """
     from backend.services import egress_emergency, outbound_bandwidth_service as governor
 
-    with egress_emergency.admit_transfer_sync(len(data), label="storage_upload"):
+    with egress_emergency.admit_transfer_sync(
+        len(data), label="storage_upload", hold_slot=True,
+    ):
         governor.reserve_outbound_bytes_sync("storage_upload", len(data))
         try:
             response = _db().storage.from_(bucket()).upload(

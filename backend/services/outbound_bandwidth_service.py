@@ -1244,6 +1244,132 @@ async def release_reservation(*args: Any, **kwargs: Any) -> bool:
     return False
 
 
+# ── bounded concurrent large transfers ─────────────────────────────────────
+#
+# The monthly ledger and the staged tiers bound a MONTH; neither stops two big
+# uploads from running at once and turning an ordinary hour into a spike. This
+# is a process-wide admission bound for LARGE governed uploads only. It never
+# waits, never queues and starts nothing: a second large transfer is refused
+# with a bounded policy error and can be retried when the first one finishes.
+# Small payloads and every text action are untouched.
+#
+# A slot is owned by the transfer that acquired it and lives until that transfer
+# releases it. There is deliberately NO time-based expiry: a timer cannot tell a
+# crashed transfer from a slow one, so expiring an active slot would admit a
+# second large transfer while the first is still sending and break the bound.
+# `large_transfer_slot` releases from `finally`, which also runs on exception and
+# cancellation, so every production path returns its slot; the table is
+# process-local and a restart clears it.
+
+#: At most this many LARGE uploads may be in flight in one process.
+MAX_CONCURRENT_LARGE_TRANSFERS = 1
+
+#: Uploads below this size are not "large" and never take a slot.
+LARGE_TRANSFER_MIN_BYTES = 8 * 1024 * 1024
+
+#: Structured refusal reason for :class:`OutboundTransferBusyError`.
+REFUSAL_TRANSFER_BUSY = "large_transfer_already_in_flight"
+
+
+class OutboundTransferBusyError(OutboundBandwidthPolicyError):
+    """A large governed upload was refused while another was in flight.
+
+    It stays a policy-class error so every existing bounded refusal path keeps
+    working, and it carries no payload, filename, chat id or credential.
+    """
+
+    def __init__(
+        self,
+        action: str,
+        tier: int,
+        effective_monthly_bytes: int,
+        *,
+        in_flight: int = 0,
+    ) -> None:
+        self.reason_code = REFUSAL_TRANSFER_BUSY
+        self.in_flight = int(in_flight)
+        super().__init__(
+            action,
+            tier,
+            effective_monthly_bytes,
+            reason=(
+                "a large outbound transfer is already in flight; "
+                "retry when it finishes."
+            ),
+        )
+
+
+TransferBusyError = OutboundTransferBusyError
+
+_slot_lock = threading.Lock()
+_transfer_slots: set = set()
+_slot_sequence = 0
+
+
+def large_transfers_in_flight() -> int:
+    """How many large governed uploads hold a slot right now."""
+    with _slot_lock:
+        return len(_transfer_slots)
+
+
+def acquire_large_transfer_slot(category: Any, byte_count: Any) -> Optional[int]:
+    """Admit one LARGE governed upload, or refuse while another is in flight.
+
+    Returns ``None`` for a payload below ``LARGE_TRANSFER_MIN_BYTES`` (no slot
+    is taken and nothing is bounded). Raises :class:`OutboundTransferBusyError`
+    when the process-wide bound is already reached.
+    """
+    global _slot_sequence
+    try:
+        size = int(byte_count)
+    except (TypeError, ValueError):
+        return None
+    if size < LARGE_TRANSFER_MIN_BYTES:
+        return None
+    snapshot = get_policy_snapshot()
+    with _slot_lock:
+        in_flight = len(_transfer_slots)
+        if in_flight >= MAX_CONCURRENT_LARGE_TRANSFERS:
+            action = classify_outbound_action(category)
+            logger.warning(
+                "OUTBOUND_TRANSFER_BUSY action=%s requested_bytes=%d "
+                "in_flight=%d limit=%d",
+                action, size, in_flight, MAX_CONCURRENT_LARGE_TRANSFERS,
+            )
+            raise OutboundTransferBusyError(
+                action,
+                int(snapshot.get("tier") or 0),
+                int(snapshot.get("effective_monthly_bytes") or 0),
+                in_flight=in_flight,
+            )
+        _slot_sequence += 1
+        token = _slot_sequence
+        _transfer_slots.add(token)
+        return token
+
+
+def release_large_transfer_slot(token: Optional[int]) -> None:
+    """Release a slot taken by :func:`acquire_large_transfer_slot`."""
+    if token is None:
+        return
+    with _slot_lock:
+        _transfer_slots.discard(token)
+
+
+@contextlib.contextmanager
+def large_transfer_slot(category: Any, byte_count: Any):
+    """Hold the large-transfer slot for exactly one transfer attempt.
+
+    The caller wraps the reservation AND the transfer RPC, so the slot is
+    released on success, refusal, failure and cancellation alike.
+    """
+    token = acquire_large_transfer_slot(category, byte_count)
+    try:
+        yield token
+    finally:
+        release_large_transfer_slot(token)
+
+
 # Backwards/alternate names.
 reserve_bytes = reserve_outbound_bytes
 get_usage = get_outbound_usage

@@ -156,7 +156,9 @@ async def send_voice(
     from backend.services import egress_emergency
 
     try:
-        admission = await egress_emergency.admit_transfer(len(audio), label="voice")
+        admission = await egress_emergency.admit_transfer(
+            len(audio), label="voice", hold_slot=True,
+        )
     except egress_emergency.EgressEmergencyDenied as exc:
         raise TelegramAPIError(f"send_voice refused: {exc.owner_message}") from exc
     try:

@@ -739,7 +739,7 @@ async def _send_text_attachment(sender: Any, entity: Any, payload: bytes) -> Non
     )
     try:
         admission = await egress_emergency.admit_transfer(
-            len(payload), label="ai_attachment",
+            len(payload), label="ai_attachment", hold_slot=True,
         )
     except egress_emergency.EgressEmergencyDenied as exc:
         raise RuntimeError(f"attachment refused: {exc.owner_message}") from exc
