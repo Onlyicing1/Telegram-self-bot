@@ -239,7 +239,8 @@ comparison:
 |---|---|
 | Admission implementation commit | `24ede957f49b5a81bc1b06666d7d5fd93dd2af4f` |
 | Merge commit (remote integration) | `761bbda9b52a54520b31903651464b7d01d03b99` |
-| Remote `main` after the implementation push | `761bbda9b52a54520b31903651464b7d01d03b99` |
+| Lease-boundary fix commit | `ae62cff08c135154b3fa7ef4fa71a9ba0356af13` |
+| Remote `main` after the fix push | `ae62cff08c135154b3fa7ef4fa71a9ba0356af13` |
 | Ancestry | `24ede95` and remote `f43de9c` are both ancestors of the fetched remote head (exit 0) |
 | Tree match | `git diff --stat HEAD FETCH_HEAD` empty |
 | Working tree | only the pre-existing untracked `tests/test_runtime_session_terminal.py` |
@@ -326,6 +327,7 @@ required; this layer is not B4 optimization.
 
 - Admission implementation commit: `24ede957f49b5a81bc1b06666d7d5fd93dd2af4f`
 - Merge commit pushed to `origin/main`: `761bbda9b52a54520b31903651464b7d01d03b99`
-- Remote verification: fetched `main` = `761bbda`; both ancestry checks exit 0;
-  pushed tree matches the local tree.
+- Lease-boundary fix commit: `ae62cff08c135154b3fa7ef4fa71a9ba0356af13`
+- Remote verification: fetched `main` = `ae62cff`; the implementation and merge
+  commits are ancestors (exit 0); the pushed tree matches the local tree.
 - This report's delivery record is a docs-only commit after that verification.
