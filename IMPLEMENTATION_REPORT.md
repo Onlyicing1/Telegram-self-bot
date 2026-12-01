@@ -199,10 +199,10 @@ Environment: fresh cloud VM, Python 3.12.3, project requirements installed from
 | Check | Result |
 |---|---|
 | `python -m compileall -q backend tests/test_egress_emergency.py` | exit 0 |
-| New `tests/test_egress_emergency.py` | **35 passed** |
-| Merged focused suites (governor/policy/panel/transfer-concurrency/save/retrieve/media) | **273 passed** |
+| New `tests/test_egress_emergency.py` | **36 passed** |
+| Merged focused suites (new + transfer-concurrency + save/rename/album/panel) | **208 passed** |
 | Media/voice/appearance suites (13 files) | **587 passed** |
-| Full suite (excluding the pre-existing untracked test file) | **8,318 passed, 6 pre-existing failures, 27 skipped** |
+| Full suite (excluding the pre-existing untracked test file) | **8,319 passed, 6 pre-existing failures, 27 skipped** |
 | `git diff --check` | recorded in §9 |
 
 **Pre-existing failures (not regressions).** All six were reproduced on the

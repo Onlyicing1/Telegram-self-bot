@@ -371,16 +371,16 @@ deny an update, a callback, a heartbeat, a scheduler wake or a text response.
 
 ## 12. Test evidence
 
-- New focused tests: `tests/test_egress_emergency.py` (35 tests) — mode parsing,
+- New focused tests: `tests/test_egress_emergency.py` (36 tests) — mode parsing,
   invalid configuration, size ceilings, concurrency, concurrent daily-cap
   admission, actual-size re-check and growth, unavailable accounting, no
   reservation double-count, no Render call, status/refusal reporting,
   exception-safe release, and a pre-download Deep Save refusal.
-- Merged focused suites (governor/policy/panel/transfer-concurrency/save/
-  retrieve/media): **273 passed**.
+- Merged focused suites (new + transfer-concurrency + save/rename/album/panel):
+  **208 passed**.
 - Media/voice/appearance suites: **587 passed**.
 - Full suite (excluding the unrelated pre-existing untracked test file):
-  **8,318 passed, 6 failed, 27 skipped**. All six failures were reproduced on the
+  **8,319 passed, 6 failed, 27 skipped**. All six failures were reproduced on the
   base commit `5fa81c3` and are pre-existing; none is caused by this change.
   The exact list is in `IMPLEMENTATION_REPORT.md` §8.
 

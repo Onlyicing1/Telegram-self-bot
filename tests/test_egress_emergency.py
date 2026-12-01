@@ -269,6 +269,19 @@ def test_an_unknown_declared_size_is_checked_again_from_real_bytes(monkeypatch):
         admission.release()
 
 
+def test_ensure_size_never_acquires_the_upload_boundary_lease(monkeypatch):
+    """Rename acquires the lease at upload; growth must not take it twice."""
+    from backend.services import outbound_bandwidth_service as bw
+
+    _use(monkeypatch)
+    admission = asyncio.run(_admit(MIB))
+    try:
+        admission.ensure_size(10 * MIB)
+        assert bw.large_transfers_in_flight() == 0
+    finally:
+        admission.release()
+
+
 def test_check_transfer_size_is_independent_of_slots(monkeypatch):
     monkeypatch.setenv(ec.ENV_MODE, "1")
     with pytest.raises(ec.EgressEmergencyDenied):

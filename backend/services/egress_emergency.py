@@ -399,10 +399,8 @@ class TransferAdmission:
                 size_bytes=size,
                 limit_bytes=limit,
             )
-        if self._slot_token is None:
-            large_min, _ = _large_transfer_limits()
-            if size >= large_min:
-                self._slot_token = _try_acquire_lease(self._label, size)
+        # Never acquire the lease here: a path such as rename acquires it at
+        # its upload boundary, and a second acquisition would refuse itself.
         with _lock:
             delta = size - self._size_bytes
             self._size_bytes = size
