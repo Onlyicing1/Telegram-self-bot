@@ -91,9 +91,11 @@ Standing rules for every stage below:
 - Estimates and measurements must be labelled as such, with their uncertainty
   stated.
 
-### B1 — Egress attribution investigation (NEXT PRIORITY)
+### B1 — Egress attribution investigation (COMPLETED)
 
-**Status:** Planned / Not implemented
+**Status:** **Investigation delivered 2026-11-29** (see `INVESTIGATION.md`).
+The emergency containment entry below was implemented separately on
+2026-12-01; it is protective and does not replace B1–B5 evidence.
 **Priority:** High
 
 Objective: identify which subsystems and operations are responsible for actual
@@ -118,6 +120,20 @@ For each path distinguish, separately and explicitly:
 Deliverable: an evidence-based egress map, ranked by estimated/measured
 contribution, with every uncertainty and every missing measurement documented.
 No optimization is proposed by B1 itself.
+
+### Emergency egress containment — protective intervention (IMPLEMENTED 2026-12-01)
+
+**Status:** **Implemented, tested offline and pushed.** This is not B3/B4
+optimization and makes no bandwidth-saving claim.
+
+While attribution and baseline work continue, a conservative admission layer
+(`backend/services/egress_emergency.py`) reuses the existing governor to bound
+one transfer's size, the number of simultaneous governed transfers and a daily
+governed-payload cap. It is configuration-only (a restart is required to
+change it), preserves essential Telegram/runtime traffic, fails closed when
+accounting is unavailable in emergency mode, and can be disabled with
+`EGRESS_EMERGENCY_MODE=0`. Defaults and rationale are recorded in
+`INVESTIGATION.md`; validation is recorded in `IMPLEMENTATION_REPORT.md`.
 
 ### B2 — Egress measurement and attribution instrumentation
 

@@ -636,6 +636,70 @@ def _bandwidth_body(usage: dict) -> str:
     ])
 
 
+def _egress_emergency_body(status: dict) -> str:
+    """Bounded, content-free emergency containment status for this panel."""
+    if status.get("valid") is False:
+        return "\n".join([
+            f"{sym.STATE_WARNING} **Misconfigured — governed transfers are refused**",
+            str(status.get("error") or "The containment configuration could not be read."),
+        ])
+    limits = status.get("limits") or {}
+    process = status.get("process") or {}
+    usage = status.get("usage") or {}
+    max_transfer = limits.get("max_transfer_bytes")
+    daily_cap = limits.get("daily_cap_bytes")
+    max_concurrent = int(limits.get("max_concurrent") or 0)
+    active = int(process.get("active") or 0)
+    inflight = int(process.get("inflight_bytes") or 0)
+    mode = "ON" if status.get("enabled") else "OFF"
+    concurrent = (
+        f"**Concurrent transfers:** {active} active of {max_concurrent} "
+        f"(peak {int(process.get('peak_active') or 0)})"
+    )
+    if inflight:
+        concurrent += f" · in-flight {_format_bandwidth_bytes(inflight)}"
+    lines = [
+        f"**Mode:** {mode} · a change requires a restart/redeploy",
+        "**Single-transfer limit:** " + (
+            f"{_format_transfer_mib(max_transfer)}"
+            if max_transfer else "existing per-path limit only"
+        ),
+        concurrent,
+        "**Accounting:** " + (
+            "trusted" if usage.get("available") else "unavailable"
+        ),
+    ]
+    if daily_cap:  # a configured cap is always evaluated from the same ledger
+        used = int(usage.get("daily_used_bytes") or 0)
+        remaining = usage.get("daily_remaining_bytes")
+        lines.append(
+            "**Daily governed cap:** "
+            f"used {_format_bandwidth_bytes(used)} of {_format_bandwidth_bytes(daily_cap)}"
+            + (f" · remaining {_format_bandwidth_bytes(remaining)}"
+               if remaining is not None else "")
+        )
+    allowed = status.get("transfers_allowed") is True
+    lines.append(
+        "**New governed transfers:** "
+        + ("allowed" if allowed else f"refused ({status.get('refusal_reason') or 'unavailable'})")
+    )
+    lines.append(
+        "**Since restart:** "
+        f"{int(process.get('admitted') or 0)} admitted · "
+        f"{int(process.get('refused') or 0)} refused"
+        + (f" · last {process.get('last_refusal')}" if process.get("last_refusal") else "")
+    )
+    return "\n".join(lines)
+
+
+def _format_transfer_mib(value) -> str:
+    try:
+        count = max(0, int(value))
+    except (TypeError, ValueError):
+        return "—"
+    return f"{count / (1024 * 1024):.1f} MiB"
+
+
 def _render_platform_bandwidth_body(usage: dict) -> str:
     if usage.get("available") is not True:
         return "\n".join([
@@ -663,7 +727,11 @@ def _render_platform_bandwidth_body(usage: dict) -> str:
 
 
 async def _bandwidth_render(*, notice: str = "") -> tuple[str, str, list]:
-    from backend.services import outbound_bandwidth_service, render_bandwidth_service
+    from backend.services import (
+        egress_emergency,
+        outbound_bandwidth_service,
+        render_bandwidth_service,
+    )
 
     try:
         usage = await outbound_bandwidth_service.get_outbound_usage()
@@ -681,6 +749,14 @@ async def _bandwidth_render(*, notice: str = "") -> tuple[str, str, list]:
             "detail": f"Render metrics request failed ({type(exc).__name__})",
         }
 
+    try:
+        containment = await egress_emergency.get_status(usage=usage)
+    except Exception as exc:  # noqa: BLE001 — the panel never fabricates a state
+        containment = {
+            "valid": False,
+            "error": f"containment status read failed ({type(exc).__name__})",
+        }
+
     if usage.get("available", True) is False:
         governor_body = _bandwidth_unavailable_body(str(usage.get("detail") or ""))
     else:
@@ -689,6 +765,8 @@ async def _bandwidth_render(*, notice: str = "") -> tuple[str, str, list]:
     body = "\n\n".join([
         "**LifeOS upload governor — tracked payload reservations**",
         governor_body,
+        "**Emergency egress containment**",
+        _egress_emergency_body(containment),
         "**Render platform — actual outbound bandwidth metric**",
         _render_platform_bandwidth_body(render_usage),
         "_These are different measurements: the governor tracks only guarded application payloads; Render measures service egress._",

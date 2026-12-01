@@ -1384,7 +1384,19 @@ async def do_change_file_name(
     # with a path: the basename is taken and an empty one falls back.
     tmp_dir = tempfile.mkdtemp(prefix="lifeos_rename_")
     tmp_path = os.path.join(tmp_dir, os.path.basename(name) or "media.bin")
+    admission = None
     try:
+        from backend.services import egress_emergency
+
+        try:
+            admission = await egress_emergency.admit_transfer(
+                int(row.get("file_size") or 0), label="rename_reupload",
+            )
+        except egress_emergency.EgressEmergencyDenied as exc:
+            return (
+                f"{sym.STATE_FAILED} Outbound emergency containment refused this "
+                f"rename: {exc.owner_message}. Nothing was renamed."
+            )
         try:
             await client.download_media(current, file=tmp_path)
             egress.record_telegram_download(tmp_path, label="rename_download")
@@ -1393,6 +1405,13 @@ async def do_change_file_name(
             return f"{sym.STATE_FAILED} Could not download the saved media ({exc}). Nothing was renamed."
         if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
             return f"{sym.STATE_FAILED} The downloaded saved media is empty. Nothing was renamed."
+        try:
+            admission.ensure_size(os.path.getsize(tmp_path))
+        except egress_emergency.EgressEmergencyDenied as exc:
+            return (
+                f"{sym.STATE_FAILED} Outbound emergency containment refused this "
+                f"rename: {exc.owner_message}. Nothing was renamed."
+            )
 
         # The SAME media handling Deep Save uses, with the new filename: the
         # document's other attributes and its MIME type are carried over, so a
@@ -1418,6 +1437,8 @@ async def do_change_file_name(
             logger.warning("saved file-name re-upload failed for %s: %s", code, exc)
             return f"{sym.STATE_FAILED} Could not re-upload the saved media ({exc}). The saved item is unchanged."
     finally:
+        if admission is not None:
+            admission.release()
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
     if sent is None or getattr(sent, "id", None) is None:

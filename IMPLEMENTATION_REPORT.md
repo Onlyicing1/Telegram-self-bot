@@ -1,176 +1,314 @@
-# IMPLEMENTATION REPORT — B1 Egress Attribution Investigation
+# IMPLEMENTATION REPORT — Emergency Egress Containment
 
-**Stage:** B1 — Egress Attribution Investigation
-**Status:** **Investigation completed, implementation not performed**
-**Date:** 2026-11-29
+**Stage:** Emergency egress containment (post-B1 protective implementation)
+**Status:** **Implemented, tested offline, documented; not deployed**
+**Date:** 2026-12-01
 **Repository:** `Onlyicing1/Telegram-self-bot`
 **Branch:** `main`
-**Commit examined:** `050446f379920d8643d01d43a450b4bb0c1b64fe`
+**Base commit:** `5fa81c366678b622fa2e22c9f1f9f9687af778bb`
+**Implementation commit:** recorded in §9
 **Canonical investigation:** `INVESTIGATION.md` (replaced in full)
 
 ---
 
-## 1. Stage objective
+## 1. Current bandwidth risk and evidence
 
-Identify and map the actual controllable outbound-egress paths in the current project, determine what existing attribution measures and what it does not, separate request counts from payload/wire bytes, rank contributors only where evidence supports it, and document every unknown — without changing code, instrumentation, configuration, tests, dependencies, scheduling, features or the database.
+- **REPORTED (not re-measured):** the latest Render dashboard snapshot showed
+  approximately **143 MB** of monthly outbound bandwidth; Render classifies
+  nearly all of it as Service-Initiated/NAT.
+- **REPORTED (earlier investigation, not re-measured):** NAT ≈
+  `5,559,025,983` bytes (≈99.8 %) versus HTTP ≈9–10 MB (≈0.2 %) in that window.
+- **VERIFIED in source:** the application's own attribution is body-only and
+  opt-in; the governor ledger counts only governed payload reservations. Neither
+  is a measurement of Render's total egress, and the composition of the NAT
+  remainder is **UNKNOWN**.
+- **VERIFIED in source:** large controllable transfers existed without a
+  per-transfer or concurrency ceiling: Deep Save up to 50 MiB per file by
+  default (500 MiB DB maximum), albums of up to 10 members, rename
+  download→re-upload, voice, AI attachments, OCR/STT provider uploads and
+  Storage uploads.
+- **Risk:** a burst of a few large transfers could consume a material share of
+  the monthly budget before anyone reacts. Waiting a full month for attribution
+  was explicitly rejected.
 
-B1 is explicitly investigation-only. This report records an investigation, not an implementation.
-
----
-
-## 2. Work performed
-
-1. Verified remote, branch, HEAD (`050446f`), worktree state and the pre-existing untracked test file; fetched the remote and confirmed the examined commit.
-2. Read the governing documents (`AGENTS.md`, `ROADMAP.md` B1–B6, current `INVESTIGATION.md`, this report, and the prior bandwidth investigation at `0ae8434`).
-3. Traced every outbound path from trigger through handler/service/repository/client to the external endpoint:
-   - PostgREST transport, DB client, task scheduler, event dispatcher, answers, AI session/history/usage writes, dashboard API.
-   - Telegram self client and helper bot: messages, edits, callbacks, keepalive, profile, media upload/download, albums, rename, voice, forwards.
-   - AI provider manager/dispatcher: candidate pool, per-candidate retry, tool rounds, empty retry, prompt budgets, tool-contract serialization, fallback.
-   - Media: OCR, STT (chunking/passes/attempts/fallback), TTS, appearance image, anti-edit archive, Storage.
-   - Background: scheduler wake, pre-ahead preparation, heartbeat policy refresh, source diagnostic, keepalive, profile, anti-edit.
-   - Web: dashboard polling, `/api/*`, guide, appearance image, health.
-4. Read the measurement modules line by line and their tests: `egress_attribution`, `outbound_bandwidth_service`, `render_bandwidth_service`, `render_bandwidth_sources_diagnostic`, AI metrics/usage.
-5. Separated seven dimensions for each material path: request count, request-body bytes, response-body bytes, upload bytes, download bytes, transport overhead, platform egress. No dimension was collapsed into another.
-6. Recorded the repository's historical production observation as **MEASURED (recorded, not re-measured)**: NAT `5,559,025,983` bytes vs HTTP ≈9–10 MB; ≈2,300–2,600 operations/5 min; ≈7–9 KB measured bodies/5 min; 225 points / 368 missing hours; `tier=90` at ≈5.61 GB.
-7. Audited every existing counter for meaning, persistence, enablement, failure/retry inclusion, cardinality and omissions.
-8. Replaced `INVESTIGATION.md` with the 19-section B1 report and replaced this report.
-9. Validated the diff and changed-file scope; committed and pushed only the two documentation files.
-
-No source file, test, dependency, environment variable, SQL asset or runtime setting was modified. No external service was called.
+No claim is made that this stage solves the bandwidth problem or that the NAT
+remainder is now controlled.
 
 ---
 
-## 3. Source-backed findings
+## 2. Existing protection mechanisms (reused, not duplicated)
 
-### 3.1 Measurement
+- `backend/services/outbound_bandwidth_service.py`: the single persistent
+  ledger (`panel_settings.outbound_bandwidth_state` JSONB), 150,000,000
+  bytes/day, 4,000,000,000 bytes/month, the independent 4 GB hard limit, the
+  staged 50/60/70/80/90 % policy, the text exemption and fail-closed
+  persistence.
+- `reserve_outbound_bytes` / `reserve_outbound_bytes_sync`: exact byte
+  reservations immediately before transmission, with read → check → write →
+  confirm under one process-wide lock.
+- `ensure_action_allowed`: central action-class policy evaluated against the
+  higher of Render, the governor and the persisted floor (never summed).
+- Existing attribution and Render readers: unchanged; no new monitoring request
+  or polling loop was added.
+- Existing transfer call sites: Deep Save, album, link save, rename, voice, AI
+  attachment, OCR, STT, appearance Storage and anti-edit Storage.
 
-- **VERIFIED:** `egress_attribution` is disabled unless `RENDER_EGRESS_ATTRIBUTION` is exactly `"1"`; it is absent from `render.yaml`.
-- **VERIFIED:** it measures HTTP request **body** `Content-Length`, inbound response bodies as consumed, and Telegram file upload/download payloads. It does **not** measure headers, TLS/TCP, MTProto framing, Telegram control RPCs, helper-bot traffic, Supabase Storage downloads, or web responses served to clients.
-- **VERIFIED:** counters are process-local (5-minute and month-to-date dictionaries) and lost on restart/deploy. The governor persists only daily/monthly **reserved payload** totals, not per-category totals.
-- **VERIFIED:** the Telegram upload tracker counts the logical file's high-water mark, so bytes re-sent after a restart are **not** counted; the metric is conservative, not wire-accurate.
-- **VERIFIED:** the Render aggregate reader provides service-level bandwidth only, with `expected_hours`/`missing_hours`/coverage flags; the source-split diagnostic is opt-in and has a fixed startup window plus a 6-hourly current-month window.
-- **VERIFIED:** AI `prompt_chars` excludes the native `tools` array; `ai_usage` stores provider-reported tokens, not bytes.
-
-### 3.2 Paths and bounds
-
-- **VERIFIED:** every new Telegram message event that reaches the handler triggers one `list_event_tasks` PostgREST GET (`MAX_EVENT_TASKS_PER_MESSAGE = 20`). Owner replies add one answer query; non-owner replies do not.
-- **VERIFIED:** the task scheduler issues three PostgREST queries per idle wake (≤60 s); policy refresh is about every 5 minutes (1 Render GET + 1–4 PostgREST); keepalive is one Telegram RPC per 60 s; an open dashboard tab issues 3 HTTP/4 PostgREST per 30 s.
-- **VERIFIED:** per-file Deep Save limit defaults to 50 MiB and is DB-bounded 1–500 MiB; albums hold up to 10 members; rename downloads and re-uploads; appearance Storage upload is 25 MiB; OCR sends ≤8 MiB (base64 ≈10.7 MiB); STT sends ≤20 MiB per payload with up to 4 chunks, 3 passes, 2 attempts and 3-provider/6-attempt fallback; TTS text ≤1,000 chars.
-- **VERIFIED:** the AI tool contract is serialized twice on every request — compact text in the system prompt (source comment: ≈1.9k tokens for the full registry) and the native OpenAI-format array for 58 tools — and both are re-sent on every tool round (≤3), empty retry, and provider/model fallback. The native array's byte size is **UNKNOWN**.
-- **VERIFIED:** an anti-edit media snapshot function exists (`store_media_snapshot`) but has **no call site**; the documented media-archiving path is not live.
-
-### 3.3 Ranking
-
-- **MEASURED (historical, not re-measured):** NAT ≈99.8% vs HTTP ≈0.2% of platform points; NAT = `5,559,025,983` bytes.
-- **ESTIMATED (arithmetic):** measured application bodies of 7–9 KB/5 min are ≤≈1.4% of that total if sustained; ≥≈98.6% is not explained by measured bodies.
-- **CONCLUSION:** no subsystem can be named the largest outbound-byte consumer. The residue includes headers, framing, MTProto and unhooked paths, but its composition is **UNKNOWN**.
-- **What can be ranked:** per-operation ceilings (Telegram media > STT media > appearance Storage > text/JSON) and request-count scaling behavior (per message, per wake, per open tab). Neither is a byte ranking.
-
-### 3.4 Corrections to prior documents
-
-- R1's owner-reply gate is present in current `task_answers.py`; the prior “every owner message queries” description does not match current source.
-- The independent 4 GB hard limit is present in current `outbound_bandwidth_service.py`; the prior “no effective 4 GB stop” description is obsolete.
-- Anti-edit media archiving is not live (no call site).
-- The diagnostic cadence is startup + 6-hourly current-month (with a fixed startup forensic window), not only a one-shot fixed window.
+No second governor, ledger, scheduler, executor or Telegram client was created.
 
 ---
 
-## 4. Files changed
+## 3. Emergency containment implemented
 
-| File | Change |
-|---|---|
-| `INVESTIGATION.md` | Replaced in full with the B1 investigation (19 sections + source appendices). |
-| `IMPLEMENTATION_REPORT.md` | Replaced in full with this B1 report. |
+New module: `backend/services/egress_emergency.py`.
 
-No other tracked file was modified. The pre-existing untracked `tests/test_runtime_session_terminal.py` was preserved and not staged.
+It adds an **admission layer** only:
+
+1. A hard per-transfer size ceiling.
+2. A process-wide ceiling on simultaneous governed transfers; a slot is taken
+   before the transfer and released in `finally` (idempotent).
+3. A stricter daily governed-payload cap evaluated against the SAME persisted
+   daily ledger.
+4. A preflight monthly hard-limit check.
+5. Explicit fail-closed behavior when accounting is unavailable while a cap or
+   emergency mode is active.
+6. Deterministic refusal codes and a bounded status snapshot for the existing
+   Bandwidth Usage panel.
+
+It never reserves bytes, never records bytes and never refunds bytes. Every
+transfer still reserves exactly once at the upload boundary, so nothing is
+counted twice.
+
+Wired admission points:
+
+- `backend/services/save_service.py`: `execute_save` admits before
+  `_deep_save_one`/`_deep_save_album` (covers Save by Link); the single-file and
+  album paths re-check the REAL downloaded size before upload.
+- `backend/services/retrieve_service.py`: file-name rename admits before
+  download from the row's `file_size` and re-checks the downloaded size.
+- `backend/telegram_api/media.py`: voice upload.
+- `backend/ai/tools/delivery.py`: AI result attachment upload.
+- `backend/services/media_service.py`: OCR and STT provider uploads (one
+  admission per operation, covering the whole chunk/pass/fallback sequence).
+- `backend/services/appearance_service.py`: Storage upload.
+- `backend/bot/handlers/misc.py`: Bandwidth Usage panel section.
+
+No Telegram connectivity, update loop, heartbeat, keepalive, supervisor,
+scheduler cadence or task semantic was changed.
 
 ---
 
-## 5. Validation performed
+## 4. Exact limits and defaults
+
+`MB` in variable names means MiB (1024 × 1024 bytes).
+
+| Variable | Default | Range | Effective behavior |
+|---|---|---|---|
+| `EGRESS_EMERGENCY_MODE` | off | boolean spellings only | Enables the emergency ceilings below. |
+| `EGRESS_EMERGENCY_MAX_TRANSFER_MB` | 10 | 1–500 | Maximum size of one governed transfer. |
+| `EGRESS_EMERGENCY_MAX_CONCURRENT` | 1 | 1–8 | Maximum simultaneous governed transfers. |
+| `EGRESS_EMERGENCY_DAILY_MB` | 64 | 1–150 | Maximum daily governed payload, from the existing ledger. |
+| `EGRESS_TRANSFER_MAX_MB` | 0 (off) | 0–500 | Additional normal-mode per-transfer ceiling. |
+| `EGRESS_TRANSFER_MAX_CONCURRENT` | 4 | 1–8 | Normal-mode simultaneous-transfer ceiling. |
+| `EGRESS_TRANSFER_DAILY_MB` | 0 (off) | 0–150 | Additional normal-mode daily cap. |
+
+- The tighter of normal/emergency ceilings always wins.
+- The existing daily/monthly limits, staged tiers and 4 GB hard limit are
+  unchanged and still evaluated first/independently.
+- The effective daily cap cannot exceed the existing 150,000,000-byte ledger,
+  because the ledger refuses first.
+- **10 MiB:** below the 50 MiB Deep Save default, far below the 500 MiB DB
+  maximum, sufficient for ordinary photos/voice/short documents.
+- **64 MiB/day:** 42.7 % of the existing daily ledger; even sustained for 31
+  days it is ≈2.18 GB, leaving headroom below the 4 GB hard limit for
+  non-governed traffic. It is a ceiling, not an expected usage figure.
+- **1 concurrent (emergency) / 4 (normal):** conservative burst bounds; no
+  per-path limit is altered.
+
+---
+
+## 5. Protected transfer paths
+
+| Path | Protected before download? | Byte reservation |
+|---|---|---|
+| Deep Save (single) | Yes — declared size admission; real size re-checked | Yes |
+| Deep Save (album) | Yes — total declared size; each member re-checked | Yes, per member |
+| Save by Link | Yes — same pipeline | Yes |
+| File-name rename | Yes — row size before download; real size re-checked | Yes |
+| Voice note | Before upload | Yes |
+| AI result attachment | Before upload | Yes |
+| OCR provider upload | Before recognition | Yes |
+| STT provider upload (chunks/passes/fallback) | Before recognition | Yes, per engine attempt |
+| Appearance Storage upload | Before upload | Yes |
+
+Small operations remain permitted when the policy allows them. There is no
+blanket media disable.
+
+---
+
+## 6. Essential traffic deliberately preserved
+
+- Telegram update reception, `NewMessage` handling and callback dispatch.
+- Telegram connection lifecycle, reconnect, recovery lock, `RuntimeSupervisor`.
+- Heartbeat (30 s), keepalive, failsafe and the profile scheduler.
+- Taskloom scheduler cadence, claiming, recovery and answers.
+- Helper bot lifecycle and inline control panels.
+- The `Menu` command, text messages and AI text requests.
+- PostgREST/database behavior and the read-only dashboard API.
+
+Admission is invoked only by payload-transfer operations; it has no code path
+that can deny an update, heartbeat, callback, scheduler wake or text response.
+
+---
+
+## 7. Remaining unprotected paths
+
+- Telegram MTProto/NAT traffic, TLS/TCP overhead and un-hooked HTTP: the
+  composition is **UNKNOWN** and cannot be selectively throttled without
+  risking connectivity.
+- Text/JSON request bodies, PostgREST, AI text calls and web responses: not
+  admitted (small request payloads; response bytes are ingress).
+- Telegram server-side forward retrieval: the bot uploads no media payload.
+- Helper panels: text/inline only.
+- Anti-edit Storage snapshot: function currently has no call site; its existing
+  reservation remains.
+- Normal-mode single Deep Save still trusts the declared size for the
+  `max_deep_save_mb` check. Emergency mode adds the real-size containment check;
+  normal mode does not change that older behavior.
+- Provider payloads can exceed the raw input ceiling after base64 expansion
+  (Gemini). Admission caps the raw payload; the reservation counts the expanded
+  payload. They are intentionally separate.
+
+---
+
+## 8. Tests and validation results
+
+Environment: fresh cloud VM, Python 3.12.3, project requirements installed from
+`backend/requirements.txt` into a local `.venv` (not committed). Pytest 9.2.0.
 
 | Check | Result |
 |---|---|
-| `git diff --check` | Clean (no whitespace errors) |
-| Full diff review | Reviewed; only the two documentation files changed |
-| `git status` | Only the two docs (before commit) plus the pre-existing untracked test file |
-| `ROADMAP.md` untouched | Verified |
-| Production code untouched | Verified (no `.py` changes) |
-| Tests untouched | Verified |
-| Dependencies untouched | Verified |
-| Runtime config / env untouched | Verified (no file or environment change) |
-| SQL / migrations / `DATABASE_ARCHITECTURE.md` untouched | Verified |
-| Fabricated metrics/rankings audit | No invented numbers; every value is source-derived, labelled MEASURED-historical, or labelled ESTIMATED with its formula |
-| Uncertainty audit | Unknowns and assumptions are explicit in `INVESTIGATION.md` §14–§15 |
+| `python -m compileall -q backend tests/test_egress_emergency.py` | exit 0 |
+| New `tests/test_egress_emergency.py` | **34 passed** |
+| Existing governor/policy/panel/attribution/save suites | **314 passed, 1 pre-existing failure** |
+| Media/voice/appearance suites (13 files) | **587 passed** |
+| Full suite (excluding the pre-existing untracked test file) | **8,282 passed, 6 pre-existing failures, 27 skipped** |
+| `git diff --check` | recorded in §9 |
 
-## 6. Validation not performed
+**Pre-existing failures (not regressions).** All six were reproduced on the
+base commit `5fa81c3` in a clean worktree:
 
-- **Tests were not run.** No code changed; B1 is investigation-only. Running tests would create activity without validating a code change.
-- **No live measurements were taken.** No Render, Supabase, Telegram or AI-provider call was made; no production telemetry was read. The historical numbers were not re-derived.
-- **No deployment, load test, traffic experiment or SQL execution** was performed.
-- **No browser/visual check** applies (documentation-only change).
+- `tests/test_database_architecture_doc.py::test_every_migration_file_is_classified_in_the_audit_section`
+- `tests/test_database_setup_order.py::test_the_audited_order_is_recorded_in_the_audit_table`
+- `tests/test_outbound_bandwidth_policy.py::test_utc_month_rollover_ignores_the_previous_month_floor`
+  (date-sensitive: the module derives `MONTH` from the current date while the
+  test passes a fixed `datetime(2026, 12, 1)`)
+- `tests/test_private_message_db_security.py::test_the_documented_counts_match_the_repository`
+- `tests/test_render_bandwidth_sources_diagnostic.py::test_maybe_run_is_bounded_to_six_hours`
+- `tests/test_task_scheduler.py::test_recovered_interrupted_occurrence_is_picked_up_by_run_once`
 
----
+None was modified, skipped or rewritten.
 
-## 7. Explicitly untouched areas
+**Collection exclusion:** `tests/test_runtime_session_terminal.py` is a
+pre-existing untracked file that imports `TERMINAL_SESSION_MESSAGE` from
+`backend.bot.client`; that name does not exist at the base commit. It is
+unrelated user work, was preserved untouched, and was excluded from the full run
+only because its collection error aborts the suite.
 
-- `ROADMAP.md` (B1 status left as-is per instruction).
-- `DATABASE_ARCHITECTURE.md` and all migrations/SQL.
-- All production source under `backend/`, `src/`, `scripts/`, `supabase/`.
-- All tests.
-- Dependencies, lockfiles, `requirements*.txt`, `package.json`, `render.yaml`, Docker files.
-- Environment variables and runtime configuration.
-- Feature behavior, scheduling, polling cadence, task semantics, limits and thresholds.
-- No functionality was disabled, restricted, throttled, paused or removed.
+No test was skipped, weakened or rewritten to obtain a green result.
 
 ---
 
-## 8. Live traffic and production services
+## 9. Git commit/push verification
 
-**None accessed.** No external request was made by this investigation. No credentials or secrets were read or written. The only production data in the report is the earlier investigation's recorded observation, explicitly labelled as historical and not re-measured.
+Filled after the scoped commit and remote verification:
 
----
-
-## 9. Git delivery and remote verification
-
-> This section is completed by the follow-up documentation commit after the B1 documents are pushed; it records the delivery commit, the remote `main` HEAD and the ancestry check.
-
-| Item | Value |
-|---|---|
-| B1 documentation commit | `914e9564959336f44878dc36c8d3a3a15a2c5168` |
-| Push result | `050446f..914e956  HEAD -> main` to `https://github.com/Onlyicing1/Telegram-self-bot.git` |
-| Remote `main` HEAD after push | `914e9564959336f44878dc36c8d3a3a15a2c5168`, read back with a fresh fetch |
-| Ancestry (`B1 commit` is ancestor of remote `main`) | Verified: `git merge-base --is-ancestor 914e956 FETCH_HEAD` exited 0 |
-| Remote content contains the B1 documents | Verified: `git show FETCH_HEAD:INVESTIGATION.md` begins with the B1 title; `git show FETCH_HEAD:IMPLEMENTATION_REPORT.md` begins with the B1 report heading |
-| Final worktree | Clean for tracked files; only the pre-existing untracked `tests/test_runtime_session_terminal.py` remains |
-
-This table is updated by a follow-up documentation commit that records the verified delivery above; that follow-up is itself pushed and verified, and the remote `main` HEAD at the end of the task is reported in the task completion message.
-
-No rebase, force-push, history rewrite or destructive cleanup was used.
+- Implementation commit: **pending**
+- `origin/main` after push: **pending**
+- Ancestry check: **pending**
+- Files in the commit: source, tests, `INVESTIGATION.md`,
+  `IMPLEMENTATION_REPORT.md`, `ROADMAP.md`
+- Preserved unrelated work: the pre-existing untracked
+  `tests/test_runtime_session_terminal.py`
 
 ---
 
-## 10. Next stage
+## 10. Required Render environment configuration
 
-**B2 — Egress measurement and attribution instrumentation**, per `ROADMAP.md`, conditional on B1.
+Default (recommended for the emergency period):
 
-B2 should first determine whether the existing counters can be extended rather than duplicated. The minimum justified additions (not implemented here) are:
+```text
+EGRESS_EMERGENCY_MODE=1
+EGRESS_EMERGENCY_MAX_TRANSFER_MB=10
+EGRESS_EMERGENCY_MAX_CONCURRENT=1
+EGRESS_EMERGENCY_DAILY_MB=64
+```
 
-1. HTTP header/request-line bytes and web server-response bytes.
-2. Persisted per-category totals (restart-safe).
-3. Trigger/outcome dimensions: interactive/background/scheduled, first/retry/fallback, success/failure.
-4. Telegram RPC counts (and MTProto frames only if a stable seam exists), helper traffic, Storage downloads.
-5. AI per-attempt breakdown separating compact tools, native tools, history and output.
-6. Daily reconciliation against Render with an explicit residual and coverage flags.
+Normal-mode concurrency (applies whether or not emergency mode is on):
 
-B3 (baseline/hotspot identification) cannot produce a trustworthy byte ranking until this exists; it must not substitute request counts for bandwidth.
+```text
+EGRESS_TRANSFER_MAX_CONCURRENT=4
+```
+
+Do **not** change `EGRESS_TRANSFER_MAX_MB` or `EGRESS_TRANSFER_DAILY_MB` unless a
+tighter normal-mode policy is intended; `0` disables each.
+
+Keep the existing governor configuration and the 4 GB hard limit unchanged. Do
+not paste secrets into these variables; they are plain policy numbers.
+
+To disable emergency mode later:
+
+```text
+EGRESS_EMERGENCY_MODE=0
+```
+
+The normal-mode concurrency ceiling remains in force; `EGRESS_TRANSFER_MAX_CONCURRENT`
+can be adjusted only if a different bound is intended.
 
 ---
 
-## 11. Reporting integrity
+## 11. Deployment instructions and restart requirements
 
-- This is **not** a code implementation and is not presented as one.
-- No bandwidth saving is claimed.
-- No subsystem is claimed to be the largest egress consumer.
-- The project is not claimed to be optimized.
-- Every important conclusion in `INVESTIGATION.md` cites a source path/symbol, a test, or an explicitly identified historical measurement.
-- The recorded production numbers are marked as recorded, with their provenance and limits; they were not re-measured by B1.
+1. Set the variables in the Render service's Environment settings.
+2. Trigger a restart/redeploy. **A restart is required:** the mode is read from
+   the process environment and Render does not hot-reload environment variables
+   into a running process.
+3. Confirm the Bandwidth Usage panel (Settings → Bandwidth Usage) shows
+   `Mode: ON`, the expected limits, accounting `trusted`, and
+   `New governed transfers: allowed`.
+4. Perform one small save/voice/attachment to confirm normal operation, then
+   confirm a transfer above the configured ceiling is refused with a
+   deterministic reason.
+5. Keep the existing heartbeat, scheduler and Telegram configuration untouched.
+6. No database migration, SQL or schema change is required.
+
+Rollback: set `EGRESS_EMERGENCY_MODE=0` and restart. The governor, ledger,
+reservations and hard limit are unaffected by the switch.
+
+---
+
+## 12. Remaining risks and next action
+
+- **Not solved:** NAT/MTProto/un-hooked traffic remains unattributed and
+  uncontrolled. No bandwidth savings are claimed.
+- **Policy, not measured optimum:** the defaults are conservative choices; real
+  workload data may justify different values.
+- **Operational footgun:** an invalid configuration refuses governed transfers
+  until fixed and restarted. This is deliberate fail-closed behavior.
+- **Single-runtime assumption:** admission slots are process-local; they are not
+  a distributed lock. The project deploys one runtime.
+- **Small-but-frequent traffic** is bounded by the daily cap, not by request
+  count.
+- **Normal-mode Deep Save** still trusts the declared size for its own path
+  limit; only emergency mode adds the real-size containment check.
+
+Next action: deploy the emergency configuration, observe the existing panel and
+Render's metric for a bounded window, keep attribution enabled, then use that
+evidence before changing any default or claiming a reduction. B3/B5 remain
+required; this layer is not B4 optimization.
+
+---
+
+## Delivery record
+
+Updated in a follow-up documentation commit after the implementation commit and
+remote verification; see §9 and the repository history.

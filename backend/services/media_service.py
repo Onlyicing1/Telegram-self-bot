@@ -1059,10 +1059,17 @@ async def _extract_image_content(
         )
 
     _validate_image_payload(data, mime_type)
-    from backend.services import outbound_bandwidth_service as _bw
+    from backend.services import egress_emergency, outbound_bandwidth_service as _bw
 
     await _bw.ensure_action_allowed(_bw.ACTION_PROVIDER_MEDIA, len(data))
-    raw_text = await _run_ocr(engine, data, OCR_TIMEOUT_S)
+    try:
+        admission = await egress_emergency.admit_transfer(len(data), label="ocr")
+    except egress_emergency.EgressEmergencyDenied as exc:
+        raise MediaError(exc.owner_message, stage=MEDIA_STAGE_VALIDATION) from exc
+    try:
+        raw_text = await _run_ocr(engine, data, OCR_TIMEOUT_S)
+    finally:
+        admission.release()
     text = _normalize_extracted_text(raw_text)
     if not text:
         return "", False, "No readable text was detected in the image."
@@ -1472,31 +1479,38 @@ async def _extract_audio_content(
             exc.stage = MEDIA_STAGE_VALIDATION
         raise
 
-    from backend.services import outbound_bandwidth_service as _bw
+    from backend.services import egress_emergency, outbound_bandwidth_service as _bw
 
     await _bw.ensure_action_allowed(_bw.ACTION_PROVIDER_MEDIA, len(data))
-    if duration_s > MAX_STT_DURATION_S:
-        # Longer than ONE recognition may handle: divided into ordered, bounded
-        # chunks and transcribed one at a time through the same engine seam.
-        raw_text = await _run_stt_chunked(
-            engine, data, mime_type, duration_s, request_id=request_id,
-        )
-    else:
-        _stage_trace(
-            "stt_engine_invoked", request_id=request_id,
-            engine=type(engine).__name__, bytes=len(data),
-        )
-        attempts = stt_fallback.attempt_plan(engine)
-        if attempts is not None:
-            _stage_trace(
-                "stt_fallback_armed", request_id=request_id,
-                selected=attempts.selected_id, candidates=attempts.candidate_count,
-            )
-            raw_text = await attempts.run(
-                data, STT_TIMEOUT_S, _stt_attempt, request_id=request_id,
+    try:
+        admission = await egress_emergency.admit_transfer(len(data), label="stt")
+    except egress_emergency.EgressEmergencyDenied as exc:
+        raise MediaError(exc.owner_message, stage=MEDIA_STAGE_VALIDATION) from exc
+    try:
+        if duration_s > MAX_STT_DURATION_S:
+            # Longer than ONE recognition may handle: divided into ordered, bounded
+            # chunks and transcribed one at a time through the same engine seam.
+            raw_text = await _run_stt_chunked(
+                engine, data, mime_type, duration_s, request_id=request_id,
             )
         else:
-            raw_text = await _run_stt(engine, data, STT_TIMEOUT_S, request_id=request_id)
+            _stage_trace(
+                "stt_engine_invoked", request_id=request_id,
+                engine=type(engine).__name__, bytes=len(data),
+            )
+            attempts = stt_fallback.attempt_plan(engine)
+            if attempts is not None:
+                _stage_trace(
+                    "stt_fallback_armed", request_id=request_id,
+                    selected=attempts.selected_id, candidates=attempts.candidate_count,
+                )
+                raw_text = await attempts.run(
+                    data, STT_TIMEOUT_S, _stt_attempt, request_id=request_id,
+                )
+            else:
+                raw_text = await _run_stt(engine, data, STT_TIMEOUT_S, request_id=request_id)
+    finally:
+        admission.release()
     text = _normalize_extracted_text(raw_text)
     _stage_trace(
         "stt_engine_returned", request_id=request_id,

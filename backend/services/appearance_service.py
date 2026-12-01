@@ -1077,25 +1077,26 @@ def _upload_sync(key: str, data: bytes, mime: str) -> None:
     Fail-closed: a governor that cannot be imported or a denied reservation
     refuses the upload instead of sending unaccounted bytes.
     """
-    from backend.services import outbound_bandwidth_service as governor
+    from backend.services import egress_emergency, outbound_bandwidth_service as governor
 
-    governor.reserve_outbound_bytes_sync("storage_upload", len(data))
-    try:
-        response = _db().storage.from_(bucket()).upload(
-            key, data, {"content-type": mime, "upsert": "false"}
-        )
-    except BaseException:
+    with egress_emergency.admit_transfer_sync(len(data), label="storage_upload"):
+        governor.reserve_outbound_bytes_sync("storage_upload", len(data))
+        try:
+            response = _db().storage.from_(bucket()).upload(
+                key, data, {"content-type": mime, "upsert": "false"}
+            )
+        except BaseException:
+            egress.record_exact(
+                "supabase_storage", len(data), label="storage_upload", failed=1
+            )
+            raise
+        status = getattr(response, "status_code", None)
+        refused = isinstance(status, int) and status >= 400
         egress.record_exact(
-            "supabase_storage", len(data), label="storage_upload", failed=1
+            "supabase_storage", len(data), label="storage_upload", failed=1 if refused else 0
         )
-        raise
-    status = getattr(response, "status_code", None)
-    refused = isinstance(status, int) and status >= 400
-    egress.record_exact(
-        "supabase_storage", len(data), label="storage_upload", failed=1 if refused else 0
-    )
-    if refused:
-        raise RuntimeError(f"storage upload refused ({status})")
+        if refused:
+            raise RuntimeError(f"storage upload refused ({status})")
 
 
 def _delete_sync(key: str) -> bool:

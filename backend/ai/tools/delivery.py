@@ -731,26 +731,35 @@ async def _send_text_attachment(sender: Any, entity: Any, payload: bytes) -> Non
         raise RuntimeError("no Telegram client is available to attach the result")
     if entity is None:
         raise RuntimeError("the request has no chat to attach the result to")
-    from backend.services import outbound_bandwidth_service as governor
+    from backend.services import egress_emergency, outbound_bandwidth_service as governor
 
     await governor.ensure_action_allowed(
         governor.effective_media_action(governor.ACTION_FILE_UPLOAD),
         max(1, len(payload)),
     )
-    await _reserve_attachment_bytes(len(payload))
-    upload_egress = egress.telegram_upload("telegram_self_upload", "ai_attachment")
-    upload_kwargs: dict[str, Any] = {}
-    progress_cb = upload_egress.wrap(None)
-    if progress_cb is not None:
-        upload_kwargs["progress_callback"] = progress_cb
-    with upload_egress:
-        await sender.send_file(
-            entity,
-            io.BytesIO(payload),
-            attributes=[tg_types.DocumentAttributeFilename(file_name=_MEDIA_ATTACHMENT_NAME)],
-            force_document=True,
-            **upload_kwargs,
+    try:
+        admission = await egress_emergency.admit_transfer(
+            len(payload), label="ai_attachment",
         )
+    except egress_emergency.EgressEmergencyDenied as exc:
+        raise RuntimeError(f"attachment refused: {exc.owner_message}") from exc
+    try:
+        await _reserve_attachment_bytes(len(payload))
+        upload_egress = egress.telegram_upload("telegram_self_upload", "ai_attachment")
+        upload_kwargs: dict[str, Any] = {}
+        progress_cb = upload_egress.wrap(None)
+        if progress_cb is not None:
+            upload_kwargs["progress_callback"] = progress_cb
+        with upload_egress:
+            await sender.send_file(
+                entity,
+                io.BytesIO(payload),
+                attributes=[tg_types.DocumentAttributeFilename(file_name=_MEDIA_ATTACHMENT_NAME)],
+                force_document=True,
+                **upload_kwargs,
+            )
+    finally:
+        admission.release()
 
 
 async def deliver_single_message(
