@@ -69,12 +69,13 @@ project implementation.
 
 ## Bandwidth reduction roadmap: attribution → measurement → targeted optimization
 
-Status: **B1 COMPLETE (investigation delivered 2026-11-29); B3–B5 remain
-planned.** The bounded attribution instrumentation and both existing protection
-layers were delivered earlier in this same bandwidth workstream. **Egress Guard
-v1 (recorded 2026-11-29) is the active, urgent deployment-protection stage**
-below. The one completed optimization item in this area is the low-priority
-database request-count work recorded in B6.
+Status: **B1 COMPLETE (investigation delivered 2026-11-29); B2 OPT-IN
+TRANSPORT ATTRIBUTION IMPLEMENTED 2026-12-01; B3–B5 remain planned.** The
+bounded attribution instrumentation and both existing protection layers were
+delivered earlier in this same bandwidth workstream. **Egress Guard v1
+(recorded 2026-11-29) is the active, urgent deployment-protection stage** below.
+The one completed optimization item in this area is the low-priority database
+request-count work recorded in B6.
 
 Standing rules for every stage below:
 
@@ -112,8 +113,8 @@ Intended behavior (all on the EXISTING governor and lifecycle):
   with a bounded, content-free policy error and can be retried when the first
   finishes;
 - the existing heartbeat keeps flushing bounded aggregate counters (outbound
-  bodies, inbound bodies, operations, failures, month totals and the Render
-  residual) with no per-request logging.
+  bodies, inbound bodies, Telegram transport bytes, operations, failures, month
+  totals and the Render residual) with no per-request logging.
 
 Restrictions and non-goals: no new scheduler, executor, update loop, lifecycle
 owner or quota authority; no socket/proxy interception; no change to quota
@@ -160,7 +161,9 @@ No optimization is proposed by B1 itself.
 
 ### B2 — Egress measurement and attribution instrumentation
 
-**Status:** Planned / Pending B1 findings
+**Status:** **Opt-in Telethon transport + HTTP-body attribution implemented and
+tested offline (2026-12-01); live validation pending. See
+`IMPLEMENTATION_REPORT.md`.** Disabled unless `RENDER_EGRESS_ATTRIBUTION=1`.
 **Priority:** High, conditional on B1
 
 Determine whether the existing counters, logs and platform metrics already
@@ -173,7 +176,9 @@ logging; no per-request log spam; prefer aggregate counters and bounded
 measurements; distinguish measured bytes from estimates; keep overhead low; do
 not duplicate existing metrics.
 
-Not implemented by this entry.
+Implemented as the opt-in transport seam described in `INVESTIGATION.md`; it
+changes no policy, quota, cadence or feature behavior. Live data collection
+remains B3.
 
 ### B3 — Egress baseline and hotspot identification
 

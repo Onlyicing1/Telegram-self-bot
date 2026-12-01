@@ -17,6 +17,14 @@ Measured seams:
 * **Telegram downloads** — the payload returned by the supported download
   boundary (a path or bytes), measured once per completed download.  MTProto
   framing and failed downloads without a payload stay unmeasured.
+* **Telegram MTProto transport** — a counting subclass of the configured
+  Telethon ``Connection`` class records the payload bytes handed to ``send``
+  and returned by ``recv``, per client (self / helper).  This is the only seam
+  that sees update reception, RPCs AND media parts on the same TCP connection,
+  so it is the attribution boundary for Render's NAT traffic class.  It counts
+  the framed MTProto payload passed to the connection codec: the TCPFull
+  length prefix, TLS (when a proxy uses it), TCP/IP headers, retransmissions
+  and DNS stay unmeasured.  Bytes are never read or copied; only ``len()``.
 * **HTTP request bodies** — an ``httpx`` event hook reading the request's
   ``Content-Length``.  That is the body httpx actually sends (JSON, raw bytes,
   form data and multipart framing included), and it excludes TCP/IP, TLS and
@@ -76,6 +84,8 @@ FLUSH_INTERVAL_SECONDS = 300.0
 TELEGRAM_SELF_UPLOAD = "telegram_self_upload"
 TELEGRAM_DOWNLOAD = "telegram_download"
 TELEGRAM_HELPER = "telegram_helper"
+TELEGRAM_SELF_TRANSPORT = "telegram_self_transport"
+TELEGRAM_HELPER_TRANSPORT = "telegram_helper_transport"
 SUPABASE_REST = "supabase_rest"
 SUPABASE_STORAGE = "supabase_storage"
 AI_PROVIDER = "ai_provider"
@@ -89,6 +99,8 @@ CATEGORIES = (
     TELEGRAM_SELF_UPLOAD,
     TELEGRAM_DOWNLOAD,
     TELEGRAM_HELPER,
+    TELEGRAM_SELF_TRANSPORT,
+    TELEGRAM_HELPER_TRANSPORT,
     SUPABASE_REST,
     SUPABASE_STORAGE,
     AI_PROVIDER,
@@ -142,6 +154,22 @@ _month_counts: Dict[str, Dict[str, Dict[str, int]]] = {}
 _last_status: float = time.monotonic()
 _failures: int = 0
 
+#: Transport categories are separate from payload categories: they count the
+#: framed MTProto bytes on the socket, while the payload categories count what a
+#: caller asked to transfer.  The two are NEVER added together.
+_TRANSPORT_CATEGORIES = frozenset(
+    {TELEGRAM_SELF_TRANSPORT, TELEGRAM_HELPER_TRANSPORT}
+)
+_TRANSPORT_FIELDS = (
+    "outbound_bytes",
+    "inbound_bytes",
+    "send_operations",
+    "recv_operations",
+    "connections",
+)
+_transport: Dict[str, Dict[str, int]] = {}
+_transport_month: Dict[str, Dict[str, int]] = {}
+
 
 def enabled() -> bool:
     """True only when the flag is exactly ``"1"``."""
@@ -180,11 +208,12 @@ def record_measurement_failure() -> None:
 
 
 def _roll_month_locked(moment: datetime) -> None:
-    global _month_period, _month_counts
+    global _month_period, _month_counts, _transport_month
     period = moment.strftime("%Y-%m")
     if period != _month_period:
         _month_period = period
         _month_counts = {}
+        _transport_month = {}
 
 
 def _add(
@@ -229,6 +258,94 @@ def _add(
             _maybe_flush_locked()
     except Exception:  # noqa: BLE001 — measurement can never break a transfer
         return
+
+
+def _blank_transport() -> Dict[str, int]:
+    return {field: 0 for field in _TRANSPORT_FIELDS}
+
+
+def _sum_transport(counts: Dict[str, Dict[str, int]]) -> Dict[str, int]:
+    totals = _blank_transport()
+    for bucket in counts.values():
+        for field in _TRANSPORT_FIELDS:
+            totals[field] += int(bucket.get(field, 0))
+    return totals
+
+
+def _add_transport(
+    category: str,
+    direction: str,
+    byte_count: int = 0,
+    *,
+    connection: bool = False,
+) -> None:
+    """Add one transport observation.  Bounded, lock-guarded, never raises."""
+    if not enabled() or category not in _TRANSPORT_CATEGORIES:
+        return
+    try:
+        amount = max(0, int(byte_count))
+        with _LOCK:
+            moment = datetime.now(timezone.utc)
+            _roll_month_locked(moment)
+            for target in (_transport, _transport_month):
+                bucket = target.setdefault(category, _blank_transport())
+                if direction == "out":
+                    bucket["outbound_bytes"] += amount
+                    bucket["send_operations"] += 1
+                elif direction == "in":
+                    bucket["inbound_bytes"] += amount
+                    bucket["recv_operations"] += 1
+                if connection:
+                    bucket["connections"] += 1
+            _maybe_flush_locked()
+    except Exception:  # noqa: BLE001
+        record_measurement_failure()
+
+
+def telegram_connection_class(base: Any, category: str) -> Any:
+    """Return a counting subclass of a Telethon ``Connection`` class.
+
+    Measurement is opt-in: disabled, an unknown category or an already-counting
+    class returns ``base`` unchanged, so the client is constructed exactly as
+    before.  Enabled, every ``send`` counts the payload it successfully queued
+    and every ``recv`` counts the payload it returned, with no copy and no read
+    of the payload contents.  The wrapper only delegates; a connection error is
+    raised exactly as the base class raised it.
+    """
+    if not enabled() or base is None or category not in _TRANSPORT_CATEGORIES:
+        return base
+    if getattr(base, "_egress_attributed", False):
+        return base
+
+    class _AttributedConnection(base):  # type: ignore[misc, valid-type]
+        _egress_attributed = True
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            _add_transport(category, "connect", connection=True)
+
+        async def send(self, data: Any) -> Any:
+            try:
+                size = len(data)
+            except Exception:  # noqa: BLE001
+                size = 0
+            result = await super().send(data)
+            _add_transport(category, "out", size)
+            return result
+
+        async def recv(self) -> Any:
+            data = await super().recv()
+            try:
+                size = len(data) if data else 0
+            except Exception:  # noqa: BLE001
+                size = 0
+            if size:
+                _add_transport(category, "in", size)
+            return data
+
+    _AttributedConnection.__name__ = f"Attributed{base.__name__}"
+    _AttributedConnection.__qualname__ = _AttributedConnection.__name__
+    return _AttributedConnection
 
 
 def record_exact(
@@ -393,6 +510,63 @@ def _emit_locked(window: str, policy: Any = None) -> None:
         _policy_text(policy, "render_partial"),
         difference,
     )
+    self_window = _transport.get(TELEGRAM_SELF_TRANSPORT) or _blank_transport()
+    helper_window = _transport.get(TELEGRAM_HELPER_TRANSPORT) or _blank_transport()
+    http_window_out = sum(
+        bucket["exact_payload_bytes"]
+        for category, labels in _counts.items()
+        if not category.startswith("telegram_")
+        for bucket in labels.values()
+    )
+    http_window_in = sum(
+        bucket["exact_inbound_bytes"]
+        for category, labels in _counts.items()
+        if not category.startswith("telegram_")
+        for bucket in labels.values()
+    )
+    media_window_out = sum(
+        bucket["exact_payload_bytes"]
+        for bucket in _counts.get(TELEGRAM_SELF_UPLOAD, {}).values()
+    )
+    download_window_in = sum(
+        bucket["exact_inbound_bytes"]
+        for bucket in _counts.get(TELEGRAM_DOWNLOAD, {}).values()
+    )
+    http_month_out = sum(
+        bucket["exact_payload_bytes"]
+        for category, labels in _month_counts.items()
+        if not category.startswith("telegram_")
+        for bucket in labels.values()
+    )
+    transport_month_totals = _sum_transport(_transport_month)
+    attributed_month = transport_month_totals["outbound_bytes"] + http_month_out
+    residual: Any = "-"
+    if isinstance(render, int):
+        residual = int(render) - int(attributed_month)
+    logger.info(
+        "[EGRESS_ATTRIBUTION_REPORT] window=%s method=telethon_transport+http_body "
+        "scope=process coverage=partial period_start=%s period_end=%s "
+        "telegram_self_out_bytes=%d telegram_self_in_bytes=%d "
+        "telegram_helper_out_bytes=%d telegram_helper_in_bytes=%d "
+        "telegram_media_payload_out_bytes=%d telegram_download_payload_in_bytes=%d "
+        "other_http_out_bytes=%d other_http_in_bytes=%d "
+        "render_monthly_bytes=%s attributed_month_bytes=%d residual_bytes=%s "
+        "note=transport_excludes_tcp_tls_dns_retransmits",
+        window,
+        _iso(_window_started),
+        _iso(datetime.now(timezone.utc)),
+        self_window["outbound_bytes"],
+        self_window["inbound_bytes"],
+        helper_window["outbound_bytes"],
+        helper_window["inbound_bytes"],
+        media_window_out,
+        download_window_in,
+        http_window_out,
+        http_window_in,
+        render,
+        attributed_month,
+        residual,
+    )
 
 
 def _emit_status_locked(moment: datetime, policy: Any = None) -> None:
@@ -416,8 +590,9 @@ def _emit_status_locked(moment: datetime, policy: Any = None) -> None:
 
 
 def _reset_window_locked(moment: datetime, mono: Optional[float] = None) -> None:
-    global _counts, _window_started, _last_flush
+    global _counts, _transport, _window_started, _last_flush
     _counts = {}
+    _transport = {}
     _window_started = moment
     _last_flush = time.monotonic() if mono is None else mono
 
@@ -428,7 +603,7 @@ def _maybe_flush_locked() -> bool:
     if mono - _last_flush < FLUSH_INTERVAL_SECONDS:
         return False
     moment = datetime.now(timezone.utc)
-    if _counts:
+    if _counts or _transport:
         _emit_locked(f"{_iso(_window_started)}..{_iso(moment)}")
     _reset_window_locked(moment, mono)
     return True
@@ -437,8 +612,9 @@ def _maybe_flush_locked() -> bool:
 def flush(policy: Any = None) -> bool:
     """Emit the current window now (no timer, no task) and reset it.
 
-    With no activity this intentionally emits nothing and does not reset the
-    month-to-date counters; ``heartbeat_tick`` owns the bounded idle status.
+    With no payload or transport activity this intentionally emits nothing and
+    does not reset the month-to-date counters; ``heartbeat_tick`` owns the
+    bounded idle status.
     """
     if not enabled():
         return False
@@ -446,7 +622,7 @@ def flush(policy: Any = None) -> bool:
         with _LOCK:
             moment = datetime.now(timezone.utc)
             _roll_month_locked(moment)
-            if _counts:
+            if _counts or _transport:
                 _emit_locked(f"{_iso(_window_started)}..{_iso(moment)}", policy)
             _reset_window_locked(moment)
             return True
@@ -461,9 +637,9 @@ def flush_due() -> bool:
         return False
     try:
         mono = time.monotonic()
-        if _counts and mono - _last_flush >= FLUSH_INTERVAL_SECONDS:
+        if (_counts or _transport) and mono - _last_flush >= FLUSH_INTERVAL_SECONDS:
             return True
-        return not _counts and mono - _last_status >= STATUS_INTERVAL_SECONDS
+        return not (_counts or _transport) and mono - _last_status >= STATUS_INTERVAL_SECONDS
     except Exception:  # noqa: BLE001
         return False
 
@@ -482,11 +658,11 @@ def heartbeat_tick(policy: Any = None) -> bool:
             mono = time.monotonic()
             moment = datetime.now(timezone.utc)
             _roll_month_locked(moment)
-            if _counts and mono - _last_flush >= FLUSH_INTERVAL_SECONDS:
+            if (_counts or _transport) and mono - _last_flush >= FLUSH_INTERVAL_SECONDS:
                 _emit_locked(f"{_iso(_window_started)}..{_iso(moment)}", policy)
                 _reset_window_locked(moment, mono)
                 return True
-            if not _counts and mono - _last_status >= STATUS_INTERVAL_SECONDS:
+            if not (_counts or _transport) and mono - _last_status >= STATUS_INTERVAL_SECONDS:
                 _emit_status_locked(moment, policy)
                 _last_status = mono
                 _reset_window_locked(moment, mono)
@@ -593,19 +769,26 @@ def snapshot() -> Dict[str, Any]:
         "totals": _sum_categories(categories),
         "month_categories": month_categories,
         "month_totals": _sum_categories(month_categories),
+        "transport": {category: dict(bucket) for category, bucket in _transport.items()},
+        "transport_month": {
+            category: dict(bucket) for category, bucket in _transport_month.items()
+        },
+        "transport_totals": _sum_transport(_transport),
+        "transport_month_totals": _sum_transport(_transport_month),
         "measurement_failures": failures,
     }
 
 
 def reset() -> None:
     """Drop every counter and restart the window (tests / operator reset)."""
-    global _month_period, _month_counts, _failures, _last_status
+    global _month_period, _month_counts, _transport_month, _failures, _last_status
     try:
         with _LOCK:
             moment = datetime.now(timezone.utc)
             _reset_window_locked(moment)
             _month_period = moment.strftime("%Y-%m")
             _month_counts = {}
+            _transport_month = {}
             _failures = 0
             _last_status = time.monotonic()
     except Exception:  # noqa: BLE001

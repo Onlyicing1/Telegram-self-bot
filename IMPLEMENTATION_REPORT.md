@@ -1,3 +1,216 @@
+# Implementation Report — NAT Egress Attribution
+
+**Date:** 2026-12-01
+
+**Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS), `main`
+
+**Base commit:** `a7570cb001a5b552f7f133fb955336ea66c8e79d`
+
+**Stage:** B1/B2 — investigation plus the smallest supporting attribution seam
+
+**Status:** Implemented, tested offline, **not deployed**. No live traffic,
+Supabase, Telegram, provider or Render request was made.
+
+---
+
+## 1. What was established before implementation
+
+1. Render exposes a service-level total and a `trafficSource` split
+   (`total/http/websocket/nat/privatelink`); there is **no destination,
+   connection, host or protocol breakdown**. NAT cannot be decomposed from
+   platform data. See `INVESTIGATION.md` §3.
+2. The existing opt-in meter measured HTTP bodies and Telegram media payloads
+   but nothing on the MTProto connection itself, which is the path that carries
+   updates, RPCs and media for both the self and helper accounts.
+3. Telethon 1.43.0 routes every client through a `Connection` object
+   (`ConnectionTcpFull` by default), and `TelegramClient` accepts a `connection`
+   class. That is the lowest-risk boundary that sees all of a client's traffic
+   and still delegates unchanged.
+
+Attribution is therefore **exact for the payload handed to the transport and to
+httpx**, **approximate for link-layer bytes**, and **impossible for
+destination-level NAT** with the available platform capabilities. The report
+states this rather than inventing a split.
+
+---
+
+## 2. Exact implementation
+
+### 2.1 Transport counters — `backend/observability/egress_attribution.py`
+
+- New closed categories `telegram_self_transport` and
+  `telegram_helper_transport`.
+- New transport state, kept **separate** from payload buckets:
+  `outbound_bytes`, `inbound_bytes`, `send_operations`, `recv_operations`,
+  `connections` — for the current window and the UTC month.
+- `_add_transport(category, direction, byte_count, connection=…)`:
+  lock-guarded, integer-bounded, never raises; rolls the month; triggers the
+  existing bounded flush. It is not called when measurement is disabled.
+- `telegram_connection_class(base, category)`: returns `base` unchanged unless
+  `RENDER_EGRESS_ATTRIBUTION` is exactly `"1"` and the category is a transport
+  category. Otherwise it returns a subclass that:
+  - counts `len(data)` **after** the base `send` accepts the frame;
+  - counts `len(data)` for a non-empty `recv` frame;
+  - counts each connection construction;
+  - delegates every call to `super()` unchanged.
+  It never reads or copies payload contents and never creates a connection.
+- `snapshot()` adds `transport`, `transport_month`, `transport_totals`,
+  `transport_month_totals`.
+- `_reset_window_locked()` and `reset()` clear transport window/month state;
+  `_roll_month_locked()` clears the transport month.
+- `flush()`, `flush_due()`, `heartbeat_tick()` and `_maybe_flush_locked()` now
+  treat transport activity as activity, so a process that only carries Telegram
+  traffic still emits its bounded report.
+- `_emit_locked()` adds one `[EGRESS_ATTRIBUTION_REPORT]` line per flush with
+  fixed fields (see `INVESTIGATION.md` §6), including:
+  - per-client outbound/inbound transport bytes;
+  - media payload and download payload as labelled subsets;
+  - other HTTP outbound/inbound body bytes;
+  - `render_monthly_bytes`, `attributed_month_bytes`, `residual_bytes`;
+  - `coverage=partial`, `method=telethon_transport+http_body`,
+    `note=transport_excludes_tcp_tls_dns_retransmits`.
+
+**No double counting:** transport bytes and payload bytes live in different
+channels and are never summed. `attributed_month_bytes` is transport outbound
+plus **non-Telegram** HTTP request-body bytes only. Media payload is a subset of
+transport and is excluded from that sum.
+
+### 2.2 Client wiring — `backend/bot/client.py`, `backend/helper/client.py`
+
+Both existing `TelegramClient` constructions now pass
+
+```python
+connection=egress.telegram_connection_class(
+    ConnectionTcpFull, egress.<SELF|HELPER>_TRANSPORT
+)
+```
+
+No client, session, loop or connection is added. When the flag is off, the
+factory returns `ConnectionTcpFull` itself, which is Telethon's default, so the
+constructed client is identical to before. When on, the subclass preserves the
+constructor signature, proxy support and exception behavior.
+
+### 2.3 Tests — `tests/test_egress_nat_attribution.py`
+
+22 offline tests covering:
+
+- disabled and non-`"1"` values return the base class;
+- unknown categories are never wrapped;
+- outbound/inbound counted separately, with exact byte and operation counts;
+- self and helper buckets stay separate;
+- send failure propagates and counts nothing;
+- 200 concurrent sends count exactly;
+- media payload and transport are not double counted;
+- download bytes stay inbound and out of payload egress;
+- reset clears window and month; month rollover starts a fresh month;
+- the report contains fixed fields and a correct residual;
+- no payload contents appear in the report;
+- unavailable Render data yields `-`, not a fabricated number;
+- both client factories pass an attributed `ConnectionTcpFull` subclass.
+
+---
+
+## 3. Categories and confidence
+
+| Category | Measurement | Confidence |
+|---|---|---|
+| Telegram self transport out/in | framed MTProto payload at `Connection.send/recv` | **exact at the codec boundary** |
+| Telegram helper transport out/in | same, separate bucket | **exact at the codec boundary** |
+| Telegram media payload | existing progress tracker | exact payload; **subset**, not additive |
+| Telegram downloads | existing completed-payload recorder | exact payload; inbound only |
+| Supabase / AI / STT / TTS / Render / other HTTP | httpx request body and consumed response | **exact body bytes** (no headers/TLS/TCP) |
+| Link-layer overhead (TCP/IP, TLS, DNS, retransmits) | not measured | **in residual only** |
+| Destination-level NAT split | not measurable with Render APIs | **unavailable** |
+
+Measurement period: process lifetime, with a window flushed at most every 300 s
+and a UTC-month bucket for reconciliation. Everything resets on restart; nothing
+is persisted.
+
+---
+
+## 4. What was deliberately not changed
+
+- No Governor threshold, percentage, hard limit, reservation, admission policy,
+  concurrency limit, size threshold or transfer slot.
+- No scheduling, wake/poll cadence, retry policy or execution semantics.
+- No AI quota, media quota or feature behavior.
+- No Telegram, Supabase or provider request path beyond the counting subclass
+  that delegates unchanged when enabled.
+- No database, SQL, migration, configuration or environment variable.
+- No deployment; no `DATABASE_ARCHITECTURE.md` change.
+- No optimization and no traffic reduction: this change only observes.
+
+---
+
+## 5. Validation performed
+
+| Check | Result |
+|---|---|
+| New focused suite `tests/test_egress_nat_attribution.py` | **22 passed** |
+| `tests/test_egress_attribution.py` | **48 passed** |
+| `tests/test_outbound_bandwidth_governor.py` | **35 passed** |
+| `tests/test_outbound_transfer_concurrency.py` | **10 passed** (in the 115-test combined run with the focused, attribution and Governor suites) |
+| `tests/test_bandwidth_panel.py` | **26 passed** |
+| `tests/test_render_bandwidth_service.py` | **7 passed** |
+| `tests/test_render_bandwidth_sources_diagnostic.py` | 45 passed, **1 failed** (`test_maybe_run_is_bounded_to_six_hours`) — **reproduced at base** |
+| `tests/test_outbound_bandwidth_policy.py` | 72 passed, **1 failed** (`test_utc_month_rollover_ignores_the_previous_month_floor`) — **reproduced at base**; date-dependent (today is the 1st) |
+| `tests/test_render_bandwidth_panel.py` | collection error from a pre-existing circular import — **reproduced at base**; does not occur in full-suite order |
+| Full suite | **8,283 passed, 27 skipped, 6 failed** in 223.4 s |
+| `compileall` on the four touched Python files | exit 0 |
+
+The six full-suite failures are the five previously recorded pre-existing
+failures plus the date-dependent Governor rollover test; each was reproduced at
+`a7570cb` or is in the recorded pre-existing set. No failure was introduced by
+this change.
+
+**Not performed:** live Render measurement, production enablement, network
+capture, load test, and any Supabase/Telegram/provider call. `git diff --check`
+was run on the delivered tree (exit 0).
+
+---
+
+## 6. Live verification
+
+None. The seam is disabled unless the owner sets
+`RENDER_EGRESS_ATTRIBUTION=1`; production behavior is therefore unchanged by
+default. The following must be collected live before any optimization decision:
+
+1. One full UTC month with the flag enabled.
+2. `EGRESS_ATTRIBUTION_REPORT` lines for at least one complete month.
+3. `bandwidth-sources` (`total/http/websocket/nat/privatelink`) for the same
+   month.
+4. The residual, and whether Render's month is partial.
+
+Only then can the share of NAT attributable to Telegram self, helper and
+outbound HTTP be stated, and only then is a hotspot optimization justified.
+
+---
+
+## 7. Git delivery
+
+Delivered as a single commit on top of `a7570cb` containing:
+
+- `backend/observability/egress_attribution.py`
+- `backend/bot/client.py`
+- `backend/helper/client.py`
+- `tests/test_egress_nat_attribution.py`
+- `INVESTIGATION.md`
+- `IMPLEMENTATION_REPORT.md`
+- `ROADMAP.md` (minimal B1/B2 status only; B3–B6 and all unrelated entries
+  preserved)
+
+Push and remote verification results are reported in the session summary:
+commit SHA, `origin/main` HEAD, ancestry check, and final local working-tree
+state.
+
+---
+
+# Appendix — Prior delivery record (preserved)
+
+The following is the Egress Guard v1 implementation report as delivered on
+2026-11-29/30, including its correction section. It is preserved unchanged
+because the code it documents remains in the repository.
+
 # IMPLEMENTATION REPORT — Egress Guard v1 (2026-11-29)
 
 ## 1. Summary
