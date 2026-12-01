@@ -20,6 +20,12 @@ from backend.services import render_bandwidth_sources_diagnostic as sources_mod
 
 
 @pytest.fixture(autouse=True)
+def _optional_render_read_enabled(monkeypatch):
+    # Rendering coverage: the optional Render panel read is ON for these tests.
+    monkeypatch.setattr(bw, "_control_enabled", lambda key: True)
+
+
+@pytest.fixture(autouse=True)
 def _registered_panels():
     misc._register_panels()
     panels_mod.get_lifecycle().sessions.clear_all()

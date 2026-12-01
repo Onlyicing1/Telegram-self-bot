@@ -544,6 +544,10 @@ async def maybe_run_if_enabled(now: datetime | None = None) -> dict[str, Any]:
     global _last_run
     if not is_enabled():
         return {"ran": False, "ok": False, "reason": "disabled"}
+    from backend.services import optional_traffic_service
+
+    if not optional_traffic_service.is_enabled("render_sources_diagnostic"):
+        return {"ran": False, "ok": False, "reason": "optional_traffic_off"}
     if time.monotonic() - _last_run < _RUN_INTERVAL_SECONDS:
         return {"ran": False, "ok": False, "reason": "not_due"}
     _last_run = time.monotonic()

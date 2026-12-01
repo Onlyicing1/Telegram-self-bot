@@ -31,6 +31,23 @@ def set_owner_id(owner_id: int) -> None:
     _owner_id = owner_id
 
 
+def _optional_off(key: str) -> bool:
+    """Whether an optional traffic control is OFF (unreadable means OFF)."""
+    from backend.services import optional_traffic_service
+
+    try:
+        return not optional_traffic_service.is_enabled(key)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _off_payload(key: str) -> dict:
+    return {
+        "disabled": True,
+        "reason": f"optional traffic control '{key}' is OFF",
+    }
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok"}
@@ -81,6 +98,8 @@ async def api_maintenance_report():
 
 @app.get("/api/saves")
 async def list_saves(limit: int = 50, offset: int = 0):
+    if _optional_off("dashboard_reads"):
+        return {**_off_payload("dashboard_reads"), "items": [], "total": 0}
     try:
         items, total = await db_client.list_saves(_owner_id, limit=limit, offset=offset)
         return {"items": items, "total": total}
@@ -105,6 +124,8 @@ async def get_save(save_code: str):
 
 @app.get("/api/bio")
 async def get_bio():
+    if _optional_off("dashboard_reads"):
+        return _off_payload("dashboard_reads")
     try:
         state = await db_client.get_bio_state(_owner_id)
         return state or {}
@@ -138,6 +159,8 @@ async def update_setting(body: dict):
 
 @app.get("/api/logs")
 async def get_logs(limit: int = 100):
+    if _optional_off("dashboard_reads"):
+        return {**_off_payload("dashboard_reads"), "logs": []}
     try:
         logs = await db_client.list_logs(_owner_id, limit=limit)
         return {"logs": logs}
@@ -156,6 +179,8 @@ async def api_ai_providers():
 @app.get("/api/ai/models")
 async def api_ai_models_all():
     """Discovered models for every configured (has-key) provider, concurrently."""
+    if _optional_off("provider_catalog_requests"):
+        raise HTTPException(status_code=503, detail=_off_payload("provider_catalog_requests"))
     from backend.ai.discovery import discover_providers
     from backend.ai.model_discovery import fetch_models, get_api_key_for_provider, get_base_url_for_provider
 
@@ -187,6 +212,8 @@ async def api_ai_models_all():
 
 @app.get("/api/ai/models/{provider_name}")
 async def api_ai_models(provider_name: str):
+    if _optional_off("provider_catalog_requests"):
+        raise HTTPException(status_code=503, detail=_off_payload("provider_catalog_requests"))
     from backend.ai.discovery import get_provider_info
     from backend.ai.model_discovery import fetch_models, get_api_key_for_provider, get_base_url_for_provider, get_last_fetch_source
     info = get_provider_info(provider_name)
@@ -285,6 +312,8 @@ async def api_ai_update_triggers(body: dict):
 
 @app.post("/api/ai/test-models")
 async def api_ai_test_models():
+    if _optional_off("provider_catalog_requests"):
+        raise HTTPException(status_code=503, detail=_off_payload("provider_catalog_requests"))
     from backend.ai.model_tester import test_all_models
     try:
         results = await test_all_models(owner_id=_owner_id)

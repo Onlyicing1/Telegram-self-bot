@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 PANEL_ID = "bandwidth"
 VIEW_PANEL_ID = "bandwidth_view"
 REFRESH_ACTION = "bandwidth_refresh"
+TOGGLE_ACTION = "bandwidth_toggle"
 
 #: Composed-text budget. Telegram's caption ceiling is 1024 characters; a
 #: margin keeps the title, the markdown brackets and a trim marker inside it.
@@ -41,6 +42,7 @@ _TRIM_MARKER = "… _trimmed to fit Telegram's caption limit._"
 
 #: ``(key, button label)``. Order is the order the buttons are rendered in.
 CATEGORIES: tuple[tuple[str, str], ...] = (
+    ("controls", "Traffic Controls"),
     ("render", "Render Usage"),
     ("self", "Telegram Self Traffic"),
     ("helper", "Helper Traffic"),
@@ -180,9 +182,28 @@ async def _governor_usage() -> dict:
         }
 
 
+def _controls():
+    from backend.services import optional_traffic_service
+
+    return optional_traffic_service
+
+
+def _control_enabled(key: str) -> bool:
+    try:
+        return _controls().is_enabled(key) is True
+    except Exception:  # noqa: BLE001 — an unreadable control is OFF
+        return False
+
+
 async def _render_usage() -> dict:
     from backend.services import render_bandwidth_service
 
+    if not _control_enabled("render_panel_reads"):
+        return {
+            "available": False,
+            "disabled": True,
+            "detail": "Optional traffic control 'Render panel metrics' is OFF.",
+        }
     try:
         value = await render_bandwidth_service.get_render_bandwidth_usage()
         return value if isinstance(value, dict) else {"available": False, "detail": "unexpected Render response"}
@@ -339,6 +360,13 @@ def _governor_lines(governor: dict) -> list[str]:
 
 
 def _render_lines(render: dict) -> list[str]:
+    if render.get("disabled") is True:
+        return [
+            f"{sym.OP_PAUSE} **Render metric reads are OFF**",
+            str(render.get("detail") or "optional traffic control is OFF."),
+            "_Enable it in Traffic Controls; the governor's own policy read is "
+            "never gated._",
+        ]
     if render.get("available") is not True:
         return [
             f"{sym.STATE_WARNING} **Render metric unavailable**",
@@ -413,6 +441,8 @@ async def _overview(notice: str = "") -> tuple[str, str, list]:
         f"**Monthly difference (Render − governor):** {_difference(render, governor)}",
         "",
         f"**Attributed counters:** {'ON' if attribution.get('enabled') else 'OFF'}",
+        f"**Optional traffic:** {_controls().summary().get('enabled', 0)} of "
+        f"{_controls().summary().get('total', 0)} controls ON (default OFF)",
         f"**Period:** {_period(governor.get('monthly_period') or render.get('monthly_period'))} (UTC)",
         "",
         "_Different measurements: Render bills all service egress; the governor "
@@ -465,7 +495,9 @@ async def _render_view() -> tuple[str, str, list]:
         )
     lines.extend(["", "Render publishes hourly points with about a one-hour delay."])
     title = "Render Usage"
-    return title, _compose(lines, title=title), _refresh_button("render")
+    return title, _compose(lines, title=title), _with_toggle(
+        _refresh_button("render"), ("render_panel_reads", "render_sources_diagnostic")
+    )
 
 
 async def _self_view() -> tuple[str, str, list]:
@@ -540,7 +572,9 @@ async def _http_view() -> tuple[str, str, list]:
         "it does not cover FastAPI RESPONSES served to browsers._",
     ])
     title = "HTTP Traffic"
-    return title, _compose(lines, title=title), _refresh_button("http")
+    return title, _compose(lines, title=title), _with_toggle(
+        _refresh_button("http"), ("provider_catalog_requests",)
+    )
 
 
 async def _governor_view() -> tuple[str, str, list]:
@@ -771,10 +805,123 @@ async def _diagnostics_view() -> tuple[str, str, list]:
         "_The governor is an admission ledger, not a meter._",
     ]
     title = "Diagnostics"
-    return title, _compose(lines, title=title), _refresh_button("diagnostics")
+    return title, _compose(lines, title=title), _with_toggle(
+        _refresh_button("diagnostics"),
+        ("render_sources_diagnostic", "render_panel_reads"),
+    )
+
+
+async def _controls_view(notice: str = "") -> tuple[str, str, list]:
+    """Every optional outbound category, its live state and its switch."""
+    data = _controls().summary()
+    rows = data.get("controls") or []
+    lines = [
+        "**Optional outbound traffic**",
+        f"Enabled {int(data.get('enabled') or 0)} of {int(data.get('total') or 0)}. "
+        "Every control starts OFF and only an explicit toggle enables one.",
+    ]
+    if data.get("store_readable") is False:
+        lines.append(
+            f"{sym.STATE_WARNING} The stored state is unreadable, so every optional "
+            "control is treated as OFF."
+        )
+    if notice:
+        lines.extend(["", notice])
+    lines.append("")
+    for row in rows:
+        enabled = bool(row.get("enabled"))
+        glyph = sym.STATE_ACTIVE if enabled else sym.OP_STOP
+        state = "ON" if enabled else "OFF"
+        line = f"{glyph} **{state}** {row.get('label')} — {row.get('detail')}"
+        if row.get("requires_env"):
+            line += f" Needs `{row['requires_env']}`."
+        if row.get("switch") != "runtime":
+            line += " Switched in Appearance."
+        lines.append(line)
+    lines.extend([
+        "",
+        "_Essential traffic is never controlled here: Telegram sessions, "
+        "keepalive, heartbeat, supervisor, dispatcher, governor and egress guard._",
+    ])
+    title = "Traffic Controls"
+    return title, _compose(lines, title=title), _controls_buttons()
+
+
+def _controls_buttons() -> list:
+    builder = InlinePanelBuilder()
+    rows: list = []
+    for row in _controls().snapshot():
+        if row.get("switch") != "runtime":
+            continue
+        enabled = bool(row.get("enabled"))
+        glyph = sym.OP_PAUSE if enabled else sym.OP_RESUME
+        action = "Turn OFF" if enabled else "Turn ON"
+        rows.append((sym.label(glyph, f"{action} · {row.get('label')}"),
+                     f"action:{TOGGLE_ACTION}:{row.get('key')}"))
+    for label, data in rows:
+        builder.add_row(label, data, PRIMARY)
+    builder.add_row(
+        sym.label(sym.OP_REFRESH, "Refresh"), f"action:{REFRESH_ACTION}:controls", PRIMARY
+    )
+    return builder.build()
+
+
+def _toggle_button(key: str) -> list:
+    builder = InlinePanelBuilder()
+    row = next((item for item in _controls().snapshot() if item.get("key") == key), None)
+    if row is None or row.get("switch") != "runtime":
+        return []
+    enabled = bool(row.get("enabled"))
+    glyph = sym.OP_PAUSE if enabled else sym.OP_RESUME
+    action = "Turn OFF" if enabled else "Turn ON"
+    builder.add_row(
+        sym.label(glyph, f"{action} · {row.get('label')}"),
+        f"action:{TOGGLE_ACTION}:{key}",
+        PRIMARY,
+    )
+    return builder.build()
+
+
+def _with_toggle(rows: list, keys: tuple[str, ...]) -> list:
+    output = list(rows)
+    for key in keys:
+        output.extend(_toggle_button(key))
+    return output
+
+
+async def _toggle_action(event, extra: str, chat_id: int) -> tuple[str, str, list] | None:
+    """Flip exactly one optional control and persist it before reporting."""
+    module = _controls()
+    key = (extra or "").strip()
+    row = next((item for item in module.snapshot() if item.get("key") == key), None)
+    if row is None:
+        return await _controls_view(
+            notice=f"{sym.STATE_WARNING} Unknown optional traffic control; nothing changed."
+        )
+    if row.get("switch") != "runtime":
+        return await _controls_view(
+            notice=(
+                f"{sym.STATE_WARNING} {row.get('label')} is switched in its own panel; "
+                "nothing changed here."
+            )
+        )
+    desired = not bool(row.get("enabled"))
+    written, detail = await module.set_enabled(key, desired)
+    if not written:
+        return await _controls_view(
+            notice=(
+                f"{sym.STATE_WARNING} Could not save: {detail} "
+                f"{row.get('label')} stays {'ON' if row.get('enabled') else 'OFF'}."
+            )
+        )
+    state = "ON" if module.is_enabled(key) else "OFF"
+    return await _controls_view(
+        notice=f"{sym.STATE_COMPLETED} {row.get('label')} is now {state}."
+    )
 
 
 _VIEWS = {
+    "controls": _controls_view,
     "render": _render_view,
     "self": _self_view,
     "helper": _helper_view,
@@ -837,3 +984,4 @@ def register_panels() -> None:
         VIEW_PANEL_ID, _view_handler, parent=PANEL_ID, title="Bandwidth category",
     )
     register_action(REFRESH_ACTION, _refresh_action)
+    register_action(TOGGLE_ACTION, _toggle_action)

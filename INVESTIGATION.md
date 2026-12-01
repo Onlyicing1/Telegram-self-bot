@@ -648,3 +648,52 @@ deny an update, a callback, a heartbeat, a scheduler wake or a text response.
    claiming a bandwidth reduction.
 4. Do not treat this containment as B4 optimization: B3 (baseline/hotspots) and
    B5 (measured validation) are still required.
+
+---
+
+# Part 3 — Optional traffic control audit (VERIFIED)
+
+**Date:** 2026-12-01. Read-only audit of the current source plus the control
+layer implemented on top of it. No external request was made.
+
+## 1. What is genuinely optional and switchable
+
+| Path | Classification | Decision |
+|---|---|---|
+| Render `/v1/metrics/bandwidth` read issued by the Bandwidth panel (`bandwidth.py::_render_usage`) | Optional, on demand | Gated; OFF by default |
+| Render `/v1/metrics/bandwidth-sources` reads (startup + 6-hourly from the heartbeat) | Optional, background | Gated; OFF by default, still requires `RENDER_BANDWIDTH_SOURCES_DIAGNOSTIC=1` |
+| `/api/saves`, `/api/bio`, `/api/logs` reads used by dashboard polling | Optional, repeated | Gated; OFF returns a bounded `disabled` payload with no database read |
+| `/api/ai/models`, `/api/ai/models/{provider}`, `/api/ai/test-models` | Optional, provider HTTP | Gated; OFF returns 503 before any request |
+| Appearance image renditions (`/appearance/image`, inline photo panels) | Optional, image bytes | Owned by the existing `appearance_preview_enabled` switch (OFF by default); exposed read-only in the emergency panel |
+
+## 2. What is deliberately NOT switchable, and why
+
+* **The governor's Render policy read** (`refresh_policy_snapshot`). It is part
+  of the admission decision chain: gating it would make every governed upload
+  fail closed, which breaks the runtime instead of containing optional traffic.
+* **Telegram sessions, keepalive, heartbeat, failsafe, RuntimeSupervisor, the
+  dispatcher.** Their traffic is the condition for the bot existing at all.
+* **Governor ledger/hard limits and `egress_emergency`.** These are the safety
+  boundary the containment layer must not weaken.
+* **Owner-initiated AI/provider calls and Save transfers.** These are explicit
+  owner actions, not optional background traffic; refusing them silently would
+  change product behaviour rather than contain egress.
+* **`/health` and the SPA/static assets.** Render's health check and the
+  dashboard's own files must keep being served.
+
+## 3. Persistence and fail-closed behaviour (VERIFIED)
+
+One bounded JSON document in the existing `bot_settings` store, key
+`optional_traffic_controls`: `{"version":1,"enabled":{...}}`. Only known
+control keys with a literal JSON `true` count as enabled. Missing document,
+unreadable store, invalid JSON, wrong types and unknown keys all resolve to
+OFF. The cache is loaded at startup (main + supervisor) and written through on
+toggle; a failed write leaves the previous (OFF) state in place.
+
+## 4. Honest limits
+
+Disabling these paths removes a bounded number of small requests; it does not
+identify or explain the reported ~500 MB. Because the controls are OFF by
+default after this change, the first measurement window after a deploy will
+show a *different* traffic shape than the historical window, so a comparison
+must account for that.

@@ -498,3 +498,107 @@ required; this layer is not B4 optimization.
 - Remote verification: fetched `main` = `ae62cff`; the implementation and merge
   commits are ancestors (exit 0); the pushed tree matches the local tree.
 - This report's delivery record is a docs-only commit after that verification.
+
+---
+
+# Part 3 — Optional-traffic containment controls (this delivery)
+
+**Date:** 2026-12-01
+
+**Status:** implemented and tested locally, **not deployed**. No Render API,
+Supabase, Telegram or provider request was issued from this workspace, and no
+bandwidth saving is claimed: disabling optional traffic does not explain or fix
+the reported ~500 MB.
+
+## 1. What was added
+
+`backend/services/optional_traffic_service.py` is the single control layer.
+Each control gates a real optional operation at its own boundary, defaults to
+OFF, and fails closed: a missing, malformed or unreadable stored document
+resolves to OFF, never to an enabled default.
+
+| Control | Default | Gates (real code path) |
+|---|---|---|
+| Render panel metrics | OFF | `bandwidth.py::_render_usage` — the Render bandwidth API read the panel issues |
+| Render traffic sources | OFF | `main.py` startup read and `heartbeat` → `render_bandwidth_sources_diagnostic.maybe_run_if_enabled`; also still requires `RENDER_BANDWIDTH_SOURCES_DIAGNOSTIC=1` |
+| Dashboard data reads | OFF | `/api/saves`, `/api/bio`, `/api/logs` return a bounded `disabled` payload and perform **no** database read |
+| Provider catalog requests | OFF | `/api/ai/models`, `/api/ai/models/{provider}`, `/api/ai/test-models` return 503 before any provider HTTP request |
+| Appearance preview images | read-only here | state read from the existing `appearance_preview_enabled` setting (OFF by default); switched in the Appearance panel, which performs the panel-replacement work |
+
+Persistence reuses the existing durable `bot_settings` JSON-document store
+(`settings_document_state` / `settings_document_write`) under one key,
+`optional_traffic_controls`. No new table, column, migration or env variable.
+The document is loaded once at startup (`main.main` and
+`RuntimeSupervisor.start`) and written through on every toggle, so an ON/OFF
+change takes effect immediately without a restart.
+
+## 2. Panel
+
+The Bandwidth panel gained a **Traffic Controls** category (first in the menu)
+with one row per control: live ON/OFF state, what it gates, the env requirement
+where one exists, and an explicit `Turn ON` / `Turn OFF` action
+(`action:bandwidth_toggle:<key>`). The Render, HTTP and Diagnostics categories
+also carry their related switch rows, and the overview shows `Optional
+traffic: N of 5 controls ON (default OFF)`. Refresh and navigation never write;
+only the explicit toggle does. The caption-safe composition and the existing
+caption-too-long retry are unchanged.
+
+## 3. Essential traffic explicitly preserved
+
+Not controlled, not gated, not throttled: the Telegram self and helper
+sessions, connection maintenance and keepalive, heartbeat, failsafe,
+RuntimeSupervisor and its run loop, the update dispatcher, the governor's
+ledger/reservation/hard limits, the `egress_emergency` admission layer, and
+**the governor's own Render policy measurement**
+(`outbound_bandwidth_service.refresh_policy_snapshot`). The policy read is left
+ungated deliberately: without it admission fails closed and every governed
+upload would be refused, which would break the runtime rather than contain
+optional traffic. Only the panel's own Render read is gated.
+
+## 4. Safety assessment
+
+* Disabling any of the four runtime controls cannot stop the bot: none of them
+  is on the connection, supervision, heartbeat, dispatcher or admission path.
+* The dashboard keeps answering; it returns a small `disabled` payload instead
+  of reading the database, so nothing crashes when the control is OFF.
+* Provider catalog endpoints are dashboards-triggered diagnostics, not part of
+  the chat path; chat providers are untouched.
+* Appearance image delivery already had its own OFF-by-default switch, so it is
+  shown read-only here rather than duplicated (a bare setting write would skip
+  the panel replacement the Appearance switch performs).
+* A failed durable write leaves the control OFF and the runtime state
+  unchanged, so the panel can never show a state the store does not hold.
+
+## 5. Tests
+
+`tests/test_optional_traffic_control.py` (new) proves: every control defaults
+off; missing/unreadable/malformed documents fail closed; an unloaded cache is
+OFF; a toggle persists and survives a simulated restart; a failed write changes
+nothing; OFF blocks the Render panel read, the six-hourly source diagnostic,
+the dashboard database reads and provider catalog requests; ON allows them; the
+governor's policy reader stays ungated; the panel shows the live state; the
+toggle flips exactly one control; refresh/navigation never enable anything; the
+Appearance control is refused here.
+
+Existing rendering suites were updated to enable the optional Render read
+explicitly (`test_bandwidth_panel`, `test_render_bandwidth_panel`), the source
+diagnostic tests set the control ON where they exercise the fetch, and the two
+provider-endpoint tests treat the catalog control as ON.
+
+Results: focused suites `208 passed` (new control suite, both panel suites,
+Render service, dashboard font and the four appearance suites); full suite
+`8,338 passed, 27 skipped, 6 failed`, where all six failures are the
+pre-existing ones recorded in Part 1/Part 2 — no new failure. `compileall`
+clean; `git diff --check` clean.
+
+## 6. Limitations
+
+* These controls reduce *optional* request volume; they do not account for the
+  ~500 MB and no reduction is measured or claimed.
+* `render_sources_diagnostic` still needs its Render environment flag; the
+  toggle alone cannot enable it.
+* With Supabase unavailable the document lives only in the in-memory fallback,
+  so a restart resets every control to OFF (the safe direction).
+* Traffic that is inherent to the product — Telegram session traffic, governed
+  saves, owner-initiated AI chats, the SPA/static assets and `/health` — is not
+  switchable in an emergency panel and was left alone.

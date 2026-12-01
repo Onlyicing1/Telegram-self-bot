@@ -189,6 +189,9 @@ def _emergency(**overrides) -> dict:
 
 
 def _stub(monkeypatch, *, usage=None, render=None, policy=None, snapshot=None, sources=None, emergency=None):
+    # These tests cover rendering, not containment: treat the optional Render
+    # panel read as enabled so the view receives its stubbed metric.
+    monkeypatch.setattr(bw, "_control_enabled", lambda key: True)
     monkeypatch.setattr(governor, "get_outbound_usage", AsyncMock(return_value=usage or _usage()))
     monkeypatch.setattr(
         render_bw, "get_render_bandwidth_usage", AsyncMock(return_value=render or _render_usage())

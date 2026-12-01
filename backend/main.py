@@ -122,11 +122,24 @@ async def main() -> None:
         except (NotImplementedError, RuntimeError):
             pass
 
-    # Temporary Tier 0 measurement: one bounded read-only Render metrics request
-    # per process startup, disabled unless its dedicated flag is exactly "1".
+    # Optional traffic controls are loaded before the startup diagnostic so a
+    # stored ON is honored and an unreadable document fails closed to OFF.
     try:
+        from backend.services import optional_traffic_service
+
+        await optional_traffic_service.refresh()
+    except Exception as exc:  # noqa: BLE001 — never block startup
+        logger.warning("Optional traffic controls not loaded (%s)", type(exc).__name__)
+
+    # Temporary Tier 0 measurement: one bounded read-only Render metrics request
+    # per process startup, disabled unless its dedicated flag is exactly "1"
+    # AND its optional traffic control is ON.
+    try:
+        from backend.services import optional_traffic_service
         from backend.services.render_bandwidth_sources_diagnostic import run_if_enabled
-        await run_if_enabled()
+
+        if optional_traffic_service.is_enabled("render_sources_diagnostic"):
+            await run_if_enabled()
     except Exception as exc:  # noqa: BLE001 — a diagnostic must never block startup
         logger.warning("Bandwidth sources diagnostic skipped (%s)", type(exc).__name__)
 
