@@ -231,15 +231,24 @@ No test was skipped, weakened or rewritten to obtain a green result.
 
 ## 9. Git commit/push verification
 
-Filled after the scoped commit and remote verification:
+Verified on 2026-12-01 with `git fetch origin` (via the authenticated remote),
+`git rev-parse FETCH_HEAD`, `git merge-base --is-ancestor` and a full tree
+comparison:
 
-- Implementation commit: **pending**
-- `origin/main` after push: **pending**
-- Ancestry check: **pending**
-- Files in the commit: source, tests, `INVESTIGATION.md`,
-  `IMPLEMENTATION_REPORT.md`, `ROADMAP.md`
-- Preserved unrelated work: the pre-existing untracked
-  `tests/test_runtime_session_terminal.py`
+| Item | Value |
+|---|---|
+| Admission implementation commit | `24ede957f49b5a81bc1b06666d7d5fd93dd2af4f` |
+| Merge commit (remote integration) | `761bbda9b52a54520b31903651464b7d01d03b99` |
+| Remote `main` after the implementation push | `761bbda9b52a54520b31903651464b7d01d03b99` |
+| Ancestry | `24ede95` and remote `f43de9c` are both ancestors of the fetched remote head (exit 0) |
+| Tree match | `git diff --stat HEAD FETCH_HEAD` empty |
+| Working tree | only the pre-existing untracked `tests/test_runtime_session_terminal.py` |
+
+A merge was required because `origin/main` advanced with `24d9049` / `a7570cb`
+(the large-transfer lease) and `f43de9c` (MTProto transport attribution) while
+this work was in progress. The merge combined those changes with the admission
+layer and refactored admission to reuse the existing lease. No rebase, no
+force-push and no history rewrite was used.
 
 ---
 
@@ -315,5 +324,8 @@ required; this layer is not B4 optimization.
 
 ## Delivery record
 
-Updated in a follow-up documentation commit after the implementation commit and
-remote verification; see §9 and the repository history.
+- Admission implementation commit: `24ede957f49b5a81bc1b06666d7d5fd93dd2af4f`
+- Merge commit pushed to `origin/main`: `761bbda9b52a54520b31903651464b7d01d03b99`
+- Remote verification: fetched `main` = `761bbda`; both ancestry checks exit 0;
+  pushed tree matches the local tree.
+- This report's delivery record is a docs-only commit after that verification.
