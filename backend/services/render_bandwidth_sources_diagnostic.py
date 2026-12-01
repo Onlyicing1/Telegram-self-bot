@@ -487,10 +487,12 @@ async def run_if_enabled(
     if not api_key:
         result = _failed("missing_api_key", service_id=service_id)
         _log_result(result)
+        _record_snapshot(result)
         return result
     if not service_id:
         result = _failed("missing_service_id")
         _log_result(result)
+        _record_snapshot(result)
         return result
 
     params = {
@@ -533,6 +535,7 @@ async def run_if_enabled(
             )
             result["http_status"] = status
     _log_result(result)
+    _record_snapshot(result)
     return result
 
 
@@ -545,3 +548,53 @@ async def maybe_run_if_enabled(now: datetime | None = None) -> dict[str, Any]:
         return {"ran": False, "ok": False, "reason": "not_due"}
     _last_run = time.monotonic()
     return await run_if_enabled(now=now or datetime.now(timezone.utc))
+
+
+# ── bounded last-result snapshot (read-only panel) ──────────────────────────
+#
+# The Bandwidth panel may show the traffic-source split without issuing its own
+# request. This keeps only the fixed counters, timestamps and per-source totals
+# of the most recent run: no raw payload, no API key, no URL and no hourly
+# series (a month-to-date window can hold ~720 points).
+
+_last_snapshot: dict[str, Any] | None = None
+
+
+def last_snapshot() -> dict[str, Any] | None:
+    """The most recent run's bounded summary, or ``None`` if it never ran."""
+    snapshot = _last_snapshot
+    return dict(snapshot) if isinstance(snapshot, dict) else None
+
+
+def _record_snapshot(result: dict[str, Any]) -> None:
+    global _last_snapshot
+    try:
+        sources: dict[str, Any] = {}
+        raw = result.get("sources")
+        if isinstance(raw, dict):
+            for name, series in raw.items():
+                if not isinstance(series, dict):
+                    continue
+                sources[str(name)] = {
+                    "bytes_total": series.get("bytes_total"),
+                    "points": series.get("points"),
+                    "missing_hours": series.get("missing_hours"),
+                    "gb_total": series.get("gb_total"),
+                }
+        _last_snapshot = {
+            "ran": bool(result.get("ran")),
+            "ok": bool(result.get("ok")),
+            "reason": str(result.get("reason") or ""),
+            "http_status": result.get("http_status"),
+            "window_start": result.get("window_start"),
+            "window_end": result.get("window_end"),
+            "expected_hours": result.get("expected_hours"),
+            "hours_with_any_data": result.get("hours_with_any_data"),
+            "missing_hours": result.get("missing_hours"),
+            "total_present": result.get("total_present"),
+            "parts_present": list(result.get("parts_present") or []),
+            "parts_match_total": result.get("parts_match_total"),
+            "sources": sources,
+        }
+    except Exception:  # noqa: BLE001 — never let a snapshot change a diagnostic
+        _last_snapshot = None

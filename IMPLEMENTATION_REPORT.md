@@ -1,4 +1,159 @@
-# Implementation Report — NAT Egress Attribution
+# Implementation Report — Bandwidth panel redesign and Render usage investigation
+
+**Date:** 2026-12-01
+
+**Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS), `main`
+
+**Base commit:** `f43de9cce1b0f62e9b859fb29536b5359ddbcc50` (`origin/main`)
+
+**Status:** Implemented, tested locally, **not deployed**. No Render API,
+Supabase, Telegram or provider request was made from this workspace.
+
+---
+
+## 1. Investigation outcome
+
+The Render total and the Governor total are different measurements, and no
+amount of panel work can make them equal:
+
+* **Render** reports service egress (traffic classes `http`, `nat`,
+  `websocket`, `privatelink`); its only breakdown is the traffic class.
+* **The Governor** records the upload payload it admitted through its guarded
+  seams. Panel edits, MTProto updates/keepalives, FastAPI responses, appearance
+  image renditions, provider/Supabase request bodies and every small ungoverned
+  action are outside it by construction.
+* **Egress attribution** (opt-in, OFF by default) can measure framed MTProto
+  bytes and HTTP bodies, but it is process-scoped and resets on restart.
+
+The ~500 MB reported in under 24 hours is therefore **not explained** by this
+work, and no bandwidth saving is claimed. `INVESTIGATION.md` Part 1 records the
+verified coverage gaps, the candidate families, the arithmetic and the exact
+missing evidence: Render's traffic-class split for the same window and/or a
+month of the opt-in counters. The new panel surfaces both when they exist.
+
+## 2. Panel rendering fix
+
+**Cause (verified):** `appearance_service.apply_to_inline_results` delivers an
+eligible main page (`PAGE_DEFAULTS` includes `settings`) as an inline PHOTO
+result whose `send_message` is `InputBotInlineMessageMediaAuto`. The Bandwidth
+panel is a Settings child, so opening it edits that photo message through
+`panels._safe_edit`. Telegram caps a media caption at 1024 characters; the
+previous dual-source body exceeded it with its notes/notice, and the edit failed
+with "caption too long".
+
+**Fix at two levels:**
+
+1. `backend/bot/handlers/bandwidth.py` composes every view under
+   `CAPTION_SAFE_CHARS = 900` (title included). The composer is a hard bound at
+   a line boundary and appends `… _trimmed to fit Telegram's caption limit._`
+   when it trims — content is never dropped silently.
+2. `backend/helper/panels.py` adds `CAPTION_LIMIT_CHARS`, `_fit_caption` and
+   `_is_caption_too_long`; `_safe_edit` now detects a caption rejection, retries
+   the same edit once with the text bounded to the caption ceiling and logs the
+   trim. This protects every panel navigated from a photo main page, not only
+   Bandwidth, and the trimmed view is what the render cache records.
+
+The panel never sends a second message for a refresh, never changes the message
+type, and keeps the existing callback router and registries.
+
+## 3. Category UI
+
+`backend/bot/handlers/bandwidth.py` owns the panel; `misc.py` keeps only the
+Settings entry row and delegates registration.
+
+| Category | Data (existing source only) |
+|---|---|
+| Render Usage | `render_bandwidth_service` (today/month/latest point/points/coverage) + the last `bandwidth-sources` diagnostic summary when enabled |
+| Telegram Self Traffic | `egress_attribution` self transport + self payload/download categories |
+| Helper Traffic | helper transport + helper payload |
+| HTTP Traffic | non-Telegram attribution categories, top outbound labels, inbound and unmeasured counts |
+| Governor Accounting | `get_outbound_usage()` + the cached policy snapshot (tier, effective month, floor, trust, measurement status) |
+| Egress Containment | policy tier/floor/trust, measurement status and `large_transfers_in_flight()` |
+| Daily Statistics | governor daily vs Render daily, same-day difference when both are available |
+| Monthly Statistics | governor month/limits/remaining vs Render month + coverage, month difference, tier/floor |
+| Diagnostics | attribution state/window, residual vs Render, unmeasured/failed counters, measurement limitations, traffic-class limitation |
+
+Behaviour:
+
+* Overview only: Render total, Governor total, same-month difference when
+  calculable, period, freshness, attribution state, one button per category.
+  **Nothing is expanded by default.**
+* A category opens only via its own button (`panel:bandwidth_view:<key>`); an
+  unknown/stale key returns the overview with an explicit notice.
+* Back returns to the category list (the child panel's parent); Home/Close are
+  the standard navigation rows; Refresh (`action:bandwidth_refresh:<key>`)
+  re-reads only the selected view.
+* Missing values are shown as unavailable / "not calculable", never as zero.
+* Transport and media payload are always displayed separately; the media figure
+  is labelled a subset and is never added to transport. Inbound is never added
+  to outbound.
+* "Emergency Egress" is rendered as **Egress Containment** and states that no
+  separate Emergency Mode exists in this build.
+
+## 4. Supporting change
+
+`backend/services/render_bandwidth_sources_diagnostic.py` keeps a **bounded
+in-memory snapshot** of its last run (fixed counters, timestamps and per-source
+totals only — no hourly series, payload, key or URL) and exposes
+`last_snapshot()`. The Render Usage category shows that split read-only; the
+panel itself issues no diagnostic request.
+
+## 5. What was deliberately not changed
+
+No Governor threshold, percentage, limit, reservation, admission rule,
+concurrency bound, size threshold or slot behaviour. No polling or scheduler
+cadence, no new loop, task, executor or daemon. No Telegram client/transport
+configuration, no new network request on any existing path, no feature
+availability change. No SQL, Supabase schema, configuration or deployment.
+
+## 6. Tests
+
+* New `tests/test_bandwidth_panel.py` (18 tests) and rewritten
+  `tests/test_render_bandwidth_panel.py` (3 tests) cover: panel registration and
+  the Settings entry point; compact overview; every view under the caption
+  ceiling (including pathological detail strings); all categories collapsed;
+  one category at a time; Back to the menu; Refresh of only the selected view;
+  owner authorization (non-owner rejected, owner dispatched); stale category
+  fallback; missing metrics not shown as zero; media payload vs transport never
+  summed; HTTP aggregation excluding Telegram; cached policy display;
+  containment wording; traffic-source display; and the caption-too-long retry.
+* Related regression suites (`test_egress_attribution`,
+  `test_egress_nat_attribution`, `test_render_bandwidth_service`,
+  `test_render_bandwidth_sources_diagnostic`, `test_outbound_bandwidth_governor`,
+  `test_outbound_bandwidth_policy`, `test_outbound_transfer_concurrency`,
+  `test_outbound_upload_governance`): **281 passed, 2 failed**, both
+  pre-existing environment/date artifacts (see §8).
+* Full suite: **8,279 passed, 27 skipped, 6 failed** — the same six failures
+  present at the base commit.
+* `python -m compileall backend tests`: exit 0. `git diff --check`: clean.
+
+## 7. Delivery
+
+The change is committed on top of `f43de9c` and pushed to `origin/main` without
+rebase or force-push; the working tree was verified afterwards. The commit SHA
+and the remote verification are recorded in the session's delivery record and
+in `git log -1`.
+
+## 8. Remaining limitations
+
+* The ~500 MB usage is **not attributed and not fixed**; only exposed better.
+* Attribution counters are opt-in and process-scoped; they are empty until
+  `RENDER_EGRESS_ATTRIBUTION=1` is set and reset on every restart.
+* FastAPI response bytes are still unmeasured by the application (Render's
+  `http` class is the only source for them).
+* Render's hourly points lag and its monthly window is clamped to 29 days, so a
+  same-day/month difference in the panel is indicative, not final.
+* Pre-existing test failures: `test_database_architecture_doc`,
+  `test_database_setup_order`, `test_private_message_db_security`,
+  `test_task_scheduler::test_recovered_interrupted_occurrence_is_picked_up_by_run_once`,
+  `test_render_bandwidth_sources_diagnostic::test_maybe_run_is_bounded_to_six_hours`
+  (fresh-VM `time.monotonic()` is below the six-hour interval),
+  `test_outbound_bandwidth_policy::test_utc_month_rollover_ignores_the_previous_month_floor`
+  (hard-coded "next month" is now the current month).
+
+---
+
+# Part 2 — NAT egress attribution report (prior delivery, preserved)
 
 **Date:** 2026-12-01
 

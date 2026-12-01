@@ -1,4 +1,243 @@
-# NAT Egress Attribution — Investigation and Selected Mechanism
+# INVESTIGATION — Render bandwidth usage, the accounting gap, and the Bandwidth panel
+
+**Date:** 2026-12-01
+
+**Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS), `main`
+
+**Base commit examined:** `f43de9cce1b0f62e9b859fb29536b5359ddbcc50`
+(`origin/main` at the start of this task)
+
+**Scope:** a read-only review of the deployed code paths, counters and panels,
+plus the smallest panel fix/redesign that the evidence supports. No Render API,
+Supabase project, Telegram account, AI provider or web endpoint was contacted
+from this workspace, and no deployment was made. Nothing below is inferred
+from timestamps alone.
+
+**Evidence labels:** **VERIFIED** = read directly from the source at the base
+commit or measured locally. **SUPPLIED** = a figure the owner reported (the
+~500 MB in under 24 hours). **UNKNOWN** = not establishable from this
+workspace, with the exact missing evidence named.
+
+---
+
+## 1. Executive summary
+
+1. **The Governor is not a network meter, so a large Render/Governor gap is the
+   expected shape, not by itself evidence of a leak.** It is an admission
+   ledger for *governed uploads*: it records the payload bytes it admitted for a
+   fixed set of upload seams. Render's `bandwidth` metric is the platform's
+   total egress for the service, including every byte the Governor never sees.
+   **VERIFIED.**
+
+2. **Render's only breakdown is a traffic class.** `/v1/metrics/bandwidth-sources`
+   labels each point with `trafficSource ∈ {total, http, websocket, nat,
+   privatelink}`. There is no destination, host, connection, endpoint or
+   per-subsystem label. Render therefore cannot say which subsystem produced a
+   byte, and this repository cannot recover that from platform data.
+   **VERIFIED.**
+
+3. **Two independent in-process meters exist, both opt-in and OFF by default.**
+   `RENDER_EGRESS_ATTRIBUTION=1` enables framed-MTProto transport counters and
+   HTTP body counters; `RENDER_BANDWIDTH_SOURCES_DIAGNOSTIC=1` logs Render's
+   traffic-class split. With both disabled, a deployment can show a large Render
+   total with no in-app attribution at all. **VERIFIED.**
+
+4. **The ~500 MB figure is not explained by this review, and is not claimed to
+   be.** Without the live traffic-class split (or the opt-in counters enabled on
+   the running service) the bytes cannot be assigned to HTTP responses vs
+   service-initiated traffic, let alone to one feature. The exact missing
+   evidence is named in §5. **UNKNOWN.**
+
+5. **Every candidate family is source-verified as an ungoverned or partially
+   governed egress path**, and the panel now displays each separately instead of
+   implying one total. The largest are: FastAPI responses (dashboard polling,
+   SPA/guide assets, appearance image renditions), Telegram MTProto traffic
+   (media uploads, panel sends/edits, keepalives), and provider/Supabase HTTP
+   request bodies. **VERIFIED for the coverage gaps; UNKNOWN for their actual
+   share.**
+
+6. **The panel failure was a real rendering defect, and it is fixed.** An
+   eligible main page (Settings is eligible) can be delivered as a PHOTO inline
+   result whose text is its caption. Navigating from Settings into a child panel
+   edits that same message; the old single-view Bandwidth text exceeded
+   Telegram's 1024-character caption ceiling, so the edit failed with
+   "caption too long". **VERIFIED.**
+
+---
+
+## 2. What each source measures (VERIFIED)
+
+| Source | Boundary | Period | Scope |
+|---|---|---|---|
+| Render `/v1/metrics/bandwidth` | All service egress the platform classifies | Hourly points, current UTC month (query clamped to 29 days) | Per Render service |
+| Render `/v1/metrics/bandwidth-sources` | `total` and its `http`/`websocket`/`nat`/`privatelink` classes | Hourly points | Per Render service |
+| Governor (`outbound_bandwidth_service`) | Upload payload it **admitted** through the guarded seams | UTC day / UTC month | Process + durable state |
+| Egress attribution (`observability/egress_attribution.py`) | Framed MTProto bytes per Telethon connection; HTTP request/response bodies | Process window + UTC month | Process memory, reset on restart |
+| FastAPI responses | Nothing on the application side | — | — |
+| Inbound traffic | Downloaded media and HTTP response bodies are recorded as **inbound** | — | Never egress; free on Render |
+
+Consequences that matter for reconciliation:
+
+* **Governor ≠ Render.** The Governor sees only payloads that pass its admission
+  path; panel edits, update reception, keepalives, HTTP responses, provider
+  request bodies and every small ungoverned action are outside it.
+* **Transport ≠ payload.** `telegram_self_transport` counts framed bytes handed
+  to the connection codec; `telegram_self_upload` (media) is a labelled *subset*
+  of that. The two are reported separately and never summed.
+* **Payload ≠ wire.** Transport excludes the TCPFull length prefix, TLS, TCP/IP
+  headers, DNS and retransmissions, so it is a lower bound on `nat`.
+* **HTTP response bodies served by this service are not attributed.** The HTTP
+  hooks measure outbound *request* bodies from `httpx` clients and inbound
+  response bodies they consume. Nothing counts bytes FastAPI writes to a
+  browser, to Telegram's web-document fetcher, or to the guide/SPA routes.
+* **Periods are not identical.** Governor periods are UTC calendar day/month;
+  Render's monthly query starts at the month start but is clamped to 29 days and
+  its latest hourly point typically lags about an hour. A same-day difference is
+  indicative, not final.
+* **Counters are process-scoped.** A restart resets the attribution window and
+  month counters; the Governor's ledger survives a restart.
+
+---
+
+## 3. Where ungoverned egress can come from (VERIFIED code paths)
+
+| Path | Why it can be material | Governed? |
+|---|---|---|
+| Dashboard/API responses (`backend/web/app.py`, `src/App.tsx`) | The dashboard polls `/api/saves`, `/api/bio`, `/api/logs` every 30 s; responses use `select("*")`, no compression middleware exists, and the API has no authentication. A left-open tab is a steady stream; a reload pulls the SPA bundle. | **No** |
+| Appearance image renditions (`/appearance/image/...`) | An eligible main page with a preview is delivered as an inline PHOTO whose web document Telegram fetches from Render; the rendition can be up to the 5 MB Telegram photo cap. Every new panel message can trigger a fetch. | **No** |
+| Telegram media uploads (Deep Save, albums, bulk send, renames, AI attachments) | The full media payload is uploaded to Telegram. Albums multiply by member count. | **Yes** (Governor) |
+| Other MTProto traffic (panel sends/edits, callback answers, keepalives, profile updates, updates) | Small per operation, persistent while panels are open or the profile scheduler runs. | **No** |
+| Supabase and AI/STT/TTS HTTP requests | Request bodies (prompts, metadata, audio) and multipart framing; provider fan-out and retries multiply them. | Partly (media seams only) |
+| Render metrics calls | One metrics request per policy refresh (5-minute cache) and the opt-in source diagnostic (≤ every 6 h). | **No** (small) |
+
+No code path was found in this review that uploads media outside
+`save_service`, `retrieve_service`, `telegram_api/media.py` and the AI delivery
+tool, and no retry loop was found that re-sends a payload on its own. That is a
+statement about the code, not a measurement of the running service.
+
+---
+
+## 4. What the ~500 MB in under 24 hours is consistent with (SUPPLIED arithmetic)
+
+* 500 MB in one UTC day is ≈3.3× the Governor's 150 MB daily cap and ≈12.5% of
+  its 4 GB monthly cap. A day at that level is compatible with ungoverned
+  classes alone (HTTP responses, appearance images, provider/Supabase bodies)
+  *or* with governed media uploads *or* both.
+* A single album at the default 50 MB member limit can be ~500 MB. A single
+  dashboard tab polling 50-row `select("*")` responses every 30 s is thousands
+  of requests per day; the guide/SPA bundle is a few hundred KB per reload.
+* These are order-of-magnitude statements from verified limits, **not**
+  attribution. They do not establish which class produced the observed bytes.
+
+## 5. The exact missing evidence
+
+To attribute the 500 MB, one of these is required:
+
+1. **Render's traffic-class split for the same window** — the Network Metrics
+   graph (HTTP Responses vs Service-Initiated) or
+   `/v1/metrics/bandwidth-sources`. This separates `http` (responses served by
+   this service, including the dashboard and appearance renditions) from `nat`
+   (service-initiated traffic). Enabling
+   `RENDER_BANDWIDTH_SOURCES_DIAGNOSTIC=1` makes the service log this split at
+   startup and at most every six hours; the panel then shows it read-only.
+2. **The opt-in in-process counters** (`RENDER_EGRESS_ATTRIBUTION=1`) for a full
+   UTC month, to compare framed transport bytes and HTTP request bodies against
+   the platform total. The residual is the part neither seam measures.
+3. Per-response byte logging or an access log with sizes if the split shows
+   `http`; per-transfer reservation logs if it shows `nat`.
+
+Without (1) or (2), any single-source explanation would be speculation. This
+report therefore does not claim the discrepancy is resolved.
+
+---
+
+## 6. The panel rendering failure (root cause and fix)
+
+**Failure:** `EditInlineBotMessageRequest` rejected the Bandwidth panel with
+"caption too long".
+
+**Mechanism (VERIFIED):** `appearance_service.apply_to_inline_results` rebuilds
+an eligible main page's inline result as a `type="photo"` result whose
+`send_message` is `InputBotInlineMessageMediaAuto`, i.e. the panel text becomes
+a media **caption**. `PAGE_DEFAULTS` includes `settings`, and the Bandwidth panel
+is a Settings child. Clicking it edits the same message through
+`panels._safe_edit` → `event.edit(...)`; on a media message Telegram caps the
+text at `MAX_CAPTION_CHARS = 1024`. The previous single-view Bandwidth body
+carried both sources plus notes and a refresh notice; measured locally at 900
+characters for a compact case and longer with unavailable details and notices,
+so it can cross 1024. The failure is a caption-limit defect, not a data defect.
+
+**Fix, at the cause:**
+
+* The Bandwidth panel now composes every view under `CAPTION_SAFE_CHARS = 900`
+  (including its title). Category bodies are small by design; a hard composer
+  bounds them anyway and appends an explicit "trimmed to fit Telegram's caption
+  limit" marker instead of dropping content silently.
+* `_safe_edit` additionally detects a caption-too-long rejection, retries the
+  same edit once with the text bounded to Telegram's caption ceiling (cut at a
+  line boundary, with the same visible marker) and logs the trim. No panel can
+  lose its paint to this error any more, and the untrimmed content is never
+  discarded without saying so.
+
+---
+
+## 7. The category UI (VERIFIED behaviour)
+
+* The Bandwidth view shows a compact overview (Render total, Governor total,
+  their same-month difference when calculable, period, freshness, attribution
+  state) and **one button per category**. Nothing is expanded by default.
+* Categories, all backed by existing data: Render Usage, Telegram Self Traffic,
+  Helper Traffic, HTTP Traffic, Governor Accounting, Egress Containment, Daily
+  Statistics, Monthly Statistics, Diagnostics.
+* Clicking a category opens only that category on the same message
+  (`bandwidth_view` child panel, category key in the callback's `extra`). Back
+  returns to the category list; Home/Close are the shared navigation rows.
+* Refresh re-reads only the selected view; it never expands another category.
+* An unknown/stale category key falls back to the overview with an explicit
+  notice; owner authorization and the single callback router are unchanged.
+* **"Emergency Egress" is reported as "Egress Containment"** because this build
+  has no separate Emergency Mode. The category shows the real Governor policy
+  tier, durable floor, effective monthly observation, trust state and in-flight
+  large transfers, and states that no threshold or admission rule is changed.
+
+---
+
+## 8. Validation
+
+* `tests/test_bandwidth_panel.py` (18 tests) and
+  `tests/test_render_bandwidth_panel.py` (3 tests): overview composition under
+  the caption ceiling, every category's composed text under the ceiling, all
+  categories collapsed, one-at-a-time opening, Back, Refresh, owner rejection,
+  stale keys, missing metrics, media/transport separation, HTTP aggregation,
+  policy display, containment wording, traffic-source display, caption retry.
+* Related suites (`test_egress_attribution`, `test_egress_nat_attribution`,
+  `test_render_bandwidth_service`, `test_render_bandwidth_sources_diagnostic`,
+  `test_outbound_bandwidth_governor`, `test_outbound_bandwidth_policy`,
+  `test_outbound_transfer_concurrency`, `test_outbound_upload_governance`):
+  281 passed, 2 failed — both pre-existing and environment/date dependent (see
+  §9).
+* Full suite: **8,279 passed, 27 skipped, 6 failed** — the same six failures the
+  repository already had before this task.
+* `compileall` and `git diff --check`: clean.
+
+## 9. Limitations
+
+* No live Render/Supabase/Telegram/provider data was read; the ~500 MB figure
+  remains unattributed.
+* Two failures are pre-existing test-environment artifacts, not regressions:
+  `test_render_bandwidth_sources_diagnostic::test_maybe_run_is_bounded_to_six_hours`
+  assumes `time.monotonic()` is larger than the six-hour interval (it is ~794 s
+  in this fresh VM), and
+  `test_outbound_bandwidth_policy::test_utc_month_rollover_ignores_the_previous_month_floor`
+  hard-codes a following month that is now the current month.
+* `test_database_architecture_doc`, `test_database_setup_order`,
+  `test_private_message_db_security` and the `test_task_scheduler` recovery test
+  were already failing at the base commit (documented repository state, not this
+  change).
+
+---
+
+# Part 2 — NAT egress attribution (prior investigation, preserved)
 
 **Date:** 2026-12-01
 

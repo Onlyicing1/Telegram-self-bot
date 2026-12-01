@@ -47,6 +47,37 @@ def _buttons_repr(buttons: list) -> tuple[tuple[str, ...], ...]:
     return tuple(result)
 
 
+#: Telegram's media-caption ceiling. A panel painted onto a PHOTO message (an
+#: Appearance main page, or a child panel navigated from one) is a caption, so
+#: it is capped here even though ordinary message text allows 4096.
+CAPTION_LIMIT_CHARS = 1024
+_CAPTION_TRIM_MARKER = "\n\n… _trimmed to fit Telegram's caption limit._"
+
+
+def _fit_caption(text: str) -> str:
+    """Bound ``text`` to Telegram's caption ceiling, at a line boundary.
+
+    Only used after Telegram has refused the edit with a caption error, so a
+    normal panel paint is never trimmed. The marker makes the trimming visible
+    instead of silently dropping the tail.
+    """
+    if len(text) <= CAPTION_LIMIT_CHARS:
+        return text
+    budget = CAPTION_LIMIT_CHARS - len(_CAPTION_TRIM_MARKER)
+    cut = text.rfind("\n", 0, budget)
+    if cut < budget // 2:
+        cut = budget
+    return text[:cut].rstrip() + _CAPTION_TRIM_MARKER
+
+
+def _is_caption_too_long(exc: BaseException) -> bool:
+    """Whether Telegram refused this edit because the caption is too long."""
+    if type(exc).__name__ == "MediaCaptionTooLongError":
+        return True
+    text = (str(exc) or "").lower()
+    return "caption too long" in text or "caption is too long" in text
+
+
 async def _safe_edit(
     event, text: str, buttons: list, chat_id: int | None, msg_id: int | None,
     link_preview: bool | None = None,
@@ -90,6 +121,34 @@ async def _safe_edit(
             lifecycle.set_render(chat_id or 0, msg_id or 0, text, new_repr)
             logger.info("[CALLBACK] edit not-modified (key=%s:%s)", chat_id, msg_id)
             return False
+        if _is_caption_too_long(exc):
+            # The message is media, so this view is a caption. Paint a bounded
+            # version of the SAME view instead of losing the whole panel, and
+            # say that it was bounded. The untrimmed text is never discarded
+            # silently: the marker names the limit that was applied.
+            trimmed = _fit_caption(text)
+            if trimmed != text:
+                try:
+                    edit_kwargs = {"buttons": buttons if buttons else []}
+                    if link_preview is not None:
+                        edit_kwargs["link_preview"] = link_preview
+                    await event.edit(trimmed, **edit_kwargs)
+                except Exception as retry_exc:  # noqa: BLE001
+                    logger.warning(
+                        "[CALLBACK] caption edit retry FAILED: %s (key=%s:%s)",
+                        retry_exc, chat_id, msg_id,
+                    )
+                else:
+                    lifecycle.set_render(
+                        chat_id or 0, msg_id or 0, trimmed,
+                        (trimmed, _buttons_repr(buttons)),
+                    )
+                    logger.warning(
+                        "[CALLBACK] caption too long — painted a %d-character "
+                        "trimmed view (key=%s:%s)",
+                        len(trimmed), chat_id, msg_id,
+                    )
+                    return True
         logger.warning("[CALLBACK] edit FAILED: %s (key=%s:%s)", exc, chat_id, msg_id)
         return False
     finally:
