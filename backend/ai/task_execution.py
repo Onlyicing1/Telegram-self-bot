@@ -951,7 +951,7 @@ class TaskExecutionCoordinator:
             )
         updated = await self.repository.transition_occurrence(
             self.owner_id, occurrence.task_id, occurrence.occurrence_key,
-            "succeeded", result_metadata=metadata,
+            "succeeded", current=occurrence, result_metadata=metadata,
             **self._preparation_updates(task, calls),
         )
         if updated is None:
@@ -1251,7 +1251,15 @@ class TaskExecutionCoordinator:
                 failed_position, failure = position, reason
                 break
             state[position] = build_action_run(position, name, "running")
-            await self._persist_runs(occurrence, state)
+            # A single-action chain has no prior side effect to fence: its
+            # terminal write carries the complete run record, and the durable
+            # claim already says "running". Writing the per-action record here
+            # (and again after success) would add three identical round trips
+            # per occurrence without changing any recovery decision. Longer
+            # chains keep every per-action write — that is what stops a retry
+            # from replaying an action that already succeeded.
+            if len(calls) > 1:
+                await self._persist_runs(occurrence, state)
             occurrence_trace("action_started", position=position, action=name)
             result = (await self.executor.execute_calls(
                 [{"name": name, "arguments": resolved}],
@@ -1280,7 +1288,8 @@ class TaskExecutionCoordinator:
                     declared_consumable_output_fields(tool) if tool is not None else (),
                 ),
             )
-            await self._persist_runs(occurrence, state)
+            if len(calls) > 1:
+                await self._persist_runs(occurrence, state)
         # Actions the chain never reached are recorded explicitly pending, so
         # the occurrence always carries the full per-action state — except the
         # branch the condition did NOT select, which is recorded ``skipped`` at
@@ -1379,7 +1388,7 @@ class TaskExecutionCoordinator:
         try:
             parked = await self.repository.transition_occurrence(
                 self.owner_id, occurrence.task_id, occurrence.occurrence_key,
-                "retry_pending", retry_at=boundary,
+                "retry_pending", current=occurrence, retry_at=boundary,
                 result_metadata=record, error_metadata=record,
             )
         except asyncio.CancelledError:
@@ -1490,7 +1499,7 @@ class TaskExecutionCoordinator:
         try:
             parked = await self.repository.transition_occurrence(
                 self.owner_id, occurrence.task_id, occurrence.occurrence_key,
-                WAITING_ANSWER_STATUS,
+                WAITING_ANSWER_STATUS, current=occurrence,
                 result_metadata=record, error_metadata=record,
             )
         except asyncio.CancelledError:
@@ -1549,7 +1558,7 @@ class TaskExecutionCoordinator:
         try:
             updated = await self.repository.transition_occurrence(
                 self.owner_id, occurrence.task_id, occurrence.occurrence_key,
-                "running", result_metadata=_bounded_metadata({
+                "running", current=occurrence, result_metadata=_bounded_metadata({
                     ACTION_RUNS_KEY: _ordered_runs(state),
                 }),
             )
@@ -1594,6 +1603,12 @@ class TaskExecutionCoordinator:
             return None  # already durably prepared for this occurrence
         actions = occurrence.action_snapshot
         if not isinstance(actions, list) or not actions or len(actions) > 5:
+            return None
+        if len(actions) != 1:
+            # The metadata column stores exactly ONE PreparedAction. A
+            # multi-action occurrence's ahead-of-time provider round could
+            # never be persisted, so paying for it would be pure waste; it
+            # keeps occurrence-time preparation at its boundary instead.
             return None
         templates = []
         for action in actions:
@@ -1938,6 +1953,7 @@ class TaskExecutionCoordinator:
                 occurrence.task_id,
                 occurrence.occurrence_key,
                 "retry_pending",
+                current=occurrence,
                 retry_at=retry_at,
                 attempt=occurrence.attempt + 1,
                 error_metadata=error_metadata,
@@ -1982,7 +1998,7 @@ class TaskExecutionCoordinator:
         })
         updated = await self.repository.transition_occurrence(
             self.owner_id, occurrence.task_id, occurrence.occurrence_key,
-            "failed", error_metadata=error_metadata,
+            "failed", current=occurrence, error_metadata=error_metadata,
         )
         occurrence_trace(
             "terminal_outcome", outcome="failed" if updated else "unknown",

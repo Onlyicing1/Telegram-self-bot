@@ -213,13 +213,21 @@ class TaskScheduler:
         )
         return resolved
 
-    async def _notify_outcome(self, task_id: int, occurrence_key: str, status: str) -> None:
+    async def _notify_outcome(self, task_id: int, occurrence_key: str, status: str, task=None) -> None:
         notifier = self.outcome_notifier
         if notifier is None:
             occurrence_trace("outcome_notification", outcome="skipped", status=status)
             return
         if status not in ("succeeded", "failed", "retry_pending", "cancelled"):
             occurrence_trace("outcome_notification", outcome="not_applicable", status=status)
+            return
+        # Silent by default: when the definition this wake already loaded has
+        # not opted into outcome notifications, the notifier's two reads (the
+        # occurrence and the task) can only end in the same no-op. A task that
+        # HAS opted in below is still re-verified by the notifier, so this
+        # skip never weakens the persisted-status check.
+        if task is not None and (task.notification_destination or {}).get("notify_on_outcome") is not True:
+            occurrence_trace("outcome_notification", outcome="skipped", status=status)
             return
         occurrence_trace("outcome_notification_started", status=status)
         try:
@@ -235,7 +243,7 @@ class TaskScheduler:
             return
         occurrence_trace("outcome_notification", outcome="completed", status=status)
 
-    async def _execute_claimed(self, occurrence: OccurrenceRecord, reference: datetime) -> bool:
+    async def _execute_claimed(self, occurrence: OccurrenceRecord, reference: datetime, task=None) -> bool:
         coordinator = self.execution_coordinator
         if coordinator is None:
             occurrence_trace("execution_handoff", outcome="skipped", reason="no_coordinator")
@@ -247,7 +255,8 @@ class TaskScheduler:
         ):
             occurrence_trace("claim_attempt", prior_status=occurrence.status)
             claimed = await self.repository.claim_occurrence(
-                self.owner_id, occurrence.task_id, occurrence.occurrence_key
+                self.owner_id, occurrence.task_id, occurrence.occurrence_key,
+                occurrence=occurrence,
             )
             if claimed is None:
                 occurrence_trace("claim_result", outcome="conflict")
@@ -271,7 +280,8 @@ class TaskScheduler:
                 successful_actions=getattr(result, "successful_actions", 0),
             )
             await self._notify_outcome(
-                occurrence.task_id, occurrence.occurrence_key, getattr(result, "status", "unknown")
+                occurrence.task_id, occurrence.occurrence_key, getattr(result, "status", "unknown"),
+                task=task,
             )
             return True
 
@@ -344,7 +354,7 @@ class TaskScheduler:
                 occurrence = await self.repository.create_occurrence(self.owner_id, {
                     "task_id": task.id, "occurrence_key": key, "definition_version": task.version,
                     "action_snapshot": task.actions, "scheduled_for": scheduled,
-                })
+                }, task=task)
                 occurrence_trace(
                     "occurrence_create_result",
                     outcome="returned" if occurrence is not None else "none",
@@ -360,7 +370,7 @@ class TaskScheduler:
                         # the backoff), and running/interrupted/terminal states
                         # belong to recovery or are already finished. The claim CAS
                         # in _execute_claimed is the final duplicate guard.
-                        counted = 1 if await self._execute_claimed(occurrence, reference) else 0
+                        counted = 1 if await self._execute_claimed(occurrence, reference, task) else 0
                     else:
                         # No execution authority: park the occurrence for
                         # deterministic recovery (same contract as the event
@@ -380,7 +390,7 @@ class TaskScheduler:
                     )
                 next_run = None if (following is None or task.schedule_type == "once") else following
                 advanced = await self.repository.advance_next_run(
-                    self.owner_id, task.id, task.version, next_run
+                    self.owner_id, task.id, task.version, next_run, current=task
                 )
                 occurrence_trace(
                     "occurrence_boundary_advanced",
@@ -499,6 +509,12 @@ class TaskScheduler:
             return
         if (boundary - reference).total_seconds() > PREPARE_AHEAD_HORIZON_SECONDS:
             return
+        # The durable preparation column holds exactly ONE PreparedAction, so a
+        # multi-action AI task can never consume an ahead-of-time provider round:
+        # it would be paid for and thrown away, then paid again at the boundary.
+        # Those tasks keep their existing occurrence-time preparation only.
+        if len(getattr(task, "actions", None) or []) != 1:
+            return
         try:
             occurrence = await self.repository.create_occurrence(self.owner_id, {
                 "task_id": task.id,
@@ -506,7 +522,7 @@ class TaskScheduler:
                 "definition_version": task.version,
                 "action_snapshot": task.actions,
                 "scheduled_for": boundary,
-            })
+            }, task=task)
         except (ValueError, TypeError):
             return
         if occurrence is None or occurrence.status != "claimed":

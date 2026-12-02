@@ -1,5 +1,28 @@
 # ROADMAP
 
+## Implemented: recurring-task request efficiency (2026-12-02)
+
+Status: **Implemented and offline-tested. Not live-verified.**
+
+The recurring Bio, Username and message tasks now reuse the task and
+occurrence rows the scheduler already loaded for occurrence creation, claim,
+transitions and the next-run advance; the claim/transition/version CAS
+predicates are unchanged. A single-action occurrence no longer writes the
+intermediate per-action record (the terminal write carries the complete
+record), the outcome notifier is skipped when the definition did not opt in,
+and a multi-action AI task no longer pays for an ahead-of-time provider round
+that the one-`PreparedAction` column cannot store. Fixed-message tasks remain
+provider-free; dynamic generation remains available only for tasks that
+persist an `ai_instruction`.
+
+Source-derived effect: 16 → 6 PostgREST requests per successful single-action
+occurrence, and 2 → 1 provider calls per dynamic multi-action occurrence.
+Task definitions, occurrence history, retries, recovery, idempotency and
+restart safety are unchanged; the 60-second wake cadence and the event
+dispatcher were deliberately left alone. See `INVESTIGATION.md` §1–§7 and
+`IMPLEMENTATION_REPORT.md` for the call graph, retained requests, tests and
+known pre-existing failures.
+
 ## Current delivery: G4-A / F1 — Single-source evidence foundation
 
 Status: **G4-A/F1 database schema and privilege hardening are applied to the

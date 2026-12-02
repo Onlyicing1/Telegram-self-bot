@@ -415,6 +415,30 @@ def _parse_dt(value):
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 def _serialize(value): return value.isoformat() if isinstance(value, datetime) else value
 
+
+def _matching_task(task, owner_id, task_id):
+    """Prove a caller-supplied task IS this owner's task.
+
+    The caller loaded the row in the SAME operation moments earlier, so a
+    mismatch is a programming error — never a licence to read or write another
+    owner's row. Passing the already-loaded record removes a duplicate
+    ``ai_tasks`` read without changing the CAS guard the write still applies.
+    """
+    if getattr(task, "id", None) != task_id or getattr(task, "owner_id", None) != owner_id:
+        raise ValueError("task does not match the requested identity")
+    return task
+
+
+def _matching_occurrence(occurrence, owner_id, task_id, occurrence_key):
+    """Prove a caller-supplied occurrence IS the exact row being addressed."""
+    if (
+        getattr(occurrence, "owner_id", None) != owner_id
+        or getattr(occurrence, "task_id", None) != task_id
+        or getattr(occurrence, "occurrence_key", None) != occurrence_key
+    ):
+        raise ValueError("occurrence does not match the requested identity")
+    return occurrence
+
 @dataclass
 class TaskDeletionResult:
     """Outcome of a real (row-removing) task deletion.
@@ -559,8 +583,8 @@ class TaskRepository:
     async def list_tasks(self, owner_id): raise NotImplementedError
     async def list_due_tasks(self, owner_id, now, limit=10): raise NotImplementedError
     async def list_event_tasks(self, owner_id, limit=10): raise NotImplementedError
-    async def update_task(self, owner_id, task_id, expected_version, updates): raise NotImplementedError
-    async def advance_next_run(self, owner_id, task_id, expected_version, next_run_at): raise NotImplementedError
+    async def update_task(self, owner_id, task_id, expected_version, updates, *, current=None): raise NotImplementedError
+    async def advance_next_run(self, owner_id, task_id, expected_version, next_run_at, *, current=None): raise NotImplementedError
     async def transition_task(self, owner_id, task_id, status, expected_version=None): raise NotImplementedError
     async def delete_task(self, owner_id, task_id, expected_version): raise NotImplementedError
     # Scheduled History: ONE cumulative state per owner+peer. These are
@@ -573,7 +597,7 @@ class TaskRepository:
     async def advance_history_scan(self, owner_id, peer_id, *, expected_version, scanned_cursor): raise NotImplementedError
     async def record_history_failure(self, owner_id, peer_id, *, expected_version, error, status=None): raise NotImplementedError
     async def reset_history_summary(self, owner_id, peer_id, *, expected_version): raise NotImplementedError
-    async def create_occurrence(self, owner_id, data): raise NotImplementedError
+    async def create_occurrence(self, owner_id, data, *, task=None): raise NotImplementedError
     async def get_occurrence(self, owner_id, task_id, occurrence_key): raise NotImplementedError
     async def list_occurrences(self, owner_id, task_id=None, limit=100): raise NotImplementedError
     async def list_recoverable_occurrences(self, owner_id, limit=100): raise NotImplementedError
@@ -582,8 +606,8 @@ class TaskRepository:
     async def resume_waiting_for_answer(
         self, owner_id, task_id, occurrence_key, *, answer, answer_metadata
     ): raise NotImplementedError
-    async def claim_occurrence(self, owner_id, task_id, occurrence_key): raise NotImplementedError
-    async def transition_occurrence(self, owner_id, task_id, occurrence_key, status, **updates): raise NotImplementedError
+    async def claim_occurrence(self, owner_id, task_id, occurrence_key, *, occurrence=None): raise NotImplementedError
+    async def transition_occurrence(self, owner_id, task_id, occurrence_key, status, *, current=None, **updates): raise NotImplementedError
     async def next_run_hint(self, owner_id): raise NotImplementedError
     async def discard_unstarted_occurrences(self, owner_id, task_id, reference): raise NotImplementedError
     # Todo steps: the ordered children of ONE todo. ``create_steps`` appends the
@@ -644,8 +668,13 @@ class InMemoryTaskRepository(TaskRepository):
         return len(removed)
     async def list_event_tasks(self, owner_id, limit=10):
         return sorted([_copy(r) for r in self._tasks.values() if r.owner_id==owner_id and r.status=="active" and r.schedule_type=="event"], key=lambda r:r.id)[:max(0,limit)]
-    async def update_task(self, owner_id, task_id, expected_version, updates):
+    async def update_task(self, owner_id, task_id, expected_version, updates, *, current=None):
         r=self._tasks.get(task_id)
+        if current is not None:
+            _matching_task(current, owner_id, task_id)
+            # Same CAS decision the durable update makes: a snapshot whose
+            # version is not the expected one (or not the stored one) loses.
+            if current.version!=expected_version or (r is not None and r.version!=current.version):return None
         if not r or r.owner_id!=owner_id or r.version!=expected_version:return None
         if updates.get("status") and not _task_status_transition_allowed(r,updates["status"]):raise ValueError("invalid task status transition")
         merged=r.as_dict();merged.update(updates);merged["owner_id"]=owner_id;_validate_task_input(merged)
@@ -653,7 +682,7 @@ class InMemoryTaskRepository(TaskRepository):
         r.version+=1;r.updated_at=_now()
         if r.status in _TERMINAL_TASK_STATUSES and r.terminal_at is None:r.terminal_at=r.updated_at
         return _copy(r)
-    async def advance_next_run(self, owner_id, task_id, expected_version, next_run_at): return await self.update_task(owner_id,task_id,expected_version,{"next_run_at":next_run_at})
+    async def advance_next_run(self, owner_id, task_id, expected_version, next_run_at, *, current=None): return await self.update_task(owner_id,task_id,expected_version,{"next_run_at":next_run_at},current=current)
     async def transition_task(self, owner_id, task_id, status, expected_version=None):
         r=await self.get_task(owner_id,task_id)
         if not r:return None
@@ -835,9 +864,13 @@ class InMemoryTaskRepository(TaskRepository):
             new_revision=r.revision,
         )
         return _copy(r)
-    async def create_occurrence(self, owner_id, data):
-        payload={**data,"owner_id":owner_id};task=self._tasks.get(payload.get("task_id"))
-        if not task or task.owner_id!=owner_id:raise ValueError("task not found for owner")
+    async def create_occurrence(self, owner_id, data, *, task=None):
+        payload={**data,"owner_id":owner_id}
+        if task is None:
+            task=self._tasks.get(payload.get("task_id"))
+            if not task or task.owner_id!=owner_id:raise ValueError("task not found for owner")
+        else:
+            _matching_task(task, owner_id, payload.get("task_id"))
         _validate_occurrence_input(payload);key=(payload["task_id"],payload["occurrence_key"])
         if key in self._occurrences:
             existing=self._occurrences[key]
@@ -880,13 +913,22 @@ class InMemoryTaskRepository(TaskRepository):
         r.status="retry_pending"; r.retry_at=now; r.updated_at=now
         r.finished_at=None
         return _copy(r)
-    async def claim_occurrence(self, owner_id, task_id, occurrence_key):
+    async def claim_occurrence(self, owner_id, task_id, occurrence_key, *, occurrence=None):
         r=self._occurrences.get((task_id,occurrence_key))
+        if occurrence is not None:
+            _matching_occurrence(occurrence, owner_id, task_id, occurrence_key)
         if not r or r.owner_id!=owner_id or r.status not in {"claimed","retry_pending","interrupted"}:return None
+        # The caller's snapshot is the CAS precondition: if another writer
+        # moved the row since it was read, the claim loses exactly as the
+        # durable ``.eq("status", current.status)`` write would.
+        if occurrence is not None and r.status!=occurrence.status:return None
         r.status="running";r.claimed_at=r.claimed_at or _now();r.started_at=_now();r.updated_at=_now();return _copy(r)
-    async def transition_occurrence(self, owner_id, task_id, occurrence_key, status, **updates):
+    async def transition_occurrence(self, owner_id, task_id, occurrence_key, status, *, current=None, **updates):
         r=self._occurrences.get((task_id,occurrence_key))
+        if current is not None:
+            _matching_occurrence(current, owner_id, task_id, occurrence_key)
         if not r or r.owner_id!=owner_id:return None
+        if current is not None and r.status!=current.status:return None
         if status not in OCCURRENCE_STATUSES or status not in _ALLOWED_OCCURRENCE_TRANSITIONS[r.status]:raise ValueError("invalid occurrence status transition")
         candidate={**r.as_dict(),**updates,"status":status};_validate_occurrence_input(candidate)
         for k,v in updates.items():
@@ -1281,8 +1323,11 @@ class SupabaseTaskRepository(TaskRepository):
         try:
             result=await self._run(lambda:self._client.table("ai_tasks").select("*").eq("owner_id",owner_id).eq("status","active").eq("schedule_type","event").order("id").limit(limit).execute());self._mark_supabase_ok();return [_task_from_row(row) for row in (getattr(result,"data",None) or [])]
         except Exception as exc:self._degrade("Supabase event task query failed; using fallback: %s",exc);return await self._fallback.list_event_tasks(owner_id,limit)
-    async def update_task(self, owner_id, task_id, expected_version, updates):
-        current=await self.get_task(owner_id,task_id)
+    async def update_task(self, owner_id, task_id, expected_version, updates, *, current=None):
+        if current is None:
+            current=await self.get_task(owner_id,task_id)
+        else:
+            _matching_task(current, owner_id, task_id)
         if current is None or current.version!=expected_version:return None
         if "status" in updates and not _task_status_transition_allowed(current,updates["status"]):raise ValueError("invalid task status transition")
         merged=current.as_dict();merged.update(updates);merged["owner_id"]=owner_id;_validate_task_input(merged);outgoing={k:_serialize(v) for k,v in updates.items() if k not in {"id","created_at","updated_at","terminal_at","version"}};outgoing["version"]=expected_version+1
@@ -1297,7 +1342,7 @@ class SupabaseTaskRepository(TaskRepository):
                 lambda: self._fallback.update_task(owner_id,task_id,expected_version,updates),
             )
             return self._annotate_fallback(updated)
-    async def advance_next_run(self, owner_id, task_id, expected_version, next_run_at): return await self.update_task(owner_id,task_id,expected_version,{"next_run_at":next_run_at})
+    async def advance_next_run(self, owner_id, task_id, expected_version, next_run_at, *, current=None): return await self.update_task(owner_id,task_id,expected_version,{"next_run_at":next_run_at},current=current)
     async def transition_task(self, owner_id, task_id, status, expected_version=None):
         current=await self.get_task(owner_id,task_id)
         if not current:return None
@@ -1340,9 +1385,13 @@ class SupabaseTaskRepository(TaskRepository):
             # delete: no durable row removal can be claimed.
             return TaskDeletionResult(DELETION_STALE,task_id,task=record)
         return TaskDeletionResult(DELETION_DELETED,task_id,task=record)
-    async def create_occurrence(self, owner_id, data):
-        task=await self.get_task(owner_id,int(data.get("task_id",0)))
-        if not task:raise ValueError("task not found for owner")
+    async def create_occurrence(self, owner_id, data, *, task=None):
+        task_id=int(data.get("task_id",0))
+        if task is None:
+            task=await self.get_task(owner_id,task_id)
+            if not task:raise ValueError("task not found for owner")
+        else:
+            _matching_task(task, owner_id, task_id)
         payload=self._occurrence_payload(owner_id,data)
         try:
             existing=await self.get_occurrence(owner_id,payload["task_id"],payload["occurrence_key"])
@@ -1428,8 +1477,12 @@ class SupabaseTaskRepository(TaskRepository):
                 lambda: self._fallback.list_waiting_answer_occurrences(owner_id,limit),
                 result_kind="rows",
             )
-    async def claim_occurrence(self, owner_id, task_id, occurrence_key):
-        current=await self.get_occurrence(owner_id,task_id,occurrence_key)
+    async def claim_occurrence(self, owner_id, task_id, occurrence_key, *, occurrence=None):
+        current=(
+            await self.get_occurrence(owner_id,task_id,occurrence_key)
+            if occurrence is None
+            else _matching_occurrence(occurrence, owner_id, task_id, occurrence_key)
+        )
         if not current or current.status not in {"claimed","retry_pending","interrupted"}:return None
         now=_now().isoformat()
         try:
@@ -1443,8 +1496,11 @@ class SupabaseTaskRepository(TaskRepository):
     async def _occurrence_transition_write(self, owner_id, task_id, occurrence_key, current_status, outgoing):
         """One CAS update: only the row still in ``current_status`` may move."""
         return await self._run(lambda:self._client.table("ai_task_occurrences").update(outgoing).eq("task_id",task_id).eq("occurrence_key",occurrence_key).eq("owner_id",owner_id).eq("status",current_status).execute())
-    async def transition_occurrence(self, owner_id, task_id, occurrence_key, status, **updates):
-        current=await self.get_occurrence(owner_id,task_id,occurrence_key)
+    async def transition_occurrence(self, owner_id, task_id, occurrence_key, status, *, current=None, **updates):
+        if current is None:
+            current=await self.get_occurrence(owner_id,task_id,occurrence_key)
+        else:
+            current=_matching_occurrence(current, owner_id, task_id, occurrence_key)
         if not current:return None
         if status not in OCCURRENCE_STATUSES or status not in _ALLOWED_OCCURRENCE_TRANSITIONS[current.status]:raise ValueError("invalid occurrence status transition")
         immutable={"action_snapshot","occurrence_key","task_id","owner_id","definition_version","scheduled_for"}
