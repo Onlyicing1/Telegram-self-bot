@@ -1137,7 +1137,7 @@ or measured; framed HTTP/TLS/TCP overhead is outside this cache.
 
 ### 6.4 Tests
 
-`tests/test_task_event_negative_cache.py` (14 tests) drives the real
+`tests/test_task_event_negative_cache.py` (13 tests) drives the real
 `SupabaseTaskRepository` with the existing in-memory fallback and a transport
 double, asserting the `task_event_query` call-site label count (not dispatcher
 invocations):
