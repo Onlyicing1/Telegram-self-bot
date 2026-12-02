@@ -108,14 +108,18 @@ class TaskEventDispatcher:
         self.execution_coordinator = execution_coordinator
         self.outcome_notifier = outcome_notifier
 
-    async def _notify_outcome(self, task_id: int, occurrence_key: str, status: str) -> None:
+    async def _notify_outcome(
+        self, task_id: int, occurrence_key: str, status: str, task=None
+    ) -> None:
         notifier = self.outcome_notifier
         if notifier is None:
             return
         if status not in ("succeeded", "failed", "retry_pending", "cancelled"):
             return
         try:
-            await notifier.notify_persisted(task_id, occurrence_key, status)
+            # The matched row is already in hand: pass it so an opted-out task
+            # costs no notification reads at all.
+            await notifier.notify_persisted(task_id, occurrence_key, status, task=task)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -137,7 +141,8 @@ class TaskEventDispatcher:
             return
         result = await coordinator.execute(claimed)
         await self._notify_outcome(
-            occurrence.task_id, occurrence.occurrence_key, getattr(result, "status", "unknown")
+            occurrence.task_id, occurrence.occurrence_key,
+            getattr(result, "status", "unknown"), task=task,
         )
 
     async def handle_event(self, event_context: dict[str, Any]) -> int:

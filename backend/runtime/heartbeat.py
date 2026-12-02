@@ -175,6 +175,37 @@ async def _heartbeat_loop() -> None:
             **_recovery_state(),
         )
 
+        # ── Bounded bandwidth observability on the EXISTING lifecycle ──
+        # No new scheduler: the policy snapshot refreshes at its own five-minute
+        # cache cadence, the source diagnostic at six hours, and attribution
+        # flushes activity or emits one bounded idle status.  All three are
+        # no-ops when their flags are off.
+        try:
+            from backend.services import outbound_bandwidth_service as governor
+
+            await governor.refresh_policy_snapshot()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — observability never breaks the heartbeat
+            pass
+        try:
+            from backend.observability import egress_attribution as egress
+            from backend.services import outbound_bandwidth_service as governor
+
+            egress.heartbeat_tick(governor.get_policy_snapshot())
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from backend.services import render_bandwidth_sources_diagnostic as sources
+
+            await sources.maybe_run_if_enabled()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
+
         # ── State-machine invariant check ──
         # READY must never coexist with a disconnected SELF client. The helper
         # bot is optional — when it is disabled, helper_connected=False is a

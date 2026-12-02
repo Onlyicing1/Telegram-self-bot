@@ -1384,14 +1384,34 @@ async def do_change_file_name(
     # with a path: the basename is taken and an empty one falls back.
     tmp_dir = tempfile.mkdtemp(prefix="lifeos_rename_")
     tmp_path = os.path.join(tmp_dir, os.path.basename(name) or "media.bin")
+    admission = None
     try:
+        from backend.services import egress_emergency
+
+        try:
+            admission = await egress_emergency.admit_transfer(
+                int(row.get("file_size") or 0), label="rename_reupload",
+            )
+        except egress_emergency.EgressEmergencyDenied as exc:
+            return (
+                f"{sym.STATE_FAILED} Outbound emergency containment refused this "
+                f"rename: {exc.owner_message}. Nothing was renamed."
+            )
         try:
             await client.download_media(current, file=tmp_path)
+            egress.record_telegram_download(tmp_path, label="rename_download")
         except Exception as exc:  # noqa: BLE001
             logger.warning("saved file-name download failed for %s: %s", code, exc)
             return f"{sym.STATE_FAILED} Could not download the saved media ({exc}). Nothing was renamed."
         if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
             return f"{sym.STATE_FAILED} The downloaded saved media is empty. Nothing was renamed."
+        try:
+            admission.ensure_size(os.path.getsize(tmp_path))
+        except egress_emergency.EgressEmergencyDenied as exc:
+            return (
+                f"{sym.STATE_FAILED} Outbound emergency containment refused this "
+                f"rename: {exc.owner_message}. Nothing was renamed."
+            )
 
         # The SAME media handling Deep Save uses, with the new filename: the
         # document's other attributes and its MIME type are carried over, so a
@@ -1400,23 +1420,27 @@ async def do_change_file_name(
         try:
             # The replacement is a REAL upload of the downloaded bytes, so it
             # is accounted before Telegram receives any of them.
-            await _reserve_reupload_bytes(os.path.getsize(tmp_path))
-            upload_egress = egress.telegram_upload("telegram_self_upload", "rename_reupload")
-            upload_kwargs = save_service._upload_kwargs_for_media(media, mime, name)
-            progress_cb = upload_egress.wrap(None)
-            if progress_cb is not None:
-                upload_kwargs["progress_callback"] = progress_cb
-            with upload_egress:
-                sent = await client.send_file(
-                    "me",
-                    tmp_path,
-                    caption=new_caption,
-                    **upload_kwargs,
-                )
+            reupload_bytes = os.path.getsize(tmp_path)
+            with _bw.large_transfer_slot("telegram_media", reupload_bytes):
+                await _reserve_reupload_bytes(reupload_bytes)
+                upload_egress = egress.telegram_upload("telegram_self_upload", "rename_reupload")
+                upload_kwargs = save_service._upload_kwargs_for_media(media, mime, name)
+                progress_cb = upload_egress.wrap(None)
+                if progress_cb is not None:
+                    upload_kwargs["progress_callback"] = progress_cb
+                with upload_egress:
+                    sent = await client.send_file(
+                        "me",
+                        tmp_path,
+                        caption=new_caption,
+                        **upload_kwargs,
+                    )
         except Exception as exc:  # noqa: BLE001
             logger.warning("saved file-name re-upload failed for %s: %s", code, exc)
             return f"{sym.STATE_FAILED} Could not re-upload the saved media ({exc}). The saved item is unchanged."
     finally:
+        if admission is not None:
+            admission.release()
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
     if sent is None or getattr(sent, "id", None) is None:

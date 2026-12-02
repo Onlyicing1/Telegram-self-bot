@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -642,6 +644,9 @@ async def test_entry_point_runs_the_diagnostic_once_before_the_supervisor(monkey
         async def stop(self):
             events.append("supervisor-stop")
 
+    from backend.services import optional_traffic_service
+
+    monkeypatch.setattr(optional_traffic_service, "is_enabled", lambda key: True)
     monkeypatch.setattr(entry.cfg_module, "load", lambda: {})
     monkeypatch.setattr(entry, "RuntimeSupervisor", _FakeSupervisor)
     monkeypatch.setattr(entry, "install_crash_diagnostics", lambda: None)
@@ -651,3 +656,48 @@ async def test_entry_point_runs_the_diagnostic_once_before_the_supervisor(monkey
     await entry.main()
 
     assert events == ["diagnostic", "supervisor-start", "supervisor-stop"]
+
+
+# ── retained current-month window and bounded cadence ──────────────────────
+
+
+def test_current_month_window_starts_at_utc_month_start():
+    start, end, hours = diag._window_for(
+        datetime(2026, 12, 15, 12, 30, tzinfo=timezone.utc)
+    )
+
+    assert start == datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+    assert end == datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+    assert hours == 14 * 24 + 12
+
+
+def test_a_31_day_month_window_is_clamped_to_thirty_days():
+    start, end, _hours = diag._window_for(
+        datetime(2026, 12, 31, 18, 0, tzinfo=timezone.utc)
+    )
+
+    assert end - start == timedelta(days=30)
+
+
+@pytest.mark.asyncio
+async def test_maybe_run_is_bounded_to_six_hours(monkeypatch):
+    from backend.services import optional_traffic_service
+
+    monkeypatch.setenv(diag.ENABLE_ENV, "1")
+    monkeypatch.setattr(optional_traffic_service, "is_enabled", lambda key: True)
+    calls = []
+
+    async def _fake(now=None):
+        calls.append(now)
+        return {"ran": True, "ok": True}
+
+    monkeypatch.setattr(diag, "run_if_enabled", _fake)
+    monkeypatch.setattr(diag, "_last_run", time.monotonic())
+
+    assert (await diag.maybe_run_if_enabled())["reason"] == "not_due"
+    assert calls == []
+
+    monkeypatch.setattr(diag, "_last_run", 0.0)
+    result = await diag.maybe_run_if_enabled()
+    assert result["ran"] is True
+    assert len(calls) == 1

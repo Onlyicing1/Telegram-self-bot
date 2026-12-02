@@ -1473,21 +1473,8 @@ def _snapshot_line(payload: dict) -> str:
     return ""
 
 
-#: Title composed by the panel callback around the results body. The panel
-#: message may be a PHOTO (Appearance preview), so this exact composition is
-#: what Telegram accepts or rejects as a media caption.
+#: Title composed by the panel callback around the results body.
 _TEST_RESULTS_TITLE = "Test Modules"
-
-
-def _results_body_fits_caption(body: str) -> bool:
-    """Whether the composed results view fits a Telegram media caption.
-
-    Reuses the ONE caption capability helper (``caption_for`` via
-    ``fits_as_caption``) instead of defining a second limit here.
-    """
-    from backend.services import appearance_service
-
-    return appearance_service.fits_as_caption(_TEST_RESULTS_TITLE, body)
 
 
 def _render_test_results(
@@ -1503,9 +1490,6 @@ def _render_test_results(
     The body is a BOUNDED summary (result counts, the CURRENT runtime pair
     from the authoritative ProviderManager state, snapshot provenance and the
     usable-model total); model names live in their buttons, never in the body.
-    The panel message can be a PHOTO, so the body is guaranteed to compose
-    with the title into a valid Telegram media caption; a pathological
-    identifier set falls back to the same summary without the optional hint.
 
     Buttons are an ADAPTIVE usable-model grid: two columns for a normal
     usable set, three once it exceeds one full two-column page. The active
@@ -1548,23 +1532,6 @@ def _render_test_results(
         lines.append("_No usable chat models right now._")
 
     body = "\n".join(lines).rstrip()
-    if not _results_body_fits_caption(body):
-        # Unreachable with realistic identifiers; still bounded, never truncated.
-        usable_total = (
-            f"**{sym.OP_SAVE} Usable Models: {len(usable_sorted)}**"
-            if usable_sorted else "_No usable chat models right now._"
-        )
-        body = "\n".join(
-            [
-                "**Model Tests**",
-                "",
-                counts,
-                "",
-                _current_model_line(active_provider, active_model),
-                "",
-                usable_total,
-            ]
-        ).rstrip()
 
     # Buttons: usable models select provider+model together in a grid whose
     # column count follows the usable set size; everything else is

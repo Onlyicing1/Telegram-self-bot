@@ -180,7 +180,26 @@ class RuntimeSupervisor:
         # signal a real timestamp so its all-signals-frozen check can fire.
         mark_started()
 
+        # Bandwidth observability is installed before the first settings read
+        # or provider client.  This operation is idempotent and never raises.
+        try:
+            from backend.observability import egress_attribution as egress
+
+            egress.log_startup()
+        except Exception:  # noqa: BLE001
+            pass
+
         settings_service.load_all()
+
+        # Optional outbound-traffic controls: one durable read at startup. A
+        # missing or unreadable document resolves to OFF, never to enabled.
+        try:
+            from backend.services import optional_traffic_service
+
+            await optional_traffic_service.refresh()
+        except Exception:  # noqa: BLE001 — fail closed, never block startup
+            pass
+
         await self._provision_media_engines()
 
         self._transition(RuntimeState.CONNECTING)
@@ -1122,6 +1141,16 @@ class RuntimeSupervisor:
         await stop_failsafe()
         await stop_diagnostics()
         await stop_memory_cleanup()
+
+        # Flush the aggregate attribution record while the DB pool is still
+        # available; the policy snapshot is read-only and never raises.
+        try:
+            from backend.observability import egress_attribution as egress
+            from backend.services import outbound_bandwidth_service as governor
+
+            egress.shutdown(policy=governor.get_policy_snapshot())
+        except Exception:  # noqa: BLE001
+            pass
 
         # Release the bounded Supabase pool that every DB, task and audit
         # dispatch runs on. A later caller re-creates it lazily, so no

@@ -141,11 +141,23 @@ def test_section_6_accessor_count_matches_the_settings_service():
     from backend.services.settings_service import _DEFAULTS
 
     panel = section("## 6. panel_settings")
-    assert len(_DEFAULTS) == 21
+    # The two panel-image columns stay in the schema and the READ ONLY
+    # document, but their application-level accessors were removed with the
+    # panel Appearance image feature.
+    retired = {"appearance_preview_enabled", "appearance_preview_image_key"}
+    active = [
+        column for column, _type, _default in APPEARANCE_COLUMNS
+        if column not in retired
+    ]
+    assert len(active) == 3
+    assert len(_DEFAULTS) == 19
     assert "**21 typed getters + 21 typed setters**" in panel
     assert "14 typed getters" not in panel
-    for column, _type, _default in APPEARANCE_COLUMNS:
+    for column in active:
         assert column in _DEFAULTS, f"{column} is not a settings key"
+        assert column in panel
+    for column in retired:
+        assert column not in _DEFAULTS
         assert column in panel
 
 
@@ -165,32 +177,6 @@ def test_the_appearance_migration_and_its_checks_match_the_documented_columns():
     assert "position(chr(0) in appearance_header_title) = 0" in source
     chapter = section("## 35. Appearance Persistence")
     assert "jsonb_typeof(appearance_page_overrides) = 'object'" in chapter
-
-
-def test_appearance_chapter_matches_the_source_storage_model():
-    from backend.services import appearance_service as svc
-    from backend.services.settings_service import _STORAGE_KEY_RE
-
-    chapter = section("## 35. Appearance Persistence")
-    assert 'os.getenv("APPEARANCE_MEDIA_BUCKET"' in chapter
-    assert svc.IMAGES_PREFIX in chapter
-    assert f"{svc.MAX_GALLERY_IMAGES} images" in chapter
-    assert f"{svc.MAX_IMAGE_MB} MiB" in chapter
-    assert "26_214_400" in chapter
-    assert str(svc.MAX_IMAGE_BYTES) == "26214400"
-    assert str(svc.MAX_IMAGE_SIDE) in chapter
-    assert f"{svc.MAX_IMAGE_PIXELS // 1_000_000} megapixels" in chapter
-    # Key-only persistence, gallery from Storage, no gallery table.
-    assert "appearance_preview_image_key" in chapter
-    assert "never stores image bytes" in chapter
-    assert "Storage listing" in chapter
-    assert "no gallery table" in chapter
-    # The DB constraint and the service validator are the same shape.
-    assert _STORAGE_KEY_RE.pattern in chapter
-    # Access model unchanged, and delivery state is process-local.
-    assert "RLS" in chapter and "SELECT-only" in chapter
-    assert "process-local" in chapter
-    assert "rollback" in chapter.lower()
 
 
 # ─── Persistence inventory ───────────────────────────────────────────────────

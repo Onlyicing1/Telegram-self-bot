@@ -213,7 +213,9 @@ class TaskScheduler:
         )
         return resolved
 
-    async def _notify_outcome(self, task_id: int, occurrence_key: str, status: str, task=None) -> None:
+    async def _notify_outcome(
+        self, task_id: int, occurrence_key: str, status: str, task=None
+    ) -> None:
         notifier = self.outcome_notifier
         if notifier is None:
             occurrence_trace("outcome_notification", outcome="skipped", status=status)
@@ -221,17 +223,12 @@ class TaskScheduler:
         if status not in ("succeeded", "failed", "retry_pending", "cancelled"):
             occurrence_trace("outcome_notification", outcome="not_applicable", status=status)
             return
-        # Silent by default: when the definition this wake already loaded has
-        # not opted into outcome notifications, the notifier's two reads (the
-        # occurrence and the task) can only end in the same no-op. A task that
-        # HAS opted in below is still re-verified by the notifier, so this
-        # skip never weakens the persisted-status check.
-        if task is not None and (task.notification_destination or {}).get("notify_on_outcome") is not True:
-            occurrence_trace("outcome_notification", outcome="skipped", status=status)
-            return
         occurrence_trace("outcome_notification_started", status=status)
         try:
-            await notifier.notify_persisted(task_id, occurrence_key, status)
+            # The due-task path already holds the authoritative row: passing it
+            # lets the notifier prove opt-out without two extra reads. The
+            # retry path has no row and keeps the notifier's own read.
+            await notifier.notify_persisted(task_id, occurrence_key, status, task=task)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -243,7 +240,9 @@ class TaskScheduler:
             return
         occurrence_trace("outcome_notification", outcome="completed", status=status)
 
-    async def _execute_claimed(self, occurrence: OccurrenceRecord, reference: datetime, task=None) -> bool:
+    async def _execute_claimed(
+        self, occurrence: OccurrenceRecord, reference: datetime, task=None
+    ) -> bool:
         coordinator = self.execution_coordinator
         if coordinator is None:
             occurrence_trace("execution_handoff", outcome="skipped", reason="no_coordinator")
@@ -280,8 +279,8 @@ class TaskScheduler:
                 successful_actions=getattr(result, "successful_actions", 0),
             )
             await self._notify_outcome(
-                occurrence.task_id, occurrence.occurrence_key, getattr(result, "status", "unknown"),
-                task=task,
+                occurrence.task_id, occurrence.occurrence_key,
+                getattr(result, "status", "unknown"), task=task,
             )
             return True
 
@@ -390,7 +389,7 @@ class TaskScheduler:
                     )
                 next_run = None if (following is None or task.schedule_type == "once") else following
                 advanced = await self.repository.advance_next_run(
-                    self.owner_id, task.id, task.version, next_run, current=task
+                    self.owner_id, task.id, task.version, next_run
                 )
                 occurrence_trace(
                     "occurrence_boundary_advanced",

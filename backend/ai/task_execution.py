@@ -1254,8 +1254,8 @@ class TaskExecutionCoordinator:
             # A single-action chain has no prior side effect to fence: its
             # terminal write carries the complete run record, and the durable
             # claim already says "running". Writing the per-action record here
-            # (and again after success) would add three identical round trips
-            # per occurrence without changing any recovery decision. Longer
+            # (and again after success) would add four requests (two reads and
+            # two writes) per occurrence without changing any recovery decision. Longer
             # chains keep every per-action write — that is what stops a retry
             # from replaying an action that already succeeded.
             if len(calls) > 1:

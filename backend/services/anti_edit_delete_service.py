@@ -1622,6 +1622,7 @@ async def store_media_snapshot(client: Any, msg: Any, row: dict[str, Any]) -> bo
             path = await client.download_media(msg, file=tmp_dir)
             if not path:
                 return False
+            egress.record_telegram_download(path, label="storage_download")
             object_name = f"{row['owner_id']}/{row['id']}"
             db = db_client.get_db()
             if db is None:

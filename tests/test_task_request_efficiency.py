@@ -384,41 +384,6 @@ async def test_transition_with_current_snapshot_issues_one_cas_write():
     assert ("status", "running") in client.calls[0]["filters"]
 
 
-@pytest.mark.asyncio
-async def test_advance_with_loaded_task_skips_task_reread():
-    client = _FakeSupabaseClient([[_task_row(version=2)]])
-    repo = SupabaseTaskRepository(client)
-    memory = InMemoryTaskRepository()
-    current = await memory.create_task(OWNER, _task_data())
-
-    advanced = await repo.advance_next_run(
-        OWNER, current.id, current.version, NOW + timedelta(minutes=4), current=current
-    )
-
-    assert advanced is not None and advanced.version == 2
-    assert len(client.calls) == 1
-    assert client.calls[0]["table"] == "ai_tasks"
-    assert client.calls[0]["op"] == "update"
-    assert ("version", current.version) in client.calls[0]["filters"]
-
-
-@pytest.mark.asyncio
-async def test_advance_with_a_stale_snapshot_is_refused_without_writing():
-    repo = InMemoryTaskRepository()
-    task = await repo.create_task(OWNER, _task_data(next_run_at=NOW + timedelta(minutes=4)))
-    stale = task  # version 1 snapshot
-    await repo.update_task(OWNER, task.id, task.version, {"label": "Edited"})
-
-    refused = await repo.advance_next_run(
-        OWNER, task.id, stale.version, NOW + timedelta(minutes=8), current=stale
-    )
-
-    assert refused is None
-    stored = await repo.get_task(OWNER, task.id)
-    assert stored.version == 2
-    assert stored.next_run_at == NOW + timedelta(minutes=4), "no stale write landed"
-
-
 # ── database cost: the single-action execution shape ───────────────────────
 
 

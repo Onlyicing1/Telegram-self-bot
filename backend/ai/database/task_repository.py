@@ -583,8 +583,8 @@ class TaskRepository:
     async def list_tasks(self, owner_id): raise NotImplementedError
     async def list_due_tasks(self, owner_id, now, limit=10): raise NotImplementedError
     async def list_event_tasks(self, owner_id, limit=10): raise NotImplementedError
-    async def update_task(self, owner_id, task_id, expected_version, updates, *, current=None): raise NotImplementedError
-    async def advance_next_run(self, owner_id, task_id, expected_version, next_run_at, *, current=None): raise NotImplementedError
+    async def update_task(self, owner_id, task_id, expected_version, updates): raise NotImplementedError
+    async def advance_next_run(self, owner_id, task_id, expected_version, next_run_at): raise NotImplementedError
     async def transition_task(self, owner_id, task_id, status, expected_version=None): raise NotImplementedError
     async def delete_task(self, owner_id, task_id, expected_version): raise NotImplementedError
     # Scheduled History: ONE cumulative state per owner+peer. These are
@@ -668,13 +668,8 @@ class InMemoryTaskRepository(TaskRepository):
         return len(removed)
     async def list_event_tasks(self, owner_id, limit=10):
         return sorted([_copy(r) for r in self._tasks.values() if r.owner_id==owner_id and r.status=="active" and r.schedule_type=="event"], key=lambda r:r.id)[:max(0,limit)]
-    async def update_task(self, owner_id, task_id, expected_version, updates, *, current=None):
+    async def update_task(self, owner_id, task_id, expected_version, updates):
         r=self._tasks.get(task_id)
-        if current is not None:
-            _matching_task(current, owner_id, task_id)
-            # Same CAS decision the durable update makes: a snapshot whose
-            # version is not the expected one (or not the stored one) loses.
-            if current.version!=expected_version or (r is not None and r.version!=current.version):return None
         if not r or r.owner_id!=owner_id or r.version!=expected_version:return None
         if updates.get("status") and not _task_status_transition_allowed(r,updates["status"]):raise ValueError("invalid task status transition")
         merged=r.as_dict();merged.update(updates);merged["owner_id"]=owner_id;_validate_task_input(merged)
@@ -682,7 +677,7 @@ class InMemoryTaskRepository(TaskRepository):
         r.version+=1;r.updated_at=_now()
         if r.status in _TERMINAL_TASK_STATUSES and r.terminal_at is None:r.terminal_at=r.updated_at
         return _copy(r)
-    async def advance_next_run(self, owner_id, task_id, expected_version, next_run_at, *, current=None): return await self.update_task(owner_id,task_id,expected_version,{"next_run_at":next_run_at},current=current)
+    async def advance_next_run(self, owner_id, task_id, expected_version, next_run_at): return await self.update_task(owner_id,task_id,expected_version,{"next_run_at":next_run_at})
     async def transition_task(self, owner_id, task_id, status, expected_version=None):
         r=await self.get_task(owner_id,task_id)
         if not r:return None
@@ -1218,18 +1213,19 @@ class SupabaseTaskRepository(TaskRepository):
             raise
         except Exception:
             return
-    async def _run(self, fn):
+    async def _run(self, fn, label=""):
         # Synchronous Supabase work goes through the DB layer's single bounded
         # pool: a fresh worker per call let task persistence and the audit paths
         # together occupy an unbounded share of the loop's shared default
         # executor and hold one socket per concurrent call on the one shared
-        # client.
+        # client.  ``label`` is the bounded call-site name so the five-minute
+        # summary can attribute the request without a second client.
         from backend.db.client import run_sync_db
         if self._in_local_resource_cooldown():
             raise LocalResourceCooldown()
-        try:return await run_sync_db(fn,timeout=self._timeout)
+        try:return await run_sync_db(fn,timeout=self._timeout,egress_label=label)
         except asyncio.CancelledError:raise
-    async def _run_checked(self, fn, timeout=None):
+    async def _run_checked(self, fn, timeout=None, label=""):
         """Like ``_run`` but propagates failures.
 
         ``_run`` swallows every failure (returning None); a durable delete
@@ -1239,7 +1235,9 @@ class SupabaseTaskRepository(TaskRepository):
         from backend.db.client import run_sync_db
         if self._in_local_resource_cooldown():
             raise LocalResourceCooldown()
-        return await run_sync_db(fn,timeout=timeout or self._timeout)
+        return await run_sync_db(
+            fn, timeout=timeout or self._timeout, egress_label=label
+        )
     def _task_payload(self, owner_id, data):
         payload={**data,"owner_id":owner_id};_validate_task_input(payload);return {k:_serialize(v) for k,v in payload.items() if k not in {"id","created_at","updated_at","terminal_at","version"}}
     def _occurrence_payload(self, owner_id, data):
@@ -1297,12 +1295,12 @@ class SupabaseTaskRepository(TaskRepository):
         except Exception as exc:self._degrade("Supabase task list failed; using fallback: %s",exc);return await self._fallback.list_tasks(owner_id)
     async def list_due_tasks(self, owner_id, now, limit=10):
         try:
-            result=await self._run(lambda:self._client.table("ai_tasks").select("*").eq("owner_id",owner_id).eq("status","active").lte("next_run_at",_serialize(now)).order("next_run_at").order("id").limit(limit).execute());self._mark_supabase_ok();return [_task_from_row(row) for row in (getattr(result,"data",None) or [])]
+            result=await self._run(lambda:self._client.table("ai_tasks").select("*").eq("owner_id",owner_id).eq("status","active").lte("next_run_at",_serialize(now)).order("next_run_at").order("id").limit(limit).execute(),label="scheduler_wake");self._mark_supabase_ok();return [_task_from_row(row) for row in (getattr(result,"data",None) or [])]
         except Exception as exc:self._degrade("Supabase due task query failed; using fallback: %s",exc);return await self._fallback.list_due_tasks(owner_id,now,limit)
     async def next_run_hint(self, owner_id):
         """Earliest future boundary (advisory). Never degrades the store."""
         try:
-            result=await self._run(lambda:self._client.table("ai_tasks").select("next_run_at").eq("owner_id",owner_id).eq("status","active").order("next_run_at").limit(1).execute())
+            result=await self._run(lambda:self._client.table("ai_tasks").select("next_run_at").eq("owner_id",owner_id).eq("status","active").order("next_run_at").limit(1).execute(),label="scheduler_wake")
         except asyncio.CancelledError:raise
         except Exception:return None
         rows=getattr(result,"data",None) or []
@@ -1321,13 +1319,10 @@ class SupabaseTaskRepository(TaskRepository):
             return await self._fallback.discard_unstarted_occurrences(owner_id,task_id,reference)
     async def list_event_tasks(self, owner_id, limit=10):
         try:
-            result=await self._run(lambda:self._client.table("ai_tasks").select("*").eq("owner_id",owner_id).eq("status","active").eq("schedule_type","event").order("id").limit(limit).execute());self._mark_supabase_ok();return [_task_from_row(row) for row in (getattr(result,"data",None) or [])]
+            result=await self._run(lambda:self._client.table("ai_tasks").select("*").eq("owner_id",owner_id).eq("status","active").eq("schedule_type","event").order("id").limit(limit).execute(),label="task_event_query");self._mark_supabase_ok();return [_task_from_row(row) for row in (getattr(result,"data",None) or [])]
         except Exception as exc:self._degrade("Supabase event task query failed; using fallback: %s",exc);return await self._fallback.list_event_tasks(owner_id,limit)
-    async def update_task(self, owner_id, task_id, expected_version, updates, *, current=None):
-        if current is None:
-            current=await self.get_task(owner_id,task_id)
-        else:
-            _matching_task(current, owner_id, task_id)
+    async def update_task(self, owner_id, task_id, expected_version, updates):
+        current=await self.get_task(owner_id,task_id)
         if current is None or current.version!=expected_version:return None
         if "status" in updates and not _task_status_transition_allowed(current,updates["status"]):raise ValueError("invalid task status transition")
         merged=current.as_dict();merged.update(updates);merged["owner_id"]=owner_id;_validate_task_input(merged);outgoing={k:_serialize(v) for k,v in updates.items() if k not in {"id","created_at","updated_at","terminal_at","version"}};outgoing["version"]=expected_version+1
@@ -1342,7 +1337,32 @@ class SupabaseTaskRepository(TaskRepository):
                 lambda: self._fallback.update_task(owner_id,task_id,expected_version,updates),
             )
             return self._annotate_fallback(updated)
-    async def advance_next_run(self, owner_id, task_id, expected_version, next_run_at, *, current=None): return await self.update_task(owner_id,task_id,expected_version,{"next_run_at":next_run_at},current=current)
+    async def advance_next_run(self, owner_id, task_id, expected_version, next_run_at):
+        """Advance ONLY the boundary: ONE CAS write, no pre-read.
+
+        ``update_task`` reads the row first in order to merge and validate the
+        whole definition and to check a status transition. An advance changes
+        exactly one column, so the version predicate is the only authority it
+        needs: a stale writer matches no row and gets ``None``, precisely like
+        ``update_task``, and the same ``version + 1`` bump is written. The
+        ``schedule_type <> 'todo'`` predicate keeps the "a todo has no next
+        run" invariant that merged-row validation used to enforce, and
+        ``next_run_at`` itself is validated here because it is the only value
+        being written.
+        """
+        if next_run_at is not None and not isinstance(next_run_at, datetime):
+            raise ValueError("next_run_at must be a datetime or None")
+        outgoing={"next_run_at":_serialize(next_run_at),"version":expected_version+1}
+        try:
+            result=await self._run(lambda:self._client.table("ai_tasks").update(outgoing).eq("id",task_id).eq("owner_id",owner_id).eq("version",expected_version).neq("schedule_type","todo").execute());row=getattr(result,"data",None);self._mark_supabase_ok();return _task_from_row(row[0] if isinstance(row,list) else row) if row else None
+        except (ValueError,TypeError):raise
+        except Exception as exc:
+            self._degrade("Supabase task advance failed; using fallback: %s",exc)
+            updated=await self._fallback_for(
+                "advance_next_run",
+                lambda: self._fallback.advance_next_run(owner_id,task_id,expected_version,next_run_at),
+            )
+            return self._annotate_fallback(updated)
     async def transition_task(self, owner_id, task_id, status, expected_version=None):
         current=await self.get_task(owner_id,task_id)
         if not current:return None
@@ -1447,7 +1467,7 @@ class SupabaseTaskRepository(TaskRepository):
             )
     async def list_recoverable_occurrences(self, owner_id, limit=100):
         try:
-            result=await self._run(lambda:self._client.table("ai_task_occurrences").select("*").eq("owner_id",owner_id).in_("status",["claimed","running","interrupted"]).order("updated_at").limit(limit).execute());self._mark_supabase_ok();return [_occurrence_from_row(row) for row in (getattr(result,"data",None) or [])]
+            result=await self._run(lambda:self._client.table("ai_task_occurrences").select("*").eq("owner_id",owner_id).in_("status",["claimed","running","interrupted"]).order("updated_at").limit(limit).execute(),label="scheduler_recovery");self._mark_supabase_ok();return [_occurrence_from_row(row) for row in (getattr(result,"data",None) or [])]
         except Exception as exc:
             self._degrade("Supabase recovery query failed; using fallback: %s",exc)
             return await self._fallback_for(
@@ -1457,7 +1477,7 @@ class SupabaseTaskRepository(TaskRepository):
             )
     async def list_due_retry_occurrences(self, owner_id, now, limit=10):
         try:
-            result=await self._run(lambda:self._client.table("ai_task_occurrences").select("*").eq("owner_id",owner_id).eq("status","retry_pending").lte("retry_at",_serialize(now)).order("retry_at").limit(limit).execute());self._mark_supabase_ok();return [_occurrence_from_row(row) for row in (getattr(result,"data",None) or [])]
+            result=await self._run(lambda:self._client.table("ai_task_occurrences").select("*").eq("owner_id",owner_id).eq("status","retry_pending").lte("retry_at",_serialize(now)).order("retry_at").limit(limit).execute(),label="scheduler_wake");self._mark_supabase_ok();return [_occurrence_from_row(row) for row in (getattr(result,"data",None) or [])]
         except Exception as exc:
             self._degrade("Supabase retry query failed; using fallback: %s",exc)
             return await self._fallback_for(

@@ -111,6 +111,18 @@ class TaskAnswerResolver:
             # Ownership gate: a non-owner's message can never be an answer,
             # even in a shared chat where a question is visible.
             return False
+        if (
+            isinstance(reply_to, bool)
+            or not isinstance(reply_to, int)
+            or reply_to <= 0
+        ):
+            # A stored question's message id is ALWAYS a positive integer
+            # (``build_pending_question`` enforces it) and correlation compares
+            # the reply target to it exactly, so a message without such a
+            # target can never be an answer. The same refusal would be reached
+            # after the round trip, so skipping the query here changes no
+            # outcome and keeps non-reply traffic off the database.
+            return False
 
         try:
             parked = await self.repository.list_waiting_answer_occurrences(

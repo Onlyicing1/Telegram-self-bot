@@ -255,24 +255,16 @@ layer — an execution interface, never just a text response.
   Anti-Edit / Anti-Delete keeps its existing private-chat capture scope.
 - **Settings / General**, **Context Panel**, **Health Dashboard**.
 - **Appearance** — the owner's personalization, kept out of Settings: a
-  shared static header, per-main-page title/body overrides for exactly the
-  top-level pages, and an optional preview image with its own switch. Values
-  are five `panel_settings` columns owned by `settings_service`
-  (`appearance_*`) and composed centrally by
+  shared static header and per-main-page title/body overrides for exactly the
+  top-level pages. Values are three `panel_settings` columns owned by
+  `settings_service` (`appearance_*`) and composed centrally by
   `backend/services/appearance_service.py` at the panel render boundary, so
-  dynamic results, pickers and confirmations are never rewritten. The preview
-  is delivered as the panel message's OWN PHOTO with the page text as its
-  caption: the initial inline result is rebuilt as a photo result
-  (`InputBotInlineResult` type `photo`, `InputWebDocument` content) whose URL is
-  the versioned `/appearance/image/<version>?fmt=jpeg` rendition of the selected
-  object, so no URL ever appears in the message and Telegram renders no web-page
-  card. Only a durable Storage object key is stored, never bytes or a signed
-  URL. A panel message is either media-with-caption or text; because Telegram
-  cannot convert one into the other (or exchange a photo without uploading it),
-  enabling, disabling or switching the selected image REPLACES the panel message
-  through `PanelLifecycleManager.replace_panel` (create first, delete the old
-  message after). The Helper Bot is the only editor of this panel. See §31.3
-  part 15 of `DATABASE_ARCHITECTURE.md` and `IMPLEMENTATION_REPORT.md`.
+  dynamic results, pickers and confirmations are never rewritten. Panels are
+  text-and-buttons only: no image, photo result, uploaded media, Storage
+  object, URL or web-page card is ever part of a panel, and there is no
+  image endpoint or preview route. The Helper Bot is the only editor of this
+  panel. See §31.3 part 15 of `DATABASE_ARCHITECTURE.md` and
+  `IMPLEMENTATION_REPORT.md`.
 
 Actions (`action:*`), panels (`panel:*`), and inputs (`input:*`) are registered
 through `backend/helper` registries and dispatched by `panels._callback_router`.
@@ -737,7 +729,7 @@ treated as a disconnect or trigger recovery.
 | `YDC_API_KEY` | `""` | You.com Web Search API key; empty → search capability unregistered |
 | `RENDER_API_KEY` | `""` | Workspace-scoped, read-only Render API key for this service outbound-bandwidth metrics; empty → Render metrics unavailable |
 | `SAVE_TRACE` | `""` | `1/true/yes/on` enables bounded `[SAVE_TRACE]` instrumentation of one Save attempt; empty → tracing fully off |
-| `RENDER_EGRESS_ATTRIBUTION` | `""` | Exactly `1` enables bounded `[RENDER_EGRESS]` outbound payload attribution (process-local counters, a summary at most every 5 minutes); any other value → measurement fully off |
+| `RENDER_EGRESS_ATTRIBUTION` | `""` | Exactly `1` enables bounded `[RENDER_EGRESS]` payload attribution (process-local counters, a summary at most every 5 minutes) plus fixed-vocabulary Supabase call-site labels, HTTP method counts and Telegram new-message/update-constructor counts; any other value → measurement fully off |
 
 RENDER_SERVICE_ID is injected automatically by Render at runtime. Do not hardcode it or copy it between accounts.
 
@@ -760,6 +752,20 @@ React app; the dashboard reads through the backend API).
 | GET | `/{path}` / `/assets/*` | SPA fallback + static assets |
 
 Docs (`/docs`, `/redoc`) are disabled.
+
+**Optional-traffic controls** (`backend/services/optional_traffic_service.py`)
+gate optional outbound work and default to OFF: the panel's Render metric read,
+the Render bandwidth-sources diagnostic (also needs
+`RENDER_BANDWIDTH_SOURCES_DIAGNOSTIC=1`), dashboard data reads (`/api/saves`,
+`/api/bio`, `/api/logs` then return a bounded `disabled` payload without a
+DB read) and provider catalog requests (`/api/ai/models*`,
+`/api/ai/test-models` then return 503). State is one durable `bot_settings`
+JSON document (`optional_traffic_controls`), loaded at startup and written
+through on toggle; a missing/unreadable document fails closed to OFF. Essential
+traffic is never gated: Telegram sessions, keepalive, heartbeat, failsafe,
+RuntimeSupervisor, the dispatcher, the governor ledger/hard limits, the
+`egress_emergency` admission layer and the governor's own Render policy read
+(gating it would fail admission closed and block every governed upload).
 
 ---
 

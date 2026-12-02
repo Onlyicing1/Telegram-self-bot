@@ -160,18 +160,6 @@ class PanelLifecycleManager:
                 inline_message_id=inline_msg_id or inline_msg_id,
             )
 
-            # The inline builder knows what it actually produced (a photo result
-            # or a text one); record it against the message that now exists so
-            # later paints know whether media is already on screen.
-            try:
-                from backend.services import appearance_service
-
-                built = appearance_service.claim_built(panel_id)
-                if built is not None:
-                    appearance_service.note_delivered(msg_chat_id, msg_id, built)
-            except Exception:  # noqa: BLE001 — bookkeeping never breaks a panel
-                logger.debug("[LIFECYCLE] appearance delivery state not recorded")
-
             if settings_service.is_auto_close_enabled():
                 self._timers.start(
                     self._self_client, msg_chat_id, msg_id,
@@ -262,14 +250,13 @@ class PanelLifecycleManager:
         panel_id: str,
         extra: str = "",
     ) -> bool:
-        """Replace a panel message because its delivery state must change.
+        """Replace a panel message with a freshly rendered one.
 
-        Telegram cannot turn a photo message back into a text one, and cannot
-        exchange the photo without uploading a new one, so a preview being
-        enabled, disabled or switched needs a NEW inline result. This is still
-        ONE persistent panel: the replacement is created FIRST, and only when
-        that succeeded is the old message deleted. A failed replacement
-        therefore never leaves the chat with no panel at all.
+        Telegram cannot transform an existing message in place, so a replacement
+        is a NEW inline result. This is still ONE persistent panel: the
+        replacement is created FIRST, and only when that succeeded is the old
+        message deleted. A failed replacement therefore never leaves the chat
+        with no panel at all.
 
         The lifecycle lock is not held here: ``create_panel`` takes it itself,
         and deletion of the old message is a courtesy that cannot affect state.
@@ -313,14 +300,6 @@ class PanelLifecycleManager:
                     owner_id=self._owner_id,
                 )
             self._set_state(new_chat, new_msg, PanelState.ACTIVE)
-            try:
-                from backend.services import appearance_service
-
-                built = appearance_service.claim_built(panel_id)
-                if built is not None:
-                    appearance_service.note_delivered(new_chat, new_msg, built)
-            except Exception:  # noqa: BLE001 — bookkeeping never breaks a panel
-                logger.debug("[LIFECYCLE] replacement delivery state not recorded")
             if (old_chat, old_msg) != (new_chat, new_msg):
                 await self._cleanup_locked(
                     old_chat, old_msg, edit_message=False, event=None,
@@ -421,12 +400,6 @@ class PanelLifecycleManager:
         self._timers.stop(chat_id, msg_id)
         self._sessions.destroy(chat_id, msg_id)
         self.clear_render(chat_id, msg_id)
-        try:
-            from backend.services import appearance_service
-
-            appearance_service.forget_delivered(chat_id, msg_id)
-        except Exception:  # noqa: BLE001 — bookkeeping only
-            pass
         if self._owner_id:
             clear_pending(self._owner_id)
 

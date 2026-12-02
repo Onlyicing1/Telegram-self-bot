@@ -7,6 +7,7 @@ service's resource identifier.
 """
 from __future__ import annotations
 
+import calendar
 import os
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -87,6 +88,8 @@ def _parse_payload(
     monthly_total = Decimal(0)
     latest: datetime | None = None
     count = 0
+    seen_timestamps: set[str] = set()
+    hours: set[str] = set()
     for point in values:
         if not isinstance(point, dict):
             return _unavailable("Render returned a malformed bandwidth datapoint.")
@@ -105,6 +108,13 @@ def _parse_payload(
             return _unavailable("Render returned an invalid bandwidth value.")
         if observed_at < month_start or observed_at > now:
             continue
+        # A duplicate point would double-count the calendar month.  Reject it
+        # rather than silently summing it into the authoritative total.
+        stamp = observed_at.isoformat()
+        if stamp in seen_timestamps:
+            return _unavailable("Render returned a duplicate bandwidth timestamp.")
+        seen_timestamps.add(stamp)
+        hours.add(observed_at.strftime("%Y-%m-%dT%H"))
 
         amount_bytes = amount * multiplier
         monthly_total += amount_bytes
@@ -116,6 +126,9 @@ def _parse_payload(
     if count == 0 or latest is None:
         return _unavailable("Render returned no bandwidth datapoints in the requested month.")
 
+    expected_hours = max(
+        1, int((now - month_start).total_seconds() // 3600) + 1
+    )
     return {
         "available": True,
         "state": "available",
@@ -124,7 +137,12 @@ def _parse_payload(
         "daily_used_bytes": int(daily_total.to_integral_value(rounding=ROUND_HALF_UP)),
         "monthly_used_bytes": int(monthly_total.to_integral_value(rounding=ROUND_HALF_UP)),
         "latest_data_at": _iso(latest),
+        "latest_age_seconds": max(0, int((now - latest).total_seconds())),
         "data_points": count,
+        "distinct_hours": len(hours),
+        "expected_hours": expected_hours,
+        "missing_hours": max(0, expected_hours - len(hours)),
+        "coverage_complete": len(hours) >= expected_hours,
         "unit": unit,
         "detail": "",
     }
@@ -185,6 +203,14 @@ async def get_render_bandwidth_usage(
         if result.get("available") is True:
             result["monthly_is_partial"] = query_start > month_start
             result["monthly_coverage_start"] = _iso(query_start)
+            result["monthly_coverage_end"] = _iso(current)
+            result["monthly_month_start"] = _iso(month_start)
+            result["monthly_days_covered"] = (
+                (current.date() - query_start.date()).days + 1
+            )
+            result["monthly_month_days"] = calendar.monthrange(
+                current.year, current.month
+            )[1]
         return result
     except Exception as exc:  # noqa: BLE001 — external payloads are untrusted
         return _unavailable(f"Render metrics could not be parsed ({type(exc).__name__}).")

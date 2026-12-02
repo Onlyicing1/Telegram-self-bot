@@ -1,27 +1,300 @@
 # ROADMAP
 
-## Implemented: recurring-task request efficiency (2026-12-02)
+## Current objective: resource optimization and runtime stability
 
-Status: **Implemented and offline-tested. Not live-verified.**
+Status: **CURRENT OBJECTIVE — recorded 2026-11-27; this entry claims no new
+optimization, restriction, runtime behavior or quota change.** It is a narrow
+resource-optimization and runtime-stability objective, not a new
+resource-management platform, personalized profile system, AI advisor or
+automation-learning system. It is separate from the deferred future roadmap
+items, which are unchanged.
 
-The recurring Bio, Username and message tasks now reuse the task and
-occurrence rows the scheduler already loaded for occurrence creation, claim,
-transitions and the next-run advance; the claim/transition/version CAS
-predicates are unchanged. A single-action occurrence no longer writes the
-intermediate per-action record (the terminal write carries the complete
-record), the outcome notifier is skipped when the definition did not opt in,
-and a multi-action AI task no longer pays for an ahead-of-time provider round
-that the one-`PreparedAction` column cannot store. Fixed-message tasks remain
-provider-free; dynamic generation remains available only for tasks that
-persist an `ai_instruction`.
+### Priority 1 — Protect runtime availability
 
-Source-derived effect: 16 → 6 PostgREST requests per successful single-action
-occurrence, and 2 → 1 provider calls per dynamic multi-action occurrence.
-Task definitions, occurrence history, retries, recovery, idempotency and
-restart safety are unchanged; the 60-second wake cadence and the event
-dispatcher were deliberately left alone. See `INVESTIGATION.md` §1–§7 and
-`IMPLEMENTATION_REPORT.md` for the call graph, retained requests, tests and
-known pre-existing failures.
+Keeping the Self-Bot operational is the highest priority. Render resource or
+quota exhaustion must not be allowed to suspend the service or make it
+unavailable. Critical runtime and Telegram connectivity must not be treated as
+ordinary optional workload.
+
+Continued uptime is not guaranteed: Render itself may suspend the service,
+network connectivity may fail, Telegram may become unavailable, or the
+platform quota may be exhausted.
+
+### Priority 2 — Reduce actual Egress consumption first
+
+Optimization is preferred over disabling features. Investigation should
+identify and reduce unnecessary outbound traffic wherever source evidence
+supports it, including unnecessary or repeated Telegram requests, excessive
+database requests, duplicate polling/reads/checks, inefficient request
+patterns, redundant background operations, avoidable retries, excessive media
+or payload transfers, and other measurable sources.
+
+The source of Egress must not be assumed. Implementation must be based on
+source inspection, actual attribution and measured results.
+
+### Priority 3 — Preserve existing functionality
+
+The existing Self-Bot capabilities should remain usable under controlled
+resource consumption. Globally disabling AI, Media Processing, automations,
+Telegram functionality, database functionality or other features is not the
+default optimization solution.
+
+Preferred directions: reduce the cost of existing operations, make operations
+more efficient, avoid unnecessary work, use bounded execution where
+appropriate, apply targeted restrictions only when resource limits require
+them, and keep useful functionality available in lighter modes where
+technically feasible.
+
+### Priority 4 — Selective restriction under resource pressure
+
+When optimization alone cannot keep consumption within safe limits, the
+direction is to selectively restrict noncritical, resource-intensive
+operations. Restrictions should be gradual and targeted according to actual
+resource impact and importance. Critical runtime functionality must be
+protected from ordinary controllable workloads.
+
+This is a design objective, not authorization to introduce new architecture or
+to make arbitrary feature changes.
+
+### Priority 5 — Respect existing resource limits and quota policies
+
+The existing Render monthly Egress quota context and the already documented
+resource-limiting work remain in force, including the staged outbound-bandwidth
+policy and the independent monthly Egress hard limit in
+`backend/services/outbound_bandwidth_service.py`. This objective does
+not define new quotas, thresholds, percentages or policies, and does not
+silently replace or reinterpret existing limits. Any future change to limits
+or resource policy must be based on verified platform data and the actual
+project implementation.
+
+## Bandwidth reduction roadmap: attribution → measurement → targeted optimization
+
+Status: **B1 COMPLETE (investigation delivered 2026-11-29); B2 OPT-IN
+TRANSPORT ATTRIBUTION IMPLEMENTED 2026-12-01; B3–B5 remain planned.** The
+bounded attribution instrumentation and both existing protection layers were
+delivered earlier in this same bandwidth workstream. **Egress Guard v1
+(recorded 2026-11-29) is the active, urgent deployment-protection stage** below.
+The one completed optimization item in this area is the low-priority database
+request-count work recorded in B6.
+
+Standing rules for every stage below:
+
+- **Request count is not bandwidth.** A lower request count is a real reduction,
+  but it is not evidence about bytes.
+- **Egress must not be assumed.** The most frequently called service is not
+  necessarily the largest consumer, and media or AI must not be blamed without
+  evidence.
+- **No stage authorizes disabling AI, media processing, Telegram features,
+  automation or database functionality.**
+- Existing limits and policies (Priority 5) remain in force and are not
+  reinterpreted.
+- No task interval, schedule, scheduler wake/poll cadence or execution semantic
+  may change as part of bandwidth work.
+- Estimates and measurements must be labelled as such, with their uncertainty
+  stated.
+
+### Egress Guard v1 — ACTIVE (urgent deployment protection)
+
+**Status:** **DELIVERED 2026-11-29**, pending owner deployment. The delivered
+change, its tests and its limits are in `IMPLEMENTATION_REPORT.md`.
+**Priority:** Critical — deployment prerequisite.
+
+Objective: make the existing protection deployable within the owner's 1–2 day
+window without disabling features, and keep bounded attribution running so the
+real egress sources continue to be investigated.
+
+Intended behavior (all on the EXISTING governor and lifecycle):
+
+- the staged monthly policy (50/60/70/80/90 %) and the independent 4 GB monthly
+  hard limit stay in force, unchanged;
+- text and owner control paths remain exempt and prioritized;
+- a large governed upload (≥ 8 MiB) now holds a process-wide slot for its whole
+  duration, so two large uploads cannot run concurrently; the second is refused
+  with a bounded, content-free policy error and can be retried when the first
+  finishes;
+- the existing heartbeat keeps flushing bounded aggregate counters (outbound
+  bodies, inbound bodies, Telegram transport bytes, operations, failures, month
+  totals and the Render residual) with no per-request logging.
+
+Restrictions and non-goals: no new scheduler, executor, update loop, lifecycle
+owner or quota authority; no socket/proxy interception; no change to quota
+thresholds, task cadence or feature availability under normal conditions; no
+speculative optimization. Nothing here claims a measured byte reduction.
+
+Completion criteria: full suite green, no behavior change when the flags are
+off, a bounded refusal for a concurrent large transfer, and a documented
+measurement residual rather than an assumed NAT composition.
+
+Dependencies: `RENDER_API_KEY` (the fail-closed monthly measurement cannot be
+`trusted` without it, so non-text outbound actions are refused);
+`RENDER_EGRESS_ATTRIBUTION=1` for the bounded attribution lines.
+
+### B1 — Egress attribution investigation (COMPLETE)
+
+**Status:** **COMPLETE (2026-11-29).** The evidence-based egress map, coverage
+matrix, ranking hypotheses and explicit unknowns are delivered in
+`INVESTIGATION.md`; B1 itself implemented and optimized nothing.
+**Priority:** High
+
+Objective: identify which subsystems and operations are responsible for actual
+outbound bandwidth consumption.
+
+Map every controllable outbound path, at least: Supabase/PostgREST; the Telegram
+API (messages, media, RPCs, callbacks, inline results); AI providers; media
+upload/download/processing pipelines; file forwarding/re-upload operations;
+storage operations; retry and fallback traffic; background tasks and scheduled
+jobs.
+
+For each path distinguish, separately and explicitly:
+
+- request counts;
+- request body bytes;
+- response body bytes;
+- upload bytes;
+- download bytes;
+- estimated transport overhead (headers, framing, retransmission);
+- measured platform-level bandwidth, where a measurement actually exists.
+
+Deliverable: an evidence-based egress map, ranked by estimated/measured
+contribution, with every uncertainty and every missing measurement documented.
+No optimization is proposed by B1 itself.
+
+### Emergency egress containment — protective intervention (IMPLEMENTED 2026-12-01)
+
+**Status:** **Implemented, tested offline and pushed.** This is not B3/B4
+optimization and makes no bandwidth-saving claim.
+
+While attribution and baseline work continue, a conservative admission layer
+(`backend/services/egress_emergency.py`) adds a per-transfer size ceiling and a
+daily governed-payload cap on top of the existing governor, and reuses the
+existing one-at-a-time large-transfer lease for concurrency (it does not create
+a second slot table). It is configuration-only (a restart is required to
+change it), preserves essential Telegram/runtime traffic, fails closed when
+accounting is unavailable in emergency mode, and can be disabled with
+`EGRESS_EMERGENCY_MODE=0`. Defaults and rationale are recorded in
+`INVESTIGATION.md`; validation is recorded in `IMPLEMENTATION_REPORT.md`.
+
+### B2 — Egress measurement and attribution instrumentation
+
+**Status:** **Opt-in Telethon transport + HTTP-body attribution implemented and
+tested offline (2026-12-01); live validation pending. See
+`IMPLEMENTATION_REPORT.md`.** Disabled unless `RENDER_EGRESS_ATTRIBUTION=1`.
+**Priority:** High, conditional on B1
+
+Determine whether the existing counters, logs and platform metrics already
+attribute traffic. Only if they do not, plan the minimal bounded instrumentation
+that distinguishes the categories and directions B1 identifies.
+
+Future implementation requirements: never log private message content; never log
+credentials, tokens, session strings or sensitive payloads; no unbounded
+logging; no per-request log spam; prefer aggregate counters and bounded
+measurements; distinguish measured bytes from estimates; keep overhead low; do
+not duplicate existing metrics.
+
+Implemented as the opt-in transport seam described in `INVESTIGATION.md`; it
+changes no policy, quota, cadence or feature behavior. Live data collection
+remains B3.
+
+### B3 — Egress baseline and hotspot identification
+
+**Status:** Planned / Pending attribution data
+**Priority:** High
+
+Establish a trustworthy baseline and answer, with evidence: which service
+consumes the most outbound bandwidth; which operation types contribute most;
+which transfers repeat; which requests carry large payloads; which
+retries/fallbacks generate unnecessary traffic; which traffic is required for
+core functionality; and which can be optimized without removing capability.
+Prioritize measured contribution, not call frequency.
+
+### B4 — Targeted egress optimization
+
+**Status:** Planned / Pending B1–B3 evidence
+**Priority:** High
+
+Optimize only the largest verified sources of controllable egress. Candidate
+areas, admissible ONLY with source and measurement evidence: duplicate uploads,
+repeated media transfers, unnecessary file re-uploads, oversized AI payloads,
+redundant API requests, inefficient response payloads, retry amplification,
+unnecessary external requests, and repeated processing/transmission of identical
+media.
+
+Each optimization must be individually evidence-based, scoped, tested and
+validated. Do not preemptively disable AI, media processing, Telegram features,
+automation, database functionality or any useful capability.
+
+### B5 — Bandwidth validation and regression prevention
+
+**Status:** Planned / Pending implementation
+**Priority:** High
+
+Compare against the B3 baseline; verify the measured change wherever a
+measurement exists; separate request reduction from byte reduction; separate
+estimated savings from observed savings; check that no useful functionality was
+degraded; review retries, failure rates and runtime stability; and establish a
+lightweight regression-monitoring approach.
+
+**A bandwidth reduction must never be claimed from fewer requests alone.**
+
+### B6 — Low-priority database request optimization backlog
+
+**Status:** **R1–R3 IMPLEMENTED, TESTED OFFLINE AND PUSHED (2026-11-29).
+LOW PRIORITY relative to B1–B5.**
+
+R1–R3 remove requests, not measured bytes, and they do not address the
+high-volume outbound traffic B1–B5 target. Source-derived counts for one static,
+single-action recurring task, before → after: **16 → 13** requests per
+execution when outcome notifications are off (the default) and **16 → 14** when
+they are on; a task's own message from **2 → 1** read. For the previously
+reported ~4-minute cadence that is an estimated **−1,440 requests/day (−12.9 %)**;
+scheduler polling is unchanged. The owner's real interval is user-owned and was
+not read, and **no bandwidth saving was measured**. Detail:
+`IMPLEMENTATION_REPORT.md` §15 and `INVESTIGATION.md`.
+
+Delivered: `TaskAnswerResolver` reply-target gate (no waiting-answer query for a
+message that cannot correlate); `TaskOutcomeNotifier` opt-out proved from the
+authoritative task row its caller already holds (eligible tasks still confirm
+the persisted status and notify); and a one-request CAS `advance_next_run`
+(id + owner + version + `schedule_type <> 'todo'`, same `version+1` bump, same
+fallback). Full suite at delivery: 8,249 passed, 27 skipped, the same 5
+pre-existing failures.
+
+Remaining verified request-count candidates, **unimplemented and subordinate to
+B1–B5**: a negative event-task cache with write-through invalidation; the
+missing `ai_task_occurrences` indexes; collapsing the read-before-CAS in
+`claim_occurrence`/`transition_occurrence`; replacing the per-wake
+`next_run_hint` request; the redundant task read inside `create_occurrence`; a
+positive event-task snapshot cache; Anti-Edit capture-read elimination; and
+retention for terminal occurrences. Wake/poll cadence is deliberately NOT a
+candidate here: it is user/owner-facing behavior and any change would require a
+separate explicit owner decision.
+
+No additional database optimization is implemented by this entry.
+
+### B6 follow-up — recurring hot path, second pass (2026-12-02)
+
+**Status:** Implemented, tested offline; **not live-verified**.
+
+This follow-up implements the verified request-count candidates listed above
+that R1–R3 left open: the redundant `ai_tasks` read inside `create_occurrence`,
+the read-before-CAS in `claim_occurrence` and `transition_occurrence`, and the
+two per-action run writes on a single-action chain. It also stops the
+ahead-of-time provider round for a multi-action AI task, whose result the
+one-`PreparedAction` metadata column could never store; such a task keeps its
+occurrence-time preparation.
+
+Source-derived effect on top of R1–R3: **13 → 6** PostgREST requests per
+successful single-action occurrence (notifications off; 14 → 7 with them on),
+and **2 → 1** provider calls per dynamic multi-action occurrence. Against the
+pre-R1–R3 baseline that is 16 → 6 / 16 → 7. The ~12 wake requests per 4-minute
+cycle are deliberately unchanged, as is the event dispatcher.
+
+Every CAS predicate, the occurrence idempotency read, occurrence history,
+retries, recovery and restart behavior are unchanged; no schema, cache or
+second executor was introduced. Detail: `INVESTIGATION.md` §2–§7 and
+`IMPLEMENTATION_REPORT.md` Part 1. Full suite: 8,234 passed, 27 skipped, the
+same 6 pre-existing failures.
+
 
 ## Current delivery: G4-A / F1 — Single-source evidence foundation
 

@@ -551,6 +551,7 @@ class SpeechmaticsBatchEngine:
 
         try:
             _bw.ensure_action_allowed_sync(_bw.ACTION_PROVIDER_MEDIA, len(audio))
+            _bw.reserve_outbound_bytes_sync("stt_upload", len(audio))
         except Exception as exc:  # noqa: BLE001 — refuse before any provider upload
             self._last_failure_class = "bandwidth_restricted"
             self._log_run(len(audio), 0, 0.0, failed=True)

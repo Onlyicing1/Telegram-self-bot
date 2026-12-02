@@ -1,14 +1,16 @@
-"""TEMPORARY read-only diagnostic: Render bandwidth split by traffic source.
+"""Opt-in read-only diagnostic: Render bandwidth split by traffic source.
 
-This is the Tier 0 measurement described in ``INVESTIGATION.md`` section 11.5.
-It is disabled unless ``RENDER_BANDWIDTH_SOURCES_DIAGNOSTIC`` is exactly
-``1``, and then runs ONCE per process startup: one bounded GET to
-``/v1/metrics/bandwidth-sources`` for the Render-injected
-``RENDER_SERVICE_ID`` only. It writes nothing anywhere and never logs the API
+Disabled unless ``RENDER_BANDWIDTH_SOURCES_DIAGNOSTIC`` is exactly ``1``.  It
+queries ``/v1/metrics/bandwidth-sources`` only for the Render-injected
+``RENDER_SERVICE_ID``: one bounded GET at startup and at most one every six
+hours from the existing heartbeat.  It writes nothing and never logs the API
 key, the Authorization header, raw headers, or the raw response body.
 
-Delete this module (and its single call site in ``backend/main.py``) once the
-measurement has been taken.
+``run_if_enabled()`` without a ``now`` argument keeps the fixed forensic
+window used by the original investigation.  The lifecycle call passes ``now``
+and therefore measures the current UTC month, which is the window that can be
+reconciled with the monthly policy.  Retained because a hardcoded past week
+would silently stop returning source data after Render's 30-day lookback.
 """
 from __future__ import annotations
 
@@ -17,6 +19,7 @@ import json
 import logging
 import math
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
@@ -35,6 +38,8 @@ _WINDOW_END = datetime(2026, 11, 13, 0, 0, tzinfo=timezone.utc)
 _EXPECTED_HOURS = int((_WINDOW_END - _WINDOW_START).total_seconds() // 3600)
 _TRAFFIC_SOURCES = ("total", "http", "websocket", "nat", "privatelink")
 _PART_SOURCES = ("http", "websocket", "nat", "privatelink")
+_RUN_INTERVAL_SECONDS = 6 * 60 * 60
+_last_run: float = 0.0
 _UNIT_BYTES = {
     "b": Decimal(1),
     "byte": Decimal(1),
@@ -150,7 +155,14 @@ def _labels(entry: dict[str, Any]) -> dict[str, Any]:
     return labels
 
 
-def _parse_series(entry: Any, *, service_id: str) -> tuple[str, dict[str, Any]]:
+def _parse_series(
+    entry: Any,
+    *,
+    service_id: str,
+    window_start: datetime = _WINDOW_START,
+    window_end: datetime = _WINDOW_END,
+    expected_hours: int = _EXPECTED_HOURS,
+) -> tuple[str, dict[str, Any]]:
     if not isinstance(entry, dict):
         raise _PayloadError("malformed_series")
     labels = _labels(entry)
@@ -205,10 +217,10 @@ def _parse_series(entry: Any, *, service_id: str) -> tuple[str, dict[str, Any]]:
         if observed_at in seen:
             raise _PayloadError("duplicate_timestamp")
         seen.add(observed_at)
-        if not (_WINDOW_START <= observed_at < _WINDOW_END):
+        if not (window_start <= observed_at < window_end):
             outside_window += 1
             continue
-        buckets.add(int((observed_at - _WINDOW_START).total_seconds() // 3600))
+        buckets.add(int((observed_at - window_start).total_seconds() // 3600))
         hourly.append((observed_at, amount))
         raw_total += Decimal(str(amount))
 
@@ -230,7 +242,7 @@ def _parse_series(entry: Any, *, service_id: str) -> tuple[str, dict[str, Any]]:
         "points": len(hourly),
         "has_data": bool(hourly),
         "outside_window_points": outside_window,
-        "missing_hours": max(0, _EXPECTED_HOURS - len(buckets)),
+        "missing_hours": max(0, expected_hours - len(buckets)),
         "raw_total": float(raw_total),
         "bytes_total": bytes_total,
         "mb_total": mb_total,
@@ -256,7 +268,14 @@ def _series_entries(payload: Any) -> list[Any]:
     raise _PayloadError("unexpected_payload")
 
 
-def _parse_payload(payload: Any, *, service_id: str) -> dict[str, Any]:
+def _parse_payload(
+    payload: Any,
+    *,
+    service_id: str,
+    window_start: datetime = _WINDOW_START,
+    window_end: datetime = _WINDOW_END,
+    expected_hours: int = _EXPECTED_HOURS,
+) -> dict[str, Any]:
     try:
         data = _series_entries(payload)
     except _PayloadError as exc:
@@ -267,7 +286,13 @@ def _parse_payload(payload: Any, *, service_id: str) -> dict[str, Any]:
     sources: dict[str, dict[str, Any]] = {}
     for entry in data:
         try:
-            source, parsed = _parse_series(entry, service_id=service_id)
+            source, parsed = _parse_series(
+                entry,
+                service_id=service_id,
+                window_start=window_start,
+                window_end=window_end,
+                expected_hours=expected_hours,
+            )
         except _PayloadError as exc:
             return _failed(exc.reason, service_id=service_id)
         if source in sources:
@@ -302,13 +327,13 @@ def _parse_payload(payload: Any, *, service_id: str) -> dict[str, Any]:
         "ok": True,
         "reason": "",
         "service_id": service_id,
-        "window_start": _iso(_WINDOW_START),
-        "window_end": _iso(_WINDOW_END),
-        "expected_hours": _EXPECTED_HOURS,
+        "window_start": _iso(window_start),
+        "window_end": _iso(window_end),
+        "expected_hours": expected_hours,
         "declared_series": len(data),
         "series_count": len(sources),
         "hours_with_any_data": hours_with_any_data,
-        "missing_hours": max(0, _EXPECTED_HOURS - hours_with_any_data),
+        "missing_hours": max(0, expected_hours - hours_with_any_data),
         "total_present": total_present,
         "parts_present": parts_present,
         "parts_sum_raw": parts_sum_raw,
@@ -349,7 +374,10 @@ def _fmt(value: float | None, digits: int) -> str:
 
 
 def _log_result(result: dict[str, Any]) -> None:
-    window = f"{_iso(_WINDOW_START)}..{_iso(_WINDOW_END)}"
+    window = (
+        f"{result.get('window_start') or _iso(_WINDOW_START)}.."
+        f"{result.get('window_end') or _iso(_WINDOW_END)}"
+    )
     if not result.get("ok"):
         logger.warning(
             "[BANDWIDTH_SOURCES] failed service=%s window=%s reason=%s http_status=%s",
@@ -386,6 +414,11 @@ def _log_result(result: dict[str, Any]) -> None:
             _fmt(series["gb_total"], 9),
         )
         hourly = series["hourly"]
+        # A month-to-date window can hold ~720 hourly points; keep the log
+        # bounded to the most recent 24.  The fixed forensic week keeps its
+        # full detail because it is already small.
+        if int(result.get("expected_hours") or 0) > 24 * 7:
+            hourly = hourly[-24:]
         for start in range(0, len(hourly), _HOURLY_LOG_CHUNK):
             chunk = hourly[start:start + _HOURLY_LOG_CHUNK]
             rendered = " ".join(
@@ -418,32 +451,60 @@ def _log_result(result: dict[str, Any]) -> None:
     )
 
 
-async def run_if_enabled() -> dict[str, Any]:
-    """Run at most one bounded read-only request, only when explicitly enabled."""
+def _window_for(now: datetime) -> tuple[datetime, datetime, int]:
+    """Current UTC month-to-date, bounded to Render's 30-day lookback."""
+    current = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+    end = current.astimezone(timezone.utc).replace(
+        minute=0, second=0, microsecond=0
+    )
+    start = end.replace(day=1, hour=0)
+    if end - start > timedelta(days=30):
+        start = end - timedelta(days=30)
+    return start, end, max(1, int((end - start).total_seconds() // 3600))
+
+
+async def run_if_enabled(
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Run at most one bounded read-only request, only when explicitly enabled.
+
+    Without ``now`` the fixed forensic window is used (tests and the original
+    investigation).  The lifecycle passes ``now`` and measures the current UTC
+    month.
+    """
     if not is_enabled():
         return {"ran": False, "ok": False, "reason": "disabled"}
+
+    if now is None:
+        window_start, window_end, expected_hours = (
+            _WINDOW_START, _WINDOW_END, _EXPECTED_HOURS
+        )
+    else:
+        window_start, window_end, expected_hours = _window_for(now)
 
     api_key = os.getenv("RENDER_API_KEY", "").strip()
     service_id = os.getenv("RENDER_SERVICE_ID", "").strip()
     if not api_key:
         result = _failed("missing_api_key", service_id=service_id)
         _log_result(result)
+        _record_snapshot(result)
         return result
     if not service_id:
         result = _failed("missing_service_id")
         _log_result(result)
+        _record_snapshot(result)
         return result
 
     params = {
         "resource": service_id,
-        "startTime": _iso(_WINDOW_START),
-        "endTime": _iso(_WINDOW_END),
+        "startTime": _iso(window_start),
+        "endTime": _iso(window_end),
     }
     logger.info(
         "[BANDWIDTH_SOURCES] start service=%s window=%s..%s endpoint=%s",
         service_id,
-        _iso(_WINDOW_START),
-        _iso(_WINDOW_END),
+        _iso(window_start),
+        _iso(window_end),
         _API_URL,
     )
 
@@ -465,7 +526,79 @@ async def run_if_enabled() -> dict[str, Any]:
         if reason:
             result = _failed(reason, service_id=service_id, http_status=status)
         else:
-            result = _parse_payload(payload, service_id=service_id)
+            result = _parse_payload(
+                payload,
+                service_id=service_id,
+                window_start=window_start,
+                window_end=window_end,
+                expected_hours=expected_hours,
+            )
             result["http_status"] = status
     _log_result(result)
+    _record_snapshot(result)
     return result
+
+
+async def maybe_run_if_enabled(now: datetime | None = None) -> dict[str, Any]:
+    """Run at most once per six hours from the existing heartbeat."""
+    global _last_run
+    if not is_enabled():
+        return {"ran": False, "ok": False, "reason": "disabled"}
+    from backend.services import optional_traffic_service
+
+    if not optional_traffic_service.is_enabled("render_sources_diagnostic"):
+        return {"ran": False, "ok": False, "reason": "optional_traffic_off"}
+    if time.monotonic() - _last_run < _RUN_INTERVAL_SECONDS:
+        return {"ran": False, "ok": False, "reason": "not_due"}
+    _last_run = time.monotonic()
+    return await run_if_enabled(now=now or datetime.now(timezone.utc))
+
+
+# ── bounded last-result snapshot (read-only panel) ──────────────────────────
+#
+# The Bandwidth panel may show the traffic-source split without issuing its own
+# request. This keeps only the fixed counters, timestamps and per-source totals
+# of the most recent run: no raw payload, no API key, no URL and no hourly
+# series (a month-to-date window can hold ~720 points).
+
+_last_snapshot: dict[str, Any] | None = None
+
+
+def last_snapshot() -> dict[str, Any] | None:
+    """The most recent run's bounded summary, or ``None`` if it never ran."""
+    snapshot = _last_snapshot
+    return dict(snapshot) if isinstance(snapshot, dict) else None
+
+
+def _record_snapshot(result: dict[str, Any]) -> None:
+    global _last_snapshot
+    try:
+        sources: dict[str, Any] = {}
+        raw = result.get("sources")
+        if isinstance(raw, dict):
+            for name, series in raw.items():
+                if not isinstance(series, dict):
+                    continue
+                sources[str(name)] = {
+                    "bytes_total": series.get("bytes_total"),
+                    "points": series.get("points"),
+                    "missing_hours": series.get("missing_hours"),
+                    "gb_total": series.get("gb_total"),
+                }
+        _last_snapshot = {
+            "ran": bool(result.get("ran")),
+            "ok": bool(result.get("ok")),
+            "reason": str(result.get("reason") or ""),
+            "http_status": result.get("http_status"),
+            "window_start": result.get("window_start"),
+            "window_end": result.get("window_end"),
+            "expected_hours": result.get("expected_hours"),
+            "hours_with_any_data": result.get("hours_with_any_data"),
+            "missing_hours": result.get("missing_hours"),
+            "total_present": result.get("total_present"),
+            "parts_present": list(result.get("parts_present") or []),
+            "parts_match_total": result.get("parts_match_total"),
+            "sources": sources,
+        }
+    except Exception:  # noqa: BLE001 — never let a snapshot change a diagnostic
+        _last_snapshot = None

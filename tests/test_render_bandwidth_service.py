@@ -152,3 +152,39 @@ async def test_31_day_month_uses_the_supported_30_day_window_and_marks_partial(m
     assert usage["monthly_is_partial"] is True
     assert usage["monthly_coverage_start"] == "2026-12-02T18:00:00Z"
     assert _Client.calls[0][1]["startTime"] == "2026-12-02T18:00:00Z"
+    assert usage["monthly_month_days"] == 31
+    assert usage["monthly_days_covered"] == 30
+
+
+@pytest.mark.asyncio
+async def test_duplicate_timestamps_are_rejected_not_double_counted(monkeypatch):
+    monkeypatch.setenv("RENDER_API_KEY", "workspace-scoped-secret")
+    monkeypatch.setenv("RENDER_SERVICE_ID", SERVICE_ID)
+    payload = _payload()
+    payload[0]["values"].append(
+        {"timestamp": "2026-11-22T23:00:00Z", "value": 3.25}
+    )
+    _Client.response = _Response(payload)
+    monkeypatch.setattr(render_bw.httpx, "AsyncClient", _Client)
+
+    usage = await render_bw.get_render_bandwidth_usage(now=NOW)
+
+    assert usage["available"] is False
+    assert "duplicate" in usage["detail"].lower()
+
+
+@pytest.mark.asyncio
+async def test_coverage_is_reported_without_pretending_it_is_complete(monkeypatch):
+    monkeypatch.setenv("RENDER_API_KEY", "workspace-scoped-secret")
+    monkeypatch.setenv("RENDER_SERVICE_ID", SERVICE_ID)
+    _Client.response = _Response(_payload())
+    monkeypatch.setattr(render_bw.httpx, "AsyncClient", _Client)
+
+    usage = await render_bw.get_render_bandwidth_usage(now=NOW)
+
+    assert usage["data_points"] == 3
+    assert usage["distinct_hours"] == 3
+    assert usage["expected_hours"] > usage["distinct_hours"]
+    assert usage["missing_hours"] == usage["expected_hours"] - 3
+    assert usage["coverage_complete"] is False
+    assert usage["latest_age_seconds"] == 8 * 60 * 60

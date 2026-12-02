@@ -15,8 +15,10 @@ import logging
 import os
 
 from telethon import TelegramClient, events
+from telethon.network.connection.tcpfull import ConnectionTcpFull
 from telethon.sessions import StringSession
 
+from backend.observability import egress_attribution as egress
 from backend.runtime.tracer import trace, trace_exception
 
 logger = logging.getLogger(__name__)
@@ -68,6 +70,9 @@ async def build_helper(bot_token: str) -> TelegramClient | None:
         connection_retries=5,
         retry_delay=2,
         flood_sleep_threshold=60,
+        connection=egress.telegram_connection_class(
+            ConnectionTcpFull, egress.TELEGRAM_HELPER_TRANSPORT
+        ),
     )
 
     try:

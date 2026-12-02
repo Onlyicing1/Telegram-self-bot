@@ -45,7 +45,7 @@ from backend.diagnostics import record_event
 from backend.helper import symbols as sym
 from backend.observability import egress_attribution as egress
 from backend.runtime import save_trace
-from backend.services import settings_service
+from backend.services import egress_emergency, settings_service
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +59,17 @@ async def _reserve_upload_bytes(category: str, byte_count: int) -> None:
     from backend.services import outbound_bandwidth_service as governor
 
     await governor.reserve_outbound_bytes(category, byte_count)
+
+
+def _large_transfer_slot(category: str, byte_count: int):
+    """Bound large uploads to one in flight (lease-based, never waits).
+
+    Imported lazily for the same reason as the reservation: an unimportable
+    governor must not silently remove the bound.
+    """
+    from backend.services import outbound_bandwidth_service as governor
+
+    return governor.large_transfer_slot(category, byte_count)
 
 
 async def _ensure_media_policy(action: str, byte_count: int = 1) -> None:
@@ -1609,6 +1620,7 @@ async def _deep_save_one(
                     download_kwargs["progress_callback"] = download_callback
                 await client.download_media(reply_msg, file=tmp_path, **download_kwargs)
                 record_event("save", "download_media", (asyncio.get_event_loop().time() - t0) * 1000, "SUCCESS")
+                egress.record_telegram_download(tmp_path, label="save_download")
             except asyncio.CancelledError:
                 if trace is not None:
                     trace.event(
@@ -1654,6 +1666,18 @@ async def _deep_save_one(
                     saved=False,
                 )
 
+            # The declared size can be absent or dishonest; refuse an oversized
+            # upload from the REAL bytes before Telegram receives any of them.
+            try:
+                egress_emergency.check_transfer_size(actual_size, label="deep_save")
+            except egress_emergency.EgressEmergencyDenied as exc:
+                if trace is not None:
+                    trace.returned("deep_save", "_deep_save_one", save_trace.OUTCOME_REFUSED)
+                return SaveOutcome(
+                    f"{sym.STATE_FAILED} Deep Save refused: {exc.owner_message}",
+                    saved=False,
+                )
+
             await _emit_progress(
                 progress,
                 SaveProgressEvent(
@@ -1686,14 +1710,18 @@ async def _deep_save_one(
                 upload_callback = upload_egress.wrap(upload_callback)
                 if upload_callback is not None:
                     upload_kwargs["progress_callback"] = upload_callback
-                await _reserve_upload_bytes("telegram_media", actual_size)
-                with upload_egress:
-                    sent = await client.send_file(
-                        "me",
-                        tmp_path,
-                        caption=caption,
-                        **upload_kwargs,
-                    )
+                # The ledger bounds the month, not the instant: a large upload
+                # holds the process-wide slot from before its reservation until
+                # the RPC ends, so two big transfers can never run at once.
+                with _large_transfer_slot("telegram_media", actual_size):
+                    await _reserve_upload_bytes("telegram_media", actual_size)
+                    with upload_egress:
+                        sent = await client.send_file(
+                            "me",
+                            tmp_path,
+                            caption=caption,
+                            **upload_kwargs,
+                        )
                 record_event("save", "send_file", (asyncio.get_event_loop().time() - t1) * 1000, "SUCCESS")
             except asyncio.CancelledError:
                 if trace is not None:
@@ -1928,6 +1956,7 @@ async def _deep_save_album(
                     "save", "download_media",
                     (asyncio.get_event_loop().time() - t0) * 1000, "SUCCESS",
                 )
+                egress.record_telegram_download(tmp_path, label="album_download")
             except Exception as exc:  # noqa: BLE001 — honest per-file failure
                 logger.error("[SAVE] album download failed item=%d/%d: %s", index, total_items, exc)
                 record_event("save", "download_media", 0, "ERROR", str(exc))
@@ -1943,6 +1972,10 @@ async def _deep_save_album(
                     index, total_items,
                     f"is {member_size / (1024 * 1024):.1f} MB — over the {limit_mb} MB limit",
                 )
+            try:
+                egress_emergency.check_transfer_size(member_size, label="album_member")
+            except egress_emergency.EgressEmergencyDenied as exc:
+                return _album_failure(index, total_items, f"{exc.owner_message}")
 
             await _emit_progress(
                 progress,
@@ -1971,9 +2004,10 @@ async def _deep_save_album(
                 upload_kwargs = {"progress_callback": progress_cb} if progress_cb else {}
                 # Each member is a REAL byte transfer here.  The grouped send
                 # below only attaches these already-uploaded handles.
-                await _reserve_upload_bytes("telegram_media", member_size)
-                with upload_egress:
-                    handle = await client.upload_file(tmp_path, **upload_kwargs)
+                with _large_transfer_slot("telegram_media", member_size):
+                    await _reserve_upload_bytes("telegram_media", member_size)
+                    with upload_egress:
+                        handle = await client.upload_file(tmp_path, **upload_kwargs)
                 record_event(
                     "save", "upload_file",
                     (asyncio.get_event_loop().time() - t1) * 1000, "SUCCESS",
@@ -2201,26 +2235,55 @@ async def execute_save(
 
         trace.branch("save", "album_vs_single", "single" if len(members) <= 1 else "album",
                      members=len(members))
-        if len(members) <= 1:
-            return await _deep_save_one(
-                client, owner_id, reply_msg, tz_str,
-                metadata=metadata, progress=progress, item_index=1, item_count=1,
-                trace=trace,
-            )
 
-        outcome = await _deep_save_album(
-            client, owner_id, members, tz_str,
-            metadata=metadata, progress=progress, trace=trace,
-        )
-        logger.info(
-            "[SAVE] album finished: %d files, %s",
-            len(members), "saved" if outcome.saved else "not saved",
-        )
-        trace.returned(
-            "save", "execute_save",
-            save_trace.OUTCOME_OK if outcome.saved else save_trace.OUTCOME_REFUSED,
-        )
-        return outcome
+        # Admission is decided BEFORE any download. The declared size is the
+        # best information available here; a size Telegram did not declare is
+        # checked again from the real downloaded bytes below.
+        admission = None
+        media_members = [m for m in members if getattr(m, "media", None) is not None]
+        if media_members:
+            estimated_bytes = 0
+            for member in media_members:
+                try:
+                    estimated_bytes += int(_extract_source_media(member, "")[1] or 0)
+                except Exception:  # noqa: BLE001 — an unknown size stays unknown
+                    pass
+            try:
+                admission = await egress_emergency.admit_transfer(
+                    estimated_bytes,
+                    label="album" if len(members) > 1 else "deep_save",
+                )
+            except egress_emergency.EgressEmergencyDenied as exc:
+                trace.returned("save", "execute_save", save_trace.OUTCOME_REFUSED)
+                return SaveOutcome(
+                    f"{sym.STATE_FAILED} Nothing was saved: {exc.owner_message}",
+                    saved=False,
+                )
+
+        try:
+            if len(members) <= 1:
+                return await _deep_save_one(
+                    client, owner_id, reply_msg, tz_str,
+                    metadata=metadata, progress=progress, item_index=1, item_count=1,
+                    trace=trace,
+                )
+
+            outcome = await _deep_save_album(
+                client, owner_id, members, tz_str,
+                metadata=metadata, progress=progress, trace=trace,
+            )
+            logger.info(
+                "[SAVE] album finished: %d files, %s",
+                len(members), "saved" if outcome.saved else "not saved",
+            )
+            trace.returned(
+                "save", "execute_save",
+                save_trace.OUTCOME_OK if outcome.saved else save_trace.OUTCOME_REFUSED,
+            )
+            return outcome
+        finally:
+            if admission is not None:
+                admission.release()
 
 
 async def _fetch_linked_message(client, target: LinkTarget, trace: "save_trace.SaveTrace | None" = None):

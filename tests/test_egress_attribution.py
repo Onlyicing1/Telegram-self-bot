@@ -45,9 +45,13 @@ def test_measurement_is_disabled_by_default():
     assert _totals() == {
         "exact_payload_bytes": 0,
         "estimated_payload_bytes": 0,
+        "exact_inbound_bytes": 0,
         "operation_count": 0,
+        "inbound_operation_count": 0,
         "failed_operation_count": 0,
         "unmeasured_operations": 0,
+        "unmeasured_inbound_operations": 0,
+        "incomplete_inbound_streams": 0,
     }
 
 
@@ -66,6 +70,129 @@ def test_exactly_one_enables_measurement(monkeypatch):
 
     assert egress.enabled() is True
     assert egress.async_client_kwargs("ai_provider", "openai")
+
+
+# ── Telegram update and HTTP method counters ───────────────────────────────
+
+
+def test_telegram_messages_are_counted_by_direction_and_chat_class(monkeypatch):
+    _enable(monkeypatch)
+
+    egress.record_telegram_message(out=False, is_channel=True)
+    egress.record_telegram_message(out=False, is_group=True)
+    egress.record_telegram_message(out=False, is_private=True)
+    egress.record_telegram_message(out=True, is_private=True)
+
+    updates = egress.snapshot()["updates"]
+    assert updates == {
+        "new_message_in_channel": 1,
+        "new_message_in_group": 1,
+        "new_message_in_private": 1,
+        "new_message_out_private": 1,
+    }
+
+
+def test_telegram_update_constructors_are_bounded_and_sanitized(monkeypatch):
+    _enable(monkeypatch)
+
+    egress.record_telegram_update("UpdateNewChannelMessage")
+    egress.record_telegram_update("UpdatesCombined")
+    egress.record_telegram_update("https://t.me/c/1?secret=42")
+
+    updates = egress.snapshot()["updates"]
+    assert updates["UpdateNewChannelMessage"] == 1
+    assert updates["UpdatesCombined"] == 1
+    assert updates["other"] == 1
+    assert "secret" not in "".join(updates)
+
+    for index in range(egress.MAX_UPDATE_KEYS + 10):
+        egress.record_telegram_update(f"UpdateSynthetic{index}")
+    assert len(egress.snapshot()["updates"]) <= egress.MAX_UPDATE_KEYS
+
+
+def test_update_activity_is_flushed_and_reset(monkeypatch, caplog):
+    _enable(monkeypatch)
+    caplog.set_level(logging.INFO, logger=egress.__name__)
+
+    egress.record_telegram_message(out=False, is_channel=True)
+    egress._last_flush = time.monotonic() - (egress.FLUSH_INTERVAL_SECONDS + 1)
+    egress.record_telegram_update("UpdateNewChannelMessage")
+
+    lines = [
+        row.getMessage() for row in caplog.records
+        if "[RENDER_EGRESS]" in row.getMessage()
+    ]
+    assert any("update=new_message_in_channel count=1" in line for line in lines)
+    assert any("update=UpdateNewChannelMessage count=1" in line for line in lines)
+    assert any("update_count=2" in line for line in lines)
+    assert egress.snapshot()["updates"] == {}
+
+
+def test_operation_label_attributes_the_current_thread_only(monkeypatch):
+    _enable(monkeypatch)
+    request = httpx.Request("GET", "https://project.supabase.co/rest/v1/ai_tasks")
+
+    with egress.operation_label("task_event_query"):
+        assert egress._target(request, "supabase_rest", "postgrest") == (
+            "supabase_rest", "task_event_query",
+        )
+
+    assert egress._target(request, "supabase_rest", "postgrest") == (
+        "supabase_rest", "postgrest",
+    )
+
+
+def test_unknown_operation_label_is_other_and_request_override_still_wins(monkeypatch):
+    _enable(monkeypatch)
+    request = httpx.Request(
+        "GET",
+        "https://project.supabase.co/rest/v1/ai_tasks",
+        extensions={
+            egress._REQUEST_EXTENSION: {
+                "category": "supabase_rest", "label": "dashboard_reads",
+            }
+        },
+    )
+
+    with egress.operation_label("https://t.me/c/1?secret=42"):
+        assert egress._target(request, "supabase_rest", "postgrest") == (
+            "supabase_rest", "dashboard_reads",
+        )
+
+
+@pytest.mark.asyncio
+async def test_run_sync_db_applies_the_call_site_label(monkeypatch):
+    _enable(monkeypatch)
+    seen: dict = {}
+
+    def _fake_timed(fn, args, kwargs, label=""):
+        seen["label"] = label
+        return fn(*args, **kwargs)
+
+    from backend.db import client as db_client
+
+    monkeypatch.setattr(db_client, "_timed_db_call", _fake_timed)
+    assert await db_client.run_sync_db(
+        lambda: "ok", egress_label="scheduler_wake"
+    ) == "ok"
+    assert seen["label"] == "scheduler_wake"
+
+
+def test_http_methods_are_counted_by_method(monkeypatch):
+    _enable(monkeypatch)
+
+    egress._on_request(
+        httpx.Request("GET", "https://project.supabase.co/rest/v1/ai_tasks"),
+        "supabase_rest", "postgrest",
+    )
+    egress._on_request(
+        httpx.Request("PATCH", "https://project.supabase.co/rest/v1/ai_tasks"),
+        "supabase_rest", "postgrest",
+    )
+
+    totals = egress.snapshot()
+    assert totals["http_methods"] == {"GET": 1, "PATCH": 1}
+    assert totals["totals"]["operation_count"] == 2
 
 
 # ── aggregation, flush interval, reset ──────────────────────────────────────
@@ -508,3 +635,210 @@ def test_no_secret_or_user_content_reaches_a_log_line(monkeypatch, caplog):
     assert "chat-123456789" not in text
     assert "Bearer" not in text
     assert text.count("label=other") == 2
+
+
+# ── downloads, inbound responses, lifecycle, month reconciliation ──────────
+
+
+def test_telegram_download_path_and_bytes_are_counted_once(monkeypatch, tmp_path):
+    _enable(monkeypatch)
+    payload = tmp_path / "media.bin"
+    payload.write_bytes(b"x" * 123)
+
+    egress.record_telegram_download(payload, label="save_download")
+    egress.record_telegram_download(b"abcde", label="download")
+
+    bucket = egress.snapshot()["categories"][egress.TELEGRAM_DOWNLOAD]
+    assert bucket["save_download"]["exact_inbound_bytes"] == 123
+    assert bucket["save_download"]["inbound_operation_count"] == 1
+    assert bucket["save_download"]["exact_payload_bytes"] == 0
+    assert bucket["download"]["exact_inbound_bytes"] == 5
+
+
+def test_a_missing_download_is_unmeasured_not_zero(monkeypatch):
+    _enable(monkeypatch)
+
+    egress.record_telegram_download(
+        "/definitely/not/a/file", label="download", failed=1
+    )
+
+    bucket = egress.snapshot()["categories"][egress.TELEGRAM_DOWNLOAD]["download"]
+    assert bucket["exact_inbound_bytes"] == 0
+    assert bucket["unmeasured_inbound_operations"] == 1
+    assert bucket["incomplete_inbound_streams"] == 1
+    assert bucket["failed_operation_count"] == 1
+
+
+def test_a_repeated_download_is_a_new_operation(monkeypatch):
+    _enable(monkeypatch)
+
+    egress.record_telegram_download(b"12345", label="download")
+    egress.record_telegram_download(b"12345", label="download")
+
+    bucket = egress.snapshot()["categories"][egress.TELEGRAM_DOWNLOAD]["download"]
+    assert bucket["exact_inbound_bytes"] == 10
+    assert bucket["inbound_operation_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_response_body_is_counted_as_inbound_not_outbound(monkeypatch):
+    _enable(monkeypatch)
+
+    def handler(request):
+        return httpx.Response(200, content=b"y" * 500_000)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        **egress.async_client_kwargs("ai_provider", "gemini"),
+    ) as client:
+        await client.post("https://provider.test/generate", json={"a": 1})
+
+    bucket = egress.snapshot()["categories"]["ai_provider"]["gemini"]
+    assert bucket["exact_payload_bytes"] == 8
+    assert bucket["exact_inbound_bytes"] == 500_000
+    assert bucket["inbound_operation_count"] == 1
+    assert bucket["incomplete_inbound_streams"] == 0
+
+
+class _ChunkedAsyncStream(httpx.AsyncByteStream):
+    async def __aiter__(self):
+        yield b"abc"
+        yield b"def"
+
+
+class _StreamingTransport(httpx.AsyncBaseTransport):
+    async def handle_async_request(self, request):
+        return httpx.Response(200, stream=_ChunkedAsyncStream())
+
+
+@pytest.mark.asyncio
+async def test_a_consumed_stream_is_measured_without_being_buffered(monkeypatch):
+    _enable(monkeypatch)
+
+    async with httpx.AsyncClient(
+        transport=_StreamingTransport(),
+        **egress.async_client_kwargs("ai_provider", "openai"),
+    ) as client:
+        async with client.stream("GET", "https://provider.test/stream") as response:
+            body = b"".join([chunk async for chunk in response.aiter_bytes()])
+
+    bucket = egress.snapshot()["categories"]["ai_provider"]["openai"]
+    assert body == b"abcdef"
+    assert bucket["exact_inbound_bytes"] == 6
+    assert bucket["incomplete_inbound_streams"] == 0
+
+
+@pytest.mark.asyncio
+async def test_an_early_closed_stream_records_only_consumed_bytes(monkeypatch):
+    _enable(monkeypatch)
+
+    async with httpx.AsyncClient(
+        transport=_StreamingTransport(),
+        **egress.async_client_kwargs("ai_provider", "openai"),
+    ) as client:
+        async with client.stream("GET", "https://provider.test/stream") as response:
+            iterator = response.aiter_bytes()
+            assert await iterator.__anext__() == b"abc"
+
+    bucket = egress.snapshot()["categories"]["ai_provider"]["openai"]
+    assert bucket["exact_inbound_bytes"] == 3
+    assert bucket["incomplete_inbound_streams"] == 1
+
+
+def test_month_totals_survive_a_window_flush(monkeypatch):
+    _enable(monkeypatch)
+
+    egress.record_exact("telegram_self_upload", 10, label="deep_save")
+    assert egress.flush() is True
+
+    snapshot = egress.snapshot()
+    assert snapshot["totals"]["exact_payload_bytes"] == 0
+    assert snapshot["month_totals"]["exact_payload_bytes"] == 10
+    assert snapshot["month"] == egress._month_period
+
+
+def test_idle_heartbeat_emits_one_bounded_status(monkeypatch, caplog):
+    _enable(monkeypatch)
+    caplog.set_level(logging.INFO, logger=egress.__name__)
+    egress._last_status = time.monotonic() - (egress.STATUS_INTERVAL_SECONDS + 1)
+
+    assert egress.heartbeat_tick() is True
+    assert egress.heartbeat_tick() is False
+
+    lines = [r.getMessage() for r in caplog.records if "[RENDER_EGRESS]" in r.getMessage()]
+    assert len(lines) == 1
+    assert "status=enabled_no_activity" in lines[0]
+    assert "scope=process" in lines[0]
+
+
+def test_heartbeat_flushes_activity_with_the_policy_snapshot(monkeypatch, caplog):
+    _enable(monkeypatch)
+    caplog.set_level(logging.INFO, logger=egress.__name__)
+    egress.record_exact("ai_provider", 42, label="openai")
+    egress._last_flush = time.monotonic() - (egress.FLUSH_INTERVAL_SECONDS + 1)
+
+    assert egress.heartbeat_tick({"tier": 50, "trusted": True}) is True
+
+    text = caplog.text
+    assert "category=ai_provider" in text
+    assert "policy_tier=50" in text
+    assert "policy_trusted=true" in text
+
+
+def test_startup_and_shutdown_logs_are_sanitized(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger=egress.__name__)
+
+    egress.log_startup()
+    assert "startup enabled=false status=disabled" in caplog.text
+
+    _enable(monkeypatch)
+    egress.log_startup()
+    assert "startup enabled=true status=recording" in caplog.text
+
+    egress.record_exact("render_api", 3, label="render")
+    assert egress.shutdown() is True
+    assert "shutdown flushed=true" in caplog.text
+
+
+def test_snapshot_distinguishes_the_measurement_states(monkeypatch):
+    _enable(monkeypatch)
+    assert egress.snapshot()["status"] == "enabled_no_activity"
+
+    egress.record_exact("telegram_download", 5, label="download")
+    assert egress.snapshot()["status"] == "recording"
+
+    egress.reset()
+    _enable(monkeypatch)
+    egress.record_unmeasured("telegram_download", label="download")
+    assert egress.snapshot()["status"] == "measurement_incomplete"
+
+    egress.reset()
+    _enable(monkeypatch)
+    egress.record_measurement_failure()
+    assert egress.snapshot()["status"] == "measurement_failure"
+
+
+def test_flush_reports_month_reconciliation_without_claiming_a_cause(
+    monkeypatch, caplog
+):
+    _enable(monkeypatch)
+    caplog.set_level(logging.INFO, logger=egress.__name__)
+    egress.record_exact("telegram_self_upload", 100, label="deep_save")
+
+    assert egress.flush({
+        "render_monthly_bytes": 250,
+        "governor_monthly_bytes": 80,
+        "policy_floor_bytes": 0,
+        "tier": 0,
+        "trusted": True,
+        "render_partial": False,
+    }) is True
+
+    text = caplog.text
+    assert "render_monthly_bytes=250" in text
+    assert "governor_monthly_bytes=80" in text
+    assert "month_exact_payload_bytes=100" in text
+    assert "unattributed_difference_bytes=150" in text
+    assert "policy_tier=0" in text
+    assert "policy_trusted=true" in text
+    assert "render_partial=false" in text
