@@ -602,3 +602,104 @@ clean; `git diff --check` clean.
 * Traffic that is inherent to the product — Telegram session traffic, governed
   saves, owner-initiated AI chats, the SPA/static assets and `/health` — is not
   switchable in an emergency panel and was left alone.
+
+---
+
+# Part 4 — Idle Render bandwidth attribution (this delivery, 2026-12-02)
+
+## 1. Status of the root cause
+
+No single root cause is declared. The source and the quoted counters confirm
+that application payload cannot equal Render's metric, and they identify the
+per-message `list_event_tasks` request as the only unconditional Supabase
+request on the incoming-message path. Whether that query (and/or Telegram
+update traffic) is the request-rate driver cannot be proven from the old
+counters; Part 4 of `INVESTIGATION.md` records the evidence and the exact
+next measurement.
+
+## 2. Implemented instrumentation (no new scheduler/client/loop)
+
+`backend/observability/egress_attribution.py`
+
+* `operation_label(name)` — a thread-local, fixed-vocabulary call-site label
+  (`task_event_query`, `scheduler_wake`, `scheduler_recovery`,
+  `task_repository`, `dashboard_reads`; anything else becomes `other`).
+  `_target` uses it only when no per-request override exists.
+* `record_telegram_message(out, is_private, is_group, is_channel)` and
+  `record_telegram_update(constructor)` — bounded counters keyed only by
+  direction/chat class and a sanitized constructor name. `_bump_update`
+  caps the key set at `MAX_UPDATE_KEYS` and aggregates the rest to `other`.
+* `record_http_method(method)` — GET/POST/PATCH/PUT/DELETE/HEAD/OTHER.
+* Five-minute flush (`_emit_locked`) now emits one line per update/method key
+  plus `update_count`, `http_requests`, `month_update_count` and
+  `month_http_requests` in the totals line. The flush condition includes
+  update/method activity, so Telegram carriage is visible even without
+  payload bytes; `reset`, idle status and `snapshot` carry the same counters.
+  No line contains a chat/user/message id, message text, a URL, a header or a
+  payload.
+
+`backend/db/client.py`
+
+* `run_sync_db(..., egress_label="")` and
+  `_timed_db_call(fn, args, kwargs, label="")` set the call-site label in
+  the worker thread around the synchronous request; no second client or thread
+  pool is added.
+
+`backend/ai/database/task_repository.py`
+
+* `SupabaseTaskRepository._run`/`_run_checked` accept a bounded `label` and
+  pass it through `run_sync_db`; the unconditional event-task query is
+  labelled `task_event_query`, the scheduler's due/retry/hint reads
+  `scheduler_wake`, recovery `scheduler_recovery`, and the remaining
+  repository calls `task_repository`.
+
+`backend/bot/router.py`
+
+* one additional existing-client `NewMessage` hook counts direction/chat class
+  via `record_telegram_message`; the existing `Raw` hook also counts the
+  sanitized raw update constructor via `record_telegram_update`. Neither
+  reads the message body, media, sender or chat id.
+
+No behavior was changed to improve the graph: the per-message query and all
+transfers still run exactly as before. The only additions are offline,
+bounded counters on existing boundaries.
+
+## 3. Tests and verification
+
+* `tests/test_egress_attribution.py`: new tests for message direction/chat
+  counts, bounded update constructors (an unknown or URL-like value becomes
+  `other` and cannot leak into keys), flush+reset of update activity,
+  thread-local call-site labels, unknown labels, the per-request override
+  precedence, HTTP method counts, and the `run_sync_db` label pass-through.
+* `tests/test_task_request_optimizations.py`: the event-task query carries
+  `task_event_query` even when no event task exists.
+* Focused suites pass; `compileall` and `git diff --check` are clean.
+* Full suite: **8,224 passed, 27 skipped, 6 failed**. All six failures are
+  the same pre-existing ones recorded in Parts 1–3 (migration-inventory docs,
+  DB setup order, private-message DB counts, Render diagnostic, task
+  scheduler and the time-dependent outbound month-rollover test); this change
+  adds no failure. A live Telegram/Supabase request was not made.
+
+## 4. Remaining limitations
+
+* Measurement remains opt-in (`RENDER_EGRESS_ATTRIBUTION=1`). When it is
+  off, no counter is produced and the next measurement cannot be read.
+* Application payload and HTTP body lengths are measured; HTTP headers, TLS,
+  TCP, DNS and retransmissions are not, so no exact wire-level attribution
+  is claimed.
+* Supabase requests without an explicit label still read `postgrest`; the
+  dashboard and any unknown caller therefore remain distinguishable only as
+  that generic label until they are labelled.
+* FastAPI/health/SPA response bytes and Telegram updates (beyond the new
+  counts and the opt-in framed-MTProto transport counters) are unmeasured.
+* The former Appearance image endpoint is removed, so it contributes no
+  request or response bytes; it is not re-instrumented.
+
+## 5. Exact next action
+
+Deploy with the flag enabled, wait for at least two five-minute windows, and
+compare `update=new_message_in_*`/`update=Update*` with
+`label=task_event_query`/`operation_count`, `method=GET` vs writes and the
+transport byte counters, as Part 4 §5 of `INVESTIGATION.md` specifies. Do not
+change or remove the query, and do not claim a bandwidth reduction, until that
+measurement exists.

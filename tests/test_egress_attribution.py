@@ -72,6 +72,129 @@ def test_exactly_one_enables_measurement(monkeypatch):
     assert egress.async_client_kwargs("ai_provider", "openai")
 
 
+# ── Telegram update and HTTP method counters ───────────────────────────────
+
+
+def test_telegram_messages_are_counted_by_direction_and_chat_class(monkeypatch):
+    _enable(monkeypatch)
+
+    egress.record_telegram_message(out=False, is_channel=True)
+    egress.record_telegram_message(out=False, is_group=True)
+    egress.record_telegram_message(out=False, is_private=True)
+    egress.record_telegram_message(out=True, is_private=True)
+
+    updates = egress.snapshot()["updates"]
+    assert updates == {
+        "new_message_in_channel": 1,
+        "new_message_in_group": 1,
+        "new_message_in_private": 1,
+        "new_message_out_private": 1,
+    }
+
+
+def test_telegram_update_constructors_are_bounded_and_sanitized(monkeypatch):
+    _enable(monkeypatch)
+
+    egress.record_telegram_update("UpdateNewChannelMessage")
+    egress.record_telegram_update("UpdatesCombined")
+    egress.record_telegram_update("https://t.me/c/1?secret=42")
+
+    updates = egress.snapshot()["updates"]
+    assert updates["UpdateNewChannelMessage"] == 1
+    assert updates["UpdatesCombined"] == 1
+    assert updates["other"] == 1
+    assert "secret" not in "".join(updates)
+
+    for index in range(egress.MAX_UPDATE_KEYS + 10):
+        egress.record_telegram_update(f"UpdateSynthetic{index}")
+    assert len(egress.snapshot()["updates"]) <= egress.MAX_UPDATE_KEYS
+
+
+def test_update_activity_is_flushed_and_reset(monkeypatch, caplog):
+    _enable(monkeypatch)
+    caplog.set_level(logging.INFO, logger=egress.__name__)
+
+    egress.record_telegram_message(out=False, is_channel=True)
+    egress._last_flush = time.monotonic() - (egress.FLUSH_INTERVAL_SECONDS + 1)
+    egress.record_telegram_update("UpdateNewChannelMessage")
+
+    lines = [
+        row.getMessage() for row in caplog.records
+        if "[RENDER_EGRESS]" in row.getMessage()
+    ]
+    assert any("update=new_message_in_channel count=1" in line for line in lines)
+    assert any("update=UpdateNewChannelMessage count=1" in line for line in lines)
+    assert any("update_count=2" in line for line in lines)
+    assert egress.snapshot()["updates"] == {}
+
+
+def test_operation_label_attributes_the_current_thread_only(monkeypatch):
+    _enable(monkeypatch)
+    request = httpx.Request("GET", "https://project.supabase.co/rest/v1/ai_tasks")
+
+    with egress.operation_label("task_event_query"):
+        assert egress._target(request, "supabase_rest", "postgrest") == (
+            "supabase_rest", "task_event_query",
+        )
+
+    assert egress._target(request, "supabase_rest", "postgrest") == (
+        "supabase_rest", "postgrest",
+    )
+
+
+def test_unknown_operation_label_is_other_and_request_override_still_wins(monkeypatch):
+    _enable(monkeypatch)
+    request = httpx.Request(
+        "GET",
+        "https://project.supabase.co/rest/v1/ai_tasks",
+        extensions={
+            egress._REQUEST_EXTENSION: {
+                "category": "supabase_rest", "label": "dashboard_reads",
+            }
+        },
+    )
+
+    with egress.operation_label("https://t.me/c/1?secret=42"):
+        assert egress._target(request, "supabase_rest", "postgrest") == (
+            "supabase_rest", "dashboard_reads",
+        )
+
+
+@pytest.mark.asyncio
+async def test_run_sync_db_applies_the_call_site_label(monkeypatch):
+    _enable(monkeypatch)
+    seen: dict = {}
+
+    def _fake_timed(fn, args, kwargs, label=""):
+        seen["label"] = label
+        return fn(*args, **kwargs)
+
+    from backend.db import client as db_client
+
+    monkeypatch.setattr(db_client, "_timed_db_call", _fake_timed)
+    assert await db_client.run_sync_db(
+        lambda: "ok", egress_label="scheduler_wake"
+    ) == "ok"
+    assert seen["label"] == "scheduler_wake"
+
+
+def test_http_methods_are_counted_by_method(monkeypatch):
+    _enable(monkeypatch)
+
+    egress._on_request(
+        httpx.Request("GET", "https://project.supabase.co/rest/v1/ai_tasks"),
+        "supabase_rest", "postgrest",
+    )
+    egress._on_request(
+        httpx.Request("PATCH", "https://project.supabase.co/rest/v1/ai_tasks"),
+        "supabase_rest", "postgrest",
+    )
+
+    totals = egress.snapshot()
+    assert totals["http_methods"] == {"GET": 1, "PATCH": 1}
+    assert totals["totals"]["operation_count"] == 2
+
+
 # ── aggregation, flush interval, reset ──────────────────────────────────────
 
 

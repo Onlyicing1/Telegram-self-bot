@@ -67,6 +67,21 @@ def register_runtime_hooks(client) -> None:
         except Exception:
             pass
 
+    @client.on(events.NewMessage())
+    async def _runtime_message_count(event):
+        """Bounded direction/chat-class count for one new message (no ids)."""
+        try:
+            from backend.observability import egress_attribution as egress
+
+            egress.record_telegram_message(
+                out=getattr(event, "out", None) is True,
+                is_private=getattr(event, "is_private", None) is True,
+                is_group=getattr(event, "is_group", None) is True,
+                is_channel=getattr(event, "is_channel", None) is True,
+            )
+        except Exception:
+            pass
+
     @client.on(events.MessageEdited())
     async def _runtime_edit_hook(event):
         from backend.health import set_last_telethon_event, set_last_event_dispatch
@@ -81,6 +96,12 @@ def register_runtime_hooks(client) -> None:
         from backend.health import set_last_telethon_event
         try:
             set_last_telethon_event()
+        except Exception:
+            pass
+        try:
+            from backend.observability import egress_attribution as egress
+
+            egress.record_telegram_update(type(event).__name__)
         except Exception:
             pass
 

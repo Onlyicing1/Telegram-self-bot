@@ -1176,18 +1176,19 @@ class SupabaseTaskRepository(TaskRepository):
             raise
         except Exception:
             return
-    async def _run(self, fn):
+    async def _run(self, fn, label=""):
         # Synchronous Supabase work goes through the DB layer's single bounded
         # pool: a fresh worker per call let task persistence and the audit paths
         # together occupy an unbounded share of the loop's shared default
         # executor and hold one socket per concurrent call on the one shared
-        # client.
+        # client.  ``label`` is the bounded call-site name so the five-minute
+        # summary can attribute the request without a second client.
         from backend.db.client import run_sync_db
         if self._in_local_resource_cooldown():
             raise LocalResourceCooldown()
-        try:return await run_sync_db(fn,timeout=self._timeout)
+        try:return await run_sync_db(fn,timeout=self._timeout,egress_label=label)
         except asyncio.CancelledError:raise
-    async def _run_checked(self, fn, timeout=None):
+    async def _run_checked(self, fn, timeout=None, label=""):
         """Like ``_run`` but propagates failures.
 
         ``_run`` swallows every failure (returning None); a durable delete
@@ -1197,7 +1198,9 @@ class SupabaseTaskRepository(TaskRepository):
         from backend.db.client import run_sync_db
         if self._in_local_resource_cooldown():
             raise LocalResourceCooldown()
-        return await run_sync_db(fn,timeout=timeout or self._timeout)
+        return await run_sync_db(
+            fn, timeout=timeout or self._timeout, egress_label=label
+        )
     def _task_payload(self, owner_id, data):
         payload={**data,"owner_id":owner_id};_validate_task_input(payload);return {k:_serialize(v) for k,v in payload.items() if k not in {"id","created_at","updated_at","terminal_at","version"}}
     def _occurrence_payload(self, owner_id, data):
@@ -1255,12 +1258,12 @@ class SupabaseTaskRepository(TaskRepository):
         except Exception as exc:self._degrade("Supabase task list failed; using fallback: %s",exc);return await self._fallback.list_tasks(owner_id)
     async def list_due_tasks(self, owner_id, now, limit=10):
         try:
-            result=await self._run(lambda:self._client.table("ai_tasks").select("*").eq("owner_id",owner_id).eq("status","active").lte("next_run_at",_serialize(now)).order("next_run_at").order("id").limit(limit).execute());self._mark_supabase_ok();return [_task_from_row(row) for row in (getattr(result,"data",None) or [])]
+            result=await self._run(lambda:self._client.table("ai_tasks").select("*").eq("owner_id",owner_id).eq("status","active").lte("next_run_at",_serialize(now)).order("next_run_at").order("id").limit(limit).execute(),label="scheduler_wake");self._mark_supabase_ok();return [_task_from_row(row) for row in (getattr(result,"data",None) or [])]
         except Exception as exc:self._degrade("Supabase due task query failed; using fallback: %s",exc);return await self._fallback.list_due_tasks(owner_id,now,limit)
     async def next_run_hint(self, owner_id):
         """Earliest future boundary (advisory). Never degrades the store."""
         try:
-            result=await self._run(lambda:self._client.table("ai_tasks").select("next_run_at").eq("owner_id",owner_id).eq("status","active").order("next_run_at").limit(1).execute())
+            result=await self._run(lambda:self._client.table("ai_tasks").select("next_run_at").eq("owner_id",owner_id).eq("status","active").order("next_run_at").limit(1).execute(),label="scheduler_wake")
         except asyncio.CancelledError:raise
         except Exception:return None
         rows=getattr(result,"data",None) or []
@@ -1279,7 +1282,7 @@ class SupabaseTaskRepository(TaskRepository):
             return await self._fallback.discard_unstarted_occurrences(owner_id,task_id,reference)
     async def list_event_tasks(self, owner_id, limit=10):
         try:
-            result=await self._run(lambda:self._client.table("ai_tasks").select("*").eq("owner_id",owner_id).eq("status","active").eq("schedule_type","event").order("id").limit(limit).execute());self._mark_supabase_ok();return [_task_from_row(row) for row in (getattr(result,"data",None) or [])]
+            result=await self._run(lambda:self._client.table("ai_tasks").select("*").eq("owner_id",owner_id).eq("status","active").eq("schedule_type","event").order("id").limit(limit).execute(),label="task_event_query");self._mark_supabase_ok();return [_task_from_row(row) for row in (getattr(result,"data",None) or [])]
         except Exception as exc:self._degrade("Supabase event task query failed; using fallback: %s",exc);return await self._fallback.list_event_tasks(owner_id,limit)
     async def update_task(self, owner_id, task_id, expected_version, updates):
         current=await self.get_task(owner_id,task_id)
@@ -1423,7 +1426,7 @@ class SupabaseTaskRepository(TaskRepository):
             )
     async def list_recoverable_occurrences(self, owner_id, limit=100):
         try:
-            result=await self._run(lambda:self._client.table("ai_task_occurrences").select("*").eq("owner_id",owner_id).in_("status",["claimed","running","interrupted"]).order("updated_at").limit(limit).execute());self._mark_supabase_ok();return [_occurrence_from_row(row) for row in (getattr(result,"data",None) or [])]
+            result=await self._run(lambda:self._client.table("ai_task_occurrences").select("*").eq("owner_id",owner_id).in_("status",["claimed","running","interrupted"]).order("updated_at").limit(limit).execute(),label="scheduler_recovery");self._mark_supabase_ok();return [_occurrence_from_row(row) for row in (getattr(result,"data",None) or [])]
         except Exception as exc:
             self._degrade("Supabase recovery query failed; using fallback: %s",exc)
             return await self._fallback_for(
@@ -1433,7 +1436,7 @@ class SupabaseTaskRepository(TaskRepository):
             )
     async def list_due_retry_occurrences(self, owner_id, now, limit=10):
         try:
-            result=await self._run(lambda:self._client.table("ai_task_occurrences").select("*").eq("owner_id",owner_id).eq("status","retry_pending").lte("retry_at",_serialize(now)).order("retry_at").limit(limit).execute());self._mark_supabase_ok();return [_occurrence_from_row(row) for row in (getattr(result,"data",None) or [])]
+            result=await self._run(lambda:self._client.table("ai_task_occurrences").select("*").eq("owner_id",owner_id).eq("status","retry_pending").lte("retry_at",_serialize(now)).order("retry_at").limit(limit).execute(),label="scheduler_wake");self._mark_supabase_ok();return [_occurrence_from_row(row) for row in (getattr(result,"data",None) or [])]
         except Exception as exc:
             self._degrade("Supabase retry query failed; using fallback: %s",exc)
             return await self._fallback_for(

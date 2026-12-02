@@ -697,3 +697,160 @@ identify or explain the reported ~500 MB. Because the controls are OFF by
 default after this change, the first measurement window after a deploy will
 show a *different* traffic shape than the historical window, so a comparison
 must account for that.
+
+---
+
+# Part 4 — Idle Render bandwidth investigation (2026-12-02, PARTIAL)
+
+Read-only source investigation plus bounded instrumentation. No live Render,
+Telegram or Supabase request was made from this session, and no production
+setting was changed.
+
+## 1. What is confirmed
+
+### 1.1 The Supabase counter semantics
+
+`backend/db/transport.py` builds the one PostgREST session with
+`egress.sync_client_kwargs("supabase_rest", "postgrest")`. Those hooks are the
+only place a Supabase request is recorded:
+
+* `_on_request` runs once per HTTP request that httpx emits and calls
+  `record_exact(category, body_length, operations=1)`. `operation_count`
+  therefore counts **HTTP requests**, not response-body reads, not a
+  table/row, and not a retry. httpx performs no automatic retry here.
+* `_on_response` records the consumed response bytes through
+  `record_inbound`, i.e. `inbound_operation_count`/`exact_inbound_bytes`, and
+  `mark_failed` for HTTP >= 400. Inbound bytes are never added to outbound.
+* The request body is `Content-Length` (0 for a body-less GET, `None` =
+  unmeasured for a chunked body). Headers, TLS, TCP, DNS and Retransmits are
+  **not** measured.
+
+Focused tests already pin this: one request = one operation, a 500 KB response
+is not outbound, and a streamed body is reported unmeasured.
+
+### 1.2 The one unconditional per-message Supabase request
+
+`backend/bot/router.py` registers `backend/bot/handlers/task_events.py` on
+`events.NewMessage()`. For every new message the handler:
+
+1. runs `private_message.enforce_incoming`, whose strict private-user
+   identity prefilter performs **no I/O** for channels, groups and outgoing
+   messages (`backend/bot/handlers/private_message.py`);
+2. offers the message to `TaskAnswerResolver`, which reads the repository
+   **only when the event is an owner reply** to a known question
+   (`reply_to_message_id` is a positive int);
+3. always offers it to `TaskEventDispatcher.handle_event`, which calls
+   `repository.list_event_tasks(owner_id, 20)` **before** checking whether
+   any event task exists (`backend/ai/task_event_dispatcher.py:164`).
+
+The query is one PostgREST request:
+`ai_tasks select * where owner_id and status='active' and
+schedule_type='event' order id limit 20` (`task_repository.py:1280`).
+
+The other NewMessage handlers do not add a per-message Supabase request:
+
+* `anti_edit_delete` loads its configuration once (a failed load is gated by a
+  5-second retry floor) and its `enabled` default is **False**; only enabled
+  private chats are archived (`anti_edit_delete_service.py`);
+* `ghost_seen_v2`, `history`, `evidence` and `todo` register no
+  `NewMessage` handler; `misc`/`ai_unified`/reactions/emoji replacement
+  handle outgoing messages only.
+
+### 1.3 The scheduler and the background loops are too slow to explain 1,327–2,469 requests / 5 min
+
+`TaskScheduler.run_once` performs at most three small reads per wake
+(`list_due_retry_occurrences`, `list_due_tasks`, `next_run_hint`) and the
+wake sleeps up to `WAKE_INTERVAL_SECONDS = 60`; the normal rate is therefore
+~3 requests/minute (15 per 5-minute window), not thousands. The Render policy
+read is cached for 300 s and the sources diagnostic runs every 6 h. The
+60-second `ASYNC_TASK_DUMP` is stdout logging only — it makes no Supabase or
+Telegram request.
+
+### 1.4 Application payload cannot equal Render's metric
+
+The quoted five-minute windows carry 5.0–7.1 KB outbound and 13.1–17.0 KB
+inbound application payload across 1,327–2,469 requests. That is roughly
+1.4–2 MB/day of payload, while Render reports 7–41 MB/hour. The two numbers
+are not the same measurement and the payload sum is not expected to match
+Render's NAT metric.
+
+The missing part is per-request HTTP/TLS/TCP framing. At 4.4–8.2 requests/s,
+even ~0.9–2 KB of request+response headers/TLS/TCP per request is 14–59
+MB/hour. **Request rate, not body size, is therefore the dominant factor**;
+this arithmetic is confirmed, but which requests carry it is not yet attributable
+from the old counters.
+
+## 2. High-confidence suspects and remaining uncertainty
+
+1. **The per-message `list_event_tasks` query.** It is the only unconditional
+   Supabase request on the incoming-message path, and it runs even when no event
+   task exists. Its rate equals the incoming `NewMessage` rate. If the owner's
+   account is in many channels/groups, 4.4–8.2 messages/s is possible; the
+   old logs do not measure that rate, so this is high confidence, not proof.
+2. **Telegram MTProto updates** (channel posts, edits, reads, presence) are a
+   second unmeasured traffic class. Framed MTProto bytes are counted only when
+   `RENDER_EGRESS_ATTRIBUTION=1` and only for the transport wrapper; the
+   quoted Supabase counters say nothing about Telegram bytes.
+3. **HTTP/1.1 framing overhead of the small requests.** The payload counters
+   exclude headers/TLS/TCP; at this request rate that overhead can exceed the
+   bodies by an order of magnitude.
+4. **Residual:** a second Supabase caller (e.g. a browser dashboard read), a
+   retry/teardown path, or a helper-client transport. Before this change
+   every Supabase request carried the same `postgrest` label, so the source
+   could not be separated.
+
+## 3. Instrumentation gaps found
+
+* Supabase operations had **one label** (`postgrest`) for every call site, so
+  the existing counters could not say whether the volume was the task event
+  query, a scheduler poll, or a dashboard read.
+* No Telegram update counts by constructor/type and no new-message count.
+* No HTTP method count, so body-less GETs and writes could not be separated.
+* No application measurement of HTTP headers/TLS/TCP; the MTProto transport
+  wrapper measures framed MTProto payload only, never TCP/TLS.
+* FastAPI response bytes (`/health`, `/api/*`, SPA/static) are not measured at
+  all. The former Appearance image route was removed by `d2343bf`, so it now
+  contributes zero bytes and zero requests; its historical Storage objects
+  still require owner cleanup (see the previous delivery report).
+* The task dump every 60 s is logging volume, not network egress; it must not
+  be added to Render's metric.
+
+## 4. Instrumentation implemented (next measurement)
+
+`backend/observability/egress_attribution.py` now adds, inside the existing
+five-minute flush and behind the same `RENDER_EGRESS_ATTRIBUTION=1` flag:
+
+* per-request **call-site labels** for the one shared Supabase client, set on
+  the worker thread (`task_event_query`, `scheduler_wake`,
+  `scheduler_recovery`, `task_repository`); unknown labels become `other`;
+* HTTP **method counts** (GET/POST/PATCH/PUT/DELETE/HEAD/OTHER), which separate
+  body-less reads from writes;
+* Telegram **NewMessage counts** by direction and chat class (private / group /
+  channel / other) and raw **update constructor counts** (sanitized, bounded);
+* one aggregated line per update/method key plus totals, at most every 5
+  minutes, with no message content, ids, URLs, headers or payloads.
+
+No second scheduler, executor, client, update loop or transport was added.
+
+## 5. Exact next measurement after deployment
+
+Observe one or more five-minute windows with the flag enabled:
+
+1. Compare `update=new_message_in_*` with
+   `category=supabase_rest label=task_event_query operation_count`. A ratio
+   near 1 proves the per-message query is the request-rate driver; far fewer
+   task-event requests than messages means another caller is responsible.
+2. Read `method=GET` vs `POST/PATCH` and `operation_count` vs
+   `http_requests`: GET-dominant windows confirm body-less reads are the
+   volume; writes point at occurrence/claim persistence instead.
+3. Compare `update=Update*` counts with `NewMessage` counts: a large gap is
+   update traffic that never reaches the task event query and is therefore
+   only visible in Render's wire metric.
+4. Compare `telegram_self_transport`/`telegram_helper_transport` bytes with
+   the Render metric before attributing the remainder to HTTP framing.
+5. Only after that evidence, decide whether to stop querying for every message
+   (e.g. skip when no event task exists) and re-measure. Do not claim a
+   bandwidth reduction before the second observation window.
+
+Part 3's "Appearance image renditions" row is superseded by the image
+feature removal (`d2343bf`): the route and Storage access no longer exist.

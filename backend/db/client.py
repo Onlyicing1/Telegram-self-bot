@@ -185,15 +185,22 @@ def seconds_since_transport_teardown() -> float | None:
     return elapsed if elapsed >= 0 else 0.0
 
 
-def _timed_db_call(fn, args, kwargs):
+def _timed_db_call(fn, args, kwargs, label: str = ""):
     """Run one synchronous Supabase call and tag its in-flight duration.
 
     Measured INSIDE the worker so executor queueing is excluded: the value is
-    the time the transport itself spent before failing.
+    the time the transport itself spent before failing.  ``label`` is the
+    bounded call-site name (never a URL or query) attributed to the request
+    through the same thread.
     """
     started = time.monotonic()
     try:
-        return fn(*args, **kwargs)
+        from contextlib import nullcontext
+        from backend.observability import egress_attribution as egress
+
+        scope = egress.operation_label(label) if label else nullcontext()
+        with scope:
+            return fn(*args, **kwargs)
     except BaseException as exc:
         try:
             setattr(exc, _DB_INFLIGHT_ATTR, time.monotonic() - started)
@@ -220,7 +227,7 @@ def db_inflight_seconds(exc) -> float | None:
     return None
 
 
-async def run_sync_db(fn, *args, timeout=_DB_TIMEOUT, **kwargs):
+async def run_sync_db(fn, *args, timeout=_DB_TIMEOUT, egress_label="", **kwargs):
     """The ONE bounded dispatch for synchronous Supabase HTTP work.
 
     ``asyncio.to_thread`` draws a fresh worker from the event loop's shared
@@ -236,7 +243,7 @@ async def run_sync_db(fn, *args, timeout=_DB_TIMEOUT, **kwargs):
     op_name = getattr(fn, "__name__", "db_unknown")
     loop = asyncio.get_running_loop()
     coro = loop.run_in_executor(
-        _get_db_executor(), _timed_db_call, fn, args, kwargs
+        _get_db_executor(), _timed_db_call, fn, args, kwargs, egress_label
     )
     started = time.monotonic()
     try:
