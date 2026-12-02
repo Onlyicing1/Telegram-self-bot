@@ -53,11 +53,8 @@ Architecture:
 | appearance_header_title | str     | ""      | bounded text ("" = default header) |
 | appearance_header_body  | str     | ""      | bounded text ("" = default header) |
 | appearance_page_overrides | jsonb | {}      | page id → {title?, body?}, each bounded |
-| appearance_preview_enabled | bool  | false   | must be boolean         |
-| appearance_preview_image_key | str | ""      | bounded Storage object key ("" = none) |
 """
 import logging
-import re
 from typing import Any, Callable
 
 from backend.helper.font_style import FONT_KEYS
@@ -93,15 +90,12 @@ _DEFAULTS: dict[str, Any] = {
     "appearance_header_title": "",
     "appearance_header_body": "",
     "appearance_page_overrides": {},
-    "appearance_preview_enabled": False,
-    "appearance_preview_image_key": "",
 }
 
 #: Appearance text is owner-supplied, so it is bounded here (the service layer
 #: applies the tighter per-field limits). 1024 characters is far more than a
 #: Glass UI panel title or description can usefully show.
 _APPEARANCE_TEXT_LIMIT = 1024
-_STORAGE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9/_.-]*$")
 
 _cache: dict[str, Any] = {}
 _loaded: bool = False
@@ -162,14 +156,6 @@ def _validate_page_overrides(value: Any) -> bool:
     return True
 
 
-def _validate_storage_key(value: Any) -> bool:
-    """A Storage object key (never a URL): empty, or a bounded safe path."""
-    if not isinstance(value, str) or len(value) > 256 or "\x00" in value:
-        return False
-    return value == "" or bool(_STORAGE_KEY_RE.match(value))
-
-
-
 _VALIDATORS: dict[str, ValidatorFn] = {
     "auto_close_enabled": _validate_bool,
     "auto_close_delay": _validate_int_range(5, 3600),
@@ -190,8 +176,6 @@ _VALIDATORS: dict[str, ValidatorFn] = {
     "appearance_header_title": _validate_appearance_text,
     "appearance_header_body": _validate_appearance_text,
     "appearance_page_overrides": _validate_page_overrides,
-    "appearance_preview_enabled": _validate_bool,
-    "appearance_preview_image_key": _validate_storage_key,
 }
 
 
@@ -597,22 +581,3 @@ def appearance_page_overrides() -> dict[str, dict[str, str]]:
 
 def set_appearance_page_overrides(value: dict[str, dict[str, str]]) -> bool:
     return set_setting_strict("appearance_page_overrides", value)
-
-
-def appearance_preview_enabled() -> bool:
-    _ensure_loaded()
-    return bool(_cache.get("appearance_preview_enabled", False))
-
-
-def set_appearance_preview_enabled(enabled: bool) -> bool:
-    return set_setting_strict("appearance_preview_enabled", bool(enabled))
-
-
-def appearance_preview_image_key() -> str:
-    _ensure_loaded()
-    value = _cache.get("appearance_preview_image_key", "")
-    return value if isinstance(value, str) else ""
-
-
-def set_appearance_preview_image_key(key: str) -> bool:
-    return set_setting_strict("appearance_preview_image_key", key)

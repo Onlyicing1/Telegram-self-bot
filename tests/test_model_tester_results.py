@@ -1,12 +1,12 @@
-"""Model Tester results: bounded media caption + complete paginated access.
+"""Model Tester results: bounded body + complete paginated access.
 
-The Test Modules panel message can be a PHOTO (Appearance preview), so the
-composed title+body is a Telegram media caption (1024 chars). A large snapshot
-used to print every usable model in the body, and Telegram rejected the edit
-with "caption is too long". These tests pin BOTH halves of the fix:
+The Test Modules panel is a TEXT message, so its body must stay bounded while
+every usable model stays reachable through the adaptive, paginated buttons. A
+large snapshot used to print every usable model in the body, which broke the
+edit. These tests pin BOTH halves:
 
   - the body is a bounded summary (no model listing, no unbounded provider
-    names), validated with the existing caption capability helper, and
+    names), and
   - every usable (provider, model) pair stays reachable exactly once through
     the adaptive, paginated model buttons, with its exact callback data.
 
@@ -25,7 +25,6 @@ from backend.bot.handlers import ai as ai_module
 from backend.bot.handlers import ai_test_progress
 from backend.db import client as db_client
 from backend.helper import symbols as sym
-from backend.services import appearance_service
 
 _PICK = "action:ai_pick_model:"
 _PAGE = "action:ai_test_page:"
@@ -177,21 +176,17 @@ def store(monkeypatch):
 # ── 1 + 2. the body is bounded and still carries the summary ────────────────
 
 
-def test_large_results_body_composes_within_the_media_caption_limit():
+def test_large_results_body_stays_within_the_text_message_limit():
     payload = _payload()
     active = ai_module._usable_results(payload["results"])[0]
 
     for page, (body, _buttons) in enumerate(_all_pages(payload)):
-        composed = appearance_service._compose_rendered("Test Modules", body)
-        assert appearance_service.fits_as_caption("Test Modules", body), f"page {page}"
-        assert len(composed) <= appearance_service.MAX_CAPTION_CHARS
-        # Safe margin, not just under the edge.
-        assert len(composed) <= appearance_service.MAX_CAPTION_CHARS - 100
+        assert len(body) <= 4096, f"page {page}"
 
     body, _ = ai_module._render_test_results(
         payload, current=(active["provider"], active["model"])
     )
-    assert len(body) < appearance_service.MAX_CAPTION_CHARS
+    assert len(body) < 4096
 
 
 def test_compact_body_keeps_counts_current_pair_usable_total_and_snapshot():
@@ -265,9 +260,7 @@ def test_long_identifiers_keep_the_body_bounded():
         payload, current=(long_provider, _LONG_MODEL)
     )
 
-    composed = appearance_service._compose_rendered("Test Modules", body)
-    assert appearance_service.fits_as_caption("Test Modules", body)
-    assert len(composed) <= appearance_service.MAX_CAPTION_CHARS - 100
+    assert len(body) <= 4096 - 100
     labels = _labels(buttons)
     assert labels and all(len(label) <= 64 for label in labels)
     # Telegram's 64-byte callback budget is applied by the existing helper;
@@ -322,7 +315,7 @@ async def test_paging_is_presentation_only_and_never_starts_a_diagnostic():
     assert title == "Test Modules"
     assert ai_module._last_test_payload is payload
     assert [dict(r) for r in payload["results"]] == before
-    assert appearance_service.fits_as_caption("Test Modules", body)
+    assert len(body) <= 4096
     assert any(d.startswith(f"{_PAGE}2") for d in _flatten(buttons))
 
 
@@ -350,7 +343,7 @@ async def test_opening_a_saved_snapshot_renders_the_bounded_body(store):
     assert title == "Test Modules"
     assert "Usable Models: 61" in body
     assert "Cached snapshot" in body
-    assert appearance_service.fits_as_caption(title, body)
+    assert len(body) <= 4096
     assert len([d for d in _flatten(buttons) if d.startswith(_PICK)]) <= 18
 
 
@@ -379,8 +372,7 @@ async def test_streaming_completion_uses_the_same_bounded_renderer():
 
     assert mock_edit.await_count == 1
     text, buttons = mock_edit.await_args.args[1], mock_edit.await_args.args[2]
-    assert len(text) <= appearance_service.MAX_CAPTION_CHARS
-    assert appearance_service.caption_for(text)
+    assert len(text) <= 4096
     assert "Usable Models: 61" in text
     with patch.object(ai_module, "_runtime_pair", return_value=("groq", "model-00")):
         assert ai_module._render_test_results(payload)[0] == text

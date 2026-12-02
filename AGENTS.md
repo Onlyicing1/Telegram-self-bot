@@ -255,24 +255,16 @@ layer — an execution interface, never just a text response.
   Anti-Edit / Anti-Delete keeps its existing private-chat capture scope.
 - **Settings / General**, **Context Panel**, **Health Dashboard**.
 - **Appearance** — the owner's personalization, kept out of Settings: a
-  shared static header, per-main-page title/body overrides for exactly the
-  top-level pages, and an optional preview image with its own switch. Values
-  are five `panel_settings` columns owned by `settings_service`
-  (`appearance_*`) and composed centrally by
+  shared static header and per-main-page title/body overrides for exactly the
+  top-level pages. Values are three `panel_settings` columns owned by
+  `settings_service` (`appearance_*`) and composed centrally by
   `backend/services/appearance_service.py` at the panel render boundary, so
-  dynamic results, pickers and confirmations are never rewritten. The preview
-  is delivered as the panel message's OWN PHOTO with the page text as its
-  caption: the initial inline result is rebuilt as a photo result
-  (`InputBotInlineResult` type `photo`, `InputWebDocument` content) whose URL is
-  the versioned `/appearance/image/<version>?fmt=jpeg` rendition of the selected
-  object, so no URL ever appears in the message and Telegram renders no web-page
-  card. Only a durable Storage object key is stored, never bytes or a signed
-  URL. A panel message is either media-with-caption or text; because Telegram
-  cannot convert one into the other (or exchange a photo without uploading it),
-  enabling, disabling or switching the selected image REPLACES the panel message
-  through `PanelLifecycleManager.replace_panel` (create first, delete the old
-  message after). The Helper Bot is the only editor of this panel. See §31.3
-  part 15 of `DATABASE_ARCHITECTURE.md` and `IMPLEMENTATION_REPORT.md`.
+  dynamic results, pickers and confirmations are never rewritten. Panels are
+  text-and-buttons only: no image, photo result, uploaded media, Storage
+  object, URL or web-page card is ever part of a panel, and there is no
+  image endpoint or preview route. The Helper Bot is the only editor of this
+  panel. See §31.3 part 15 of `DATABASE_ARCHITECTURE.md` and
+  `IMPLEMENTATION_REPORT.md`.
 
 Actions (`action:*`), panels (`panel:*`), and inputs (`input:*`) are registered
 through `backend/helper` registries and dispatched by `panels._callback_router`.
