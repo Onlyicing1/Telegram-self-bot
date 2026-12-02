@@ -753,6 +753,20 @@ React app; the dashboard reads through the backend API).
 
 Docs (`/docs`, `/redoc`) are disabled.
 
+**Optional-traffic controls** (`backend/services/optional_traffic_service.py`)
+gate optional outbound work and default to OFF: the panel's Render metric read,
+the Render bandwidth-sources diagnostic (also needs
+`RENDER_BANDWIDTH_SOURCES_DIAGNOSTIC=1`), dashboard data reads (`/api/saves`,
+`/api/bio`, `/api/logs` then return a bounded `disabled` payload without a
+DB read) and provider catalog requests (`/api/ai/models*`,
+`/api/ai/test-models` then return 503). State is one durable `bot_settings`
+JSON document (`optional_traffic_controls`), loaded at startup and written
+through on toggle; a missing/unreadable document fails closed to OFF. Essential
+traffic is never gated: Telegram sessions, keepalive, heartbeat, failsafe,
+RuntimeSupervisor, the dispatcher, the governor ledger/hard limits, the
+`egress_emergency` admission layer and the governor's own Render policy read
+(gating it would fail admission closed and block every governed upload).
+
 ---
 
 ## 13. Coding Rules

@@ -45,7 +45,7 @@ from backend.diagnostics import record_event
 from backend.helper import symbols as sym
 from backend.observability import egress_attribution as egress
 from backend.runtime import save_trace
-from backend.services import settings_service
+from backend.services import egress_emergency, settings_service
 
 logger = logging.getLogger(__name__)
 
@@ -1666,6 +1666,18 @@ async def _deep_save_one(
                     saved=False,
                 )
 
+            # The declared size can be absent or dishonest; refuse an oversized
+            # upload from the REAL bytes before Telegram receives any of them.
+            try:
+                egress_emergency.check_transfer_size(actual_size, label="deep_save")
+            except egress_emergency.EgressEmergencyDenied as exc:
+                if trace is not None:
+                    trace.returned("deep_save", "_deep_save_one", save_trace.OUTCOME_REFUSED)
+                return SaveOutcome(
+                    f"{sym.STATE_FAILED} Deep Save refused: {exc.owner_message}",
+                    saved=False,
+                )
+
             await _emit_progress(
                 progress,
                 SaveProgressEvent(
@@ -1960,6 +1972,10 @@ async def _deep_save_album(
                     index, total_items,
                     f"is {member_size / (1024 * 1024):.1f} MB — over the {limit_mb} MB limit",
                 )
+            try:
+                egress_emergency.check_transfer_size(member_size, label="album_member")
+            except egress_emergency.EgressEmergencyDenied as exc:
+                return _album_failure(index, total_items, f"{exc.owner_message}")
 
             await _emit_progress(
                 progress,
@@ -2219,26 +2235,55 @@ async def execute_save(
 
         trace.branch("save", "album_vs_single", "single" if len(members) <= 1 else "album",
                      members=len(members))
-        if len(members) <= 1:
-            return await _deep_save_one(
-                client, owner_id, reply_msg, tz_str,
-                metadata=metadata, progress=progress, item_index=1, item_count=1,
-                trace=trace,
-            )
 
-        outcome = await _deep_save_album(
-            client, owner_id, members, tz_str,
-            metadata=metadata, progress=progress, trace=trace,
-        )
-        logger.info(
-            "[SAVE] album finished: %d files, %s",
-            len(members), "saved" if outcome.saved else "not saved",
-        )
-        trace.returned(
-            "save", "execute_save",
-            save_trace.OUTCOME_OK if outcome.saved else save_trace.OUTCOME_REFUSED,
-        )
-        return outcome
+        # Admission is decided BEFORE any download. The declared size is the
+        # best information available here; a size Telegram did not declare is
+        # checked again from the real downloaded bytes below.
+        admission = None
+        media_members = [m for m in members if getattr(m, "media", None) is not None]
+        if media_members:
+            estimated_bytes = 0
+            for member in media_members:
+                try:
+                    estimated_bytes += int(_extract_source_media(member, "")[1] or 0)
+                except Exception:  # noqa: BLE001 — an unknown size stays unknown
+                    pass
+            try:
+                admission = await egress_emergency.admit_transfer(
+                    estimated_bytes,
+                    label="album" if len(members) > 1 else "deep_save",
+                )
+            except egress_emergency.EgressEmergencyDenied as exc:
+                trace.returned("save", "execute_save", save_trace.OUTCOME_REFUSED)
+                return SaveOutcome(
+                    f"{sym.STATE_FAILED} Nothing was saved: {exc.owner_message}",
+                    saved=False,
+                )
+
+        try:
+            if len(members) <= 1:
+                return await _deep_save_one(
+                    client, owner_id, reply_msg, tz_str,
+                    metadata=metadata, progress=progress, item_index=1, item_count=1,
+                    trace=trace,
+                )
+
+            outcome = await _deep_save_album(
+                client, owner_id, members, tz_str,
+                metadata=metadata, progress=progress, trace=trace,
+            )
+            logger.info(
+                "[SAVE] album finished: %d files, %s",
+                len(members), "saved" if outcome.saved else "not saved",
+            )
+            trace.returned(
+                "save", "execute_save",
+                save_trace.OUTCOME_OK if outcome.saved else save_trace.OUTCOME_REFUSED,
+            )
+            return outcome
+        finally:
+            if admission is not None:
+                admission.release()
 
 
 async def _fetch_linked_message(client, target: LinkTarget, trace: "save_trace.SaveTrace | None" = None):

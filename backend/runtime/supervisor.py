@@ -190,6 +190,16 @@ class RuntimeSupervisor:
             pass
 
         settings_service.load_all()
+
+        # Optional outbound-traffic controls: one durable read at startup. A
+        # missing or unreadable document resolves to OFF, never to enabled.
+        try:
+            from backend.services import optional_traffic_service
+
+            await optional_traffic_service.refresh()
+        except Exception:  # noqa: BLE001 — fail closed, never block startup
+            pass
+
         await self._provision_media_engines()
 
         self._transition(RuntimeState.CONNECTING)

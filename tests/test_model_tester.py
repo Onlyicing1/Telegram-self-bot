@@ -162,7 +162,9 @@ async def test_single_model_unknown_error_no_http():
     assert res["status"] == "UNKNOWN_ERROR"
 
 
-def test_api_ai_test_models_endpoint():
+def test_api_ai_test_models_endpoint(monkeypatch):
+    # Endpoint machinery: treat the optional provider-catalog control as ON.
+    monkeypatch.setattr("backend.web.app._optional_off", lambda key: False)
     client = TestClient(app)
     response = client.post("/api/ai/test-models")
     assert response.status_code == 200
@@ -667,7 +669,8 @@ def test_api_ai_set_provider_endpoint():
     assert resp2.status_code == 400
 
 
-def test_api_ai_models_all_endpoint():
+def test_api_ai_models_all_endpoint(monkeypatch):
+    monkeypatch.setattr("backend.web.app._optional_off", lambda key: False)
     from backend.ai.discovery import ProviderStatus
     from backend.ai.model_discovery import ModelInfo
 
