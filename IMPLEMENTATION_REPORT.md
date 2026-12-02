@@ -13,6 +13,92 @@ with transport doubles; it is not a production measurement.
 
 ---
 
+## Event-task negative cache — follow-up (2026-12-02)
+
+**Status:** IMPLEMENTED · TESTED OFFLINE · NOT LIVE VERIFIED.
+
+### Root cause
+
+`backend/bot/handlers/task_events.py` registers `events.NewMessage()` without a
+directional filter and, after the private-message gate and the answer resolver,
+always calls `TaskEventDispatcher.handle_event`. The dispatcher called
+`repository.list_event_tasks(owner_id, 20)` before knowing whether any
+event-triggered task existed, so every incoming Telegram message issued one
+PostgREST request (`task_event_query`) that usually returned zero rows.
+
+### Implementation (one file)
+
+`backend/ai/database/task_repository.py`, `SupabaseTaskRepository` only:
+
+- `list_event_tasks` consults an owner-scoped negative entry before querying.
+  The entry is stored only after a durable query returned zero rows, never for
+  a non-empty answer and never for a fallback/memory result.
+- Entry: monotonic deadline (30 s TTL), maximum 32 owners; expired entries are
+  pruned and the oldest evicted, so arbitrary owner ids cannot grow it.
+- The entry is not consulted while `fallback_active` or inside the existing
+  local-resource cooldown, so degradation and outage classification are
+  unchanged and a failure never creates an entry.
+- Write-through invalidation on every successful `create_task` (durable and
+  fallback), every successful `update_task` (definition, schedule type, status,
+  pause/resume; `transition_task` delegates here), and a real `delete_task`
+  removal. Not-found/stale CAS results and validation failures do not
+  invalidate.
+- A generation counter captured at query start is re-checked before storing an
+  empty result; any intervening invalidation discards the stale fill.
+
+No schema, scheduler, event registration, trigger matcher, coordinator,
+executor, notification or answer path changed.
+
+### Request counts (transport doubles)
+
+| Scenario | Before | After |
+|---|---|---|
+| 6 messages, no active event task | 6 | **1** |
+| Message inside the 30 s window | 1 | **0** |
+| First message after expiry | 1 | **1** |
+| ≥1 active event task | 1 | **1** (negative-only; rows never cached) |
+| Immediately after create/resume/schedule change/delete | 1 | **1** (invalidated) |
+| Inside local-resource cooldown | 0 durable attempts | **0** (unchanged) |
+| Genuine store failure | 1 attempt per event | **1 per event** (unchanged) |
+
+These are request counts, not bytes; no bandwidth reduction is claimed or
+measured.
+
+### Tests
+
+New `tests/test_task_event_negative_cache.py` (13 tests) asserts the
+`task_event_query` call-site label count on the real repository with the
+existing memory fallback: repeated empty events, expiry, non-empty never
+cached, creation/pause/resume/schedule-change/deletion visibility, failed
+validation and stale CAS not invalidating, concurrent fill vs creation
+discarded, owner isolation, 32-owner bound, and uncached genuine failures.
+`tests/test_external_call_efficiency.py` keeps its dispatcher contract (one
+repository call per event, never per task) and its table now records the
+negative window.
+
+Focused: 60 passed (`negative cache`, `fallback cooldown`,
+`external call efficiency`, `request optimizations`); all task/todo/event files:
+**1081 passed, 1 failed** (the scheduler test below).
+Full suite: **8247 passed, 27 skipped, 6 failed**. All six failures reproduce
+unchanged on the untouched baseline commit `73fd17a` in a detached worktree:
+`test_database_architecture_doc.py::test_every_migration_file_is_classified_in_the_audit_section`,
+`test_database_setup_order.py::test_the_audited_order_is_recorded_in_the_audit_table`,
+`test_outbound_bandwidth_policy.py::test_utc_month_rollover_ignores_the_previous_month_floor`,
+`test_private_message_db_security.py::test_the_documented_counts_match_the_repository`,
+`test_render_bandwidth_sources_diagnostic.py::test_maybe_run_is_bounded_to_six_hours`,
+`test_task_scheduler.py::test_recovered_interrupted_occurrence_is_picked_up_by_run_once`.
+
+### Not verified
+
+No live Supabase, Telegram, Render or provider request was made; no byte
+saving, PostgREST latency or Render metric was measured. The 30 s TTL is a
+bounded engineering choice. Cross-process/cross-replica writes are not
+invalidated by this process (single-process bot; bounded by the TTL), and an
+outage beginning inside a valid window is first observed at the next post-TTL
+query. Detail: `INVESTIGATION.md` §6 and `ROADMAP.md`.
+
+---
+
 ## 1. Outcome
 
 One successful single-action occurrence on the Supabase repository drops from

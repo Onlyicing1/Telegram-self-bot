@@ -938,6 +938,13 @@ The query is one PostgREST request:
 `ai_tasks select * where owner_id and status='active' and
 schedule_type='event' order id limit 20` (`task_repository.py:1280`).
 
+**Since 2026-12-02 this request is issued at most once per bounded window per
+owner.** `SupabaseTaskRepository.list_event_tasks` caches a CONFIRMED HEALTHY
+empty answer for 30 s (monotonic deadline), so a quiet account's message burst
+costs one request instead of one per message. A non-empty answer is never
+cached. See §6 for the design, invalidation coverage, measurements and the
+remaining race.
+
 The other NewMessage handlers do not add a per-message Supabase request:
 
 * `anti_edit_delete` loads its configuration once (a failed load is gated by a
@@ -1045,3 +1052,126 @@ Observe one or more five-minute windows with the flag enabled:
 
 Part 3's "Appearance image renditions" row is superseded by the image
 feature removal (`d2343bf`): the route and Storage access no longer exist.
+
+
+## 6. Negative event-task cache (implemented 2026-12-02, tested offline)
+
+### 6.1 Verified call path, before and after
+
+Before (every Telegram `NewMessage`):
+
+```
+task_events handler
+  → private-message policy (no I/O for groups/outgoing)
+  → TaskAnswerResolver (reads only for an owner reply to a known question)
+  → TaskEventDispatcher.handle_event
+      → repository.list_event_tasks(owner_id, 20)
+          → PostgREST ai_tasks select ... status='active' schedule_type='event'
+      → parse/match only if rows were returned
+```
+
+After, the same path, with the repository answering from an owner-scoped
+negative entry when one is valid:
+
+```
+… same handler → dispatcher
+      → repository.list_event_tasks
+          ├─ healthy + unexpired empty entry for THIS owner → [] (0 requests)
+          └─ otherwise → the same PostgREST query
+                           └─ empty result → store the entry
+                           └─ non-empty result → never stored
+```
+
+Nothing above the repository changed: event registration
+(`events.NewMessage()` with no directional filter), the private-message gate,
+the answer resolver, trigger matching, occurrence creation/idempotency,
+`TaskExecutionCoordinator`, `ToolExecutor` and notification behavior are
+untouched.
+
+### 6.2 Design
+
+- **Negative only.** Only a durable query that returned zero active event
+  tasks is stored. A non-empty answer is never cached, so there is no positive
+  snapshot and no second task authority; Supabase remains the only source of
+  truth.
+- **Owner-scoped.** The map key is `owner_id`; a hit for one owner is never
+  visible to another. The map is bounded to 32 owners (expired entries are
+  pruned first, then the oldest entry is evicted), so arbitrary owner ids
+  cannot grow it indefinitely.
+- **Bounded TTL on a monotonic clock.** 30 s (`time.monotonic()`); no wall
+  clock, no scheduler, no background refresh.
+- **Health-gated.** The entry is not consulted while the repository is
+  `fallback_active` or inside the existing local-resource cooldown. A genuine
+  store failure therefore never reads as a cached healthy empty; the failure
+  is attempted, classified and logged exactly as before, and a failed read
+  never creates an entry. A fallback/memory answer is never stored.
+- **Write-through invalidation.** Every successful mutation that can change the
+  active event-task set removes the owner's entry before the caller continues:
+  - `create_task` (durable success and degraded/fallback success);
+  - `update_task` (the single path for label/definition edits, schedule-type
+    changes, status transitions, pause/resume/complete/fail/expire —
+    `transition_task` and the management service delegate to it);
+  - `delete_task` (only a real row removal; not-found/stale CAS writes
+    nothing and does not invalidate).
+  A failed mutation (validation error, failed CAS, failed delete) leaves the
+  entry intact.
+- **In-flight safety.** A generation counter is captured when the query starts
+  and re-checked before the empty result is stored. Every invalidation bumps
+  it, so an empty result that raced a successful mutation is discarded instead
+  of overwriting the newer state.
+
+### 6.3 Request counts (transport-double measurements, not live)
+
+| Scenario | Before | After |
+|---|---|---|
+| 6 messages, no active event task | 6 | **1** |
+| Message inside the 30 s window | 1 | **0** |
+| First message after expiry | 1 | **1** |
+| Message with ≥1 active event task | 1 | **1** (negative-only cache never stores rows) |
+| Immediately after create / resume / schedule change / delete | 1 | **1** (entry invalidated) |
+| Inside local-resource cooldown | **0** durable attempts | **0** (unchanged) |
+| Genuine store failure | 1 attempt per event | **1 per event** (unchanged; never cached) |
+
+These are repository request counts, not bytes. No bandwidth saving is claimed
+or measured; framed HTTP/TLS/TCP overhead is outside this cache.
+
+### 6.4 Tests
+
+`tests/test_task_event_negative_cache.py` (14 tests) drives the real
+`SupabaseTaskRepository` with the existing in-memory fallback and a transport
+double, asserting the `task_event_query` call-site label count (not dispatcher
+invocations):
+
+- one request for repeated empty events; expiry re-queries; non-empty results
+  are never stored;
+- creation, pause→resume, event↔non-event schedule changes and deletion are
+  visible on the next event; failed validation and a stale CAS do not
+  invalidate;
+- concurrent empty fill vs. creation discards the stale empty;
+- owners do not share entries; the map stays at ≤32 owners;
+- genuine failures are never cached and keep being attempted; the existing
+  cooldown suite (`tests/test_task_fallback_cooldown.py`) is unchanged and
+  passes.
+
+`tests/test_external_call_efficiency.py` was updated: its dispatcher contract
+(one repository call per event, never per task) is unchanged, and its table now
+states the repository may answer inside the 30 s window without a request.
+
+### 6.5 Remaining race and limitations
+
+- **Cross-process/cross-replica writes are invisible to the cache.** This bot
+  is a single process, and every in-process mutation invalidates
+  synchronously. A task created by another process (or a direct database
+  write) is not seen until the 30 s TTL expires.
+- **Creation window.** Between the durable insert committing and
+  `_invalidate_event_tasks` running there is no `await`, but a concurrent
+  event task cannot observe a stale entry in that interval in a single event
+  loop; the generation check also discards an empty read that started before
+  the mutation.
+- **Outage detection is deferred, not hidden.** While an entry is valid no
+  request is made, so a store outage beginning inside the window is first
+  observed on the next post-TTL query. The entry is never served once the
+  repository knows it is degraded, and no failure is reclassified.
+- **Unverified live.** No Supabase/Render/Telegram measurement was performed;
+  the TTL value (30 s) is a bounded engineering choice, not a production-tuned
+  number, and actual byte savings were not measured.

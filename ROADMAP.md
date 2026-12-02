@@ -260,12 +260,12 @@ fallback). Full suite at delivery: 8,249 passed, 27 skipped, the same 5
 pre-existing failures.
 
 Remaining verified request-count candidates, **unimplemented and subordinate to
-B1–B5**: a negative event-task cache with write-through invalidation; the
-missing `ai_task_occurrences` indexes; collapsing the read-before-CAS in
-`claim_occurrence`/`transition_occurrence`; replacing the per-wake
-`next_run_hint` request; the redundant task read inside `create_occurrence`; a
-positive event-task snapshot cache; Anti-Edit capture-read elimination; and
-retention for terminal occurrences. Wake/poll cadence is deliberately NOT a
+B1–B5**: the missing `ai_task_occurrences` indexes; collapsing the
+read-before-CAS in `claim_occurrence`/`transition_occurrence`; replacing the
+per-wake `next_run_hint` request; the redundant task read inside
+`create_occurrence`; a positive event-task snapshot cache; Anti-Edit
+capture-read elimination; and retention for terminal occurrences. The negative
+event-task cache left this list on 2026-12-02 (see below). Wake/poll cadence is deliberately NOT a
 candidate here: it is user/owner-facing behavior and any change would require a
 separate explicit owner decision.
 
@@ -295,6 +295,27 @@ second executor was introduced. Detail: `INVESTIGATION.md` §2–§7 and
 `IMPLEMENTATION_REPORT.md` Part 1. Full suite: 8,234 passed, 27 skipped, the
 same 6 pre-existing failures.
 
+### Event-task negative cache (2026-12-02)
+
+**Status:** **IMPLEMENTED · TESTED OFFLINE · NOT LIVE VERIFIED.** This is the
+request-count candidate that was listed above as unimplemented.
+
+A confirmed healthy empty `ai_tasks` event-task result is now cached per owner
+for a bounded 30 s monotonic TTL inside `SupabaseTaskRepository.list_event_tasks`.
+The cache is negative-only (a non-empty answer is never stored), owner-scoped
+and bounded to 32 owners; it is not consulted while the repository is degraded
+or in the local-resource cooldown, and fallback/memory answers are never
+stored. Creation, every `update_task` mutation (definition/schedule-type/status
+including pause/resume) and a real `delete_task` invalidate it write-through; a
+failed mutation does not. A generation counter discards an empty in-flight read
+that raced a successful mutation.
+
+Transport-double counts: 6 messages with no event task were 6 requests, now 1;
+0 requests for a message inside the window; 1 after expiry; one per event while
+an event task exists (unchanged); one immediately after a mutation
+(invalidation); cooldown behavior and genuine-failure attempts are unchanged.
+No byte or bandwidth saving was measured, and the migration/runtime were not
+deployed. Detail: `INVESTIGATION.md` §6 and `IMPLEMENTATION_REPORT.md`.
 
 ## Current delivery: G4-A / F1 — Single-source evidence foundation
 

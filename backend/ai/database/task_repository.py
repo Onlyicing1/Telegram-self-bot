@@ -196,6 +196,18 @@ def _drifted_optional_audit_field(exc, outgoing: dict) -> str | None:
 # no retry loop, no second client, no global behaviour change.
 _LOCAL_RESOURCE_COOLDOWN_SECONDS = 5.0
 
+# A CONFIRMED HEALTHY durable empty answer is cached per owner for a short,
+# bounded window so a quiet account does not issue one PostgREST request per
+# incoming Telegram message. This is a NEGATIVE-only cache: a non-empty answer
+# is never stored, so it can never become a second task authority. Every
+# successful mutation that can change the active event-task set invalidates it
+# write-through, and an in-flight empty read is discarded when a mutation
+# intervened. Only durable empty reads are cached — a fallback/memory answer
+# never is, and the cache is not consulted while the store is degraded or in
+# the local-resource cooldown.
+_EVENT_EMPTY_CACHE_TTL_SECONDS = 30.0
+_EVENT_EMPTY_CACHE_MAX_OWNERS = 32
+
 
 class LocalResourceCooldown(RuntimeError):
     """Internal: the durable path is skipped inside one bounded cooldown window.
@@ -996,6 +1008,10 @@ class SupabaseTaskRepository(TaskRepository):
         # degraded in-memory store so a memory task can never reuse a durable
         # id (nor restart its numbering at 1 while durable tasks exist).
         self._max_durable_task_id=0
+        # Owner-scoped negative event-task cache: monotonic deadline per owner
+        # and a generation counter that cancels an in-flight empty fill.
+        self._event_empty_until={}
+        self._event_cache_generation=0
     @property
     def fallback_active(self) -> bool:
         """True when the most recent Supabase operation degraded to memory.
@@ -1031,6 +1047,27 @@ class SupabaseTaskRepository(TaskRepository):
     def _in_local_resource_cooldown(self) -> bool:
         """True while the bounded post-local-failure window is still open."""
         return time.monotonic() < self._local_resource_until
+    def _event_tasks_negatively_cached(self, owner_id: int) -> bool:
+        """True only for a healthy, unexpired negative entry for THIS owner."""
+        if self._fallback_active or self._in_local_resource_cooldown():
+            return False
+        deadline = self._event_empty_until.get(int(owner_id))
+        return deadline is not None and time.monotonic() < deadline
+    def _invalidate_event_tasks(self, owner_id: int) -> None:
+        """Drop the negative entry and disqualify any in-flight empty fill."""
+        self._event_cache_generation += 1
+        self._event_empty_until.pop(int(owner_id), None)
+    def _remember_empty_event_tasks(self, owner_id: int, generation: int) -> None:
+        """Store a durable empty answer only if no mutation intervened."""
+        if generation != self._event_cache_generation:
+            return
+        now = time.monotonic()
+        if len(self._event_empty_until) >= _EVENT_EMPTY_CACHE_MAX_OWNERS:
+            for key in [k for k, deadline in self._event_empty_until.items() if deadline <= now]:
+                self._event_empty_until.pop(key, None)
+            while len(self._event_empty_until) >= _EVENT_EMPTY_CACHE_MAX_OWNERS:
+                self._event_empty_until.pop(next(iter(self._event_empty_until)), None)
+        self._event_empty_until[int(owner_id)] = now + _EVENT_EMPTY_CACHE_TTL_SECONDS
     def _mark_fallback(self, exc=None) -> None:
         """Enter the degraded state with a TRUTHFUL reason.
 
@@ -1251,6 +1288,7 @@ class SupabaseTaskRepository(TaskRepository):
             self._mark_supabase_ok()
             record = _task_from_row(row[0] if isinstance(row,list) else row)
             self._observe_durable_task(record)
+            self._invalidate_event_tasks(owner_id)
             logger.info("TASK_PERSIST_CREATE_SUCCESS repository=%s task_id=%s", type(self).__name__, record.id)
             return record
         except (ValueError,TypeError):raise
@@ -1274,6 +1312,7 @@ class SupabaseTaskRepository(TaskRepository):
             # terminal trace report the true final backend and fallback usage.
             record.fallback_backend = type(self._fallback).__name__
             record.fallback_reason = self._fallback_reason
+            self._invalidate_event_tasks(owner_id)
             return record
     async def get_task(self, owner_id, task_id):
         try:
@@ -1318,8 +1357,18 @@ class SupabaseTaskRepository(TaskRepository):
             self._degrade("Supabase unstarted occurrence discard failed; using fallback: %s",exc)
             return await self._fallback.discard_unstarted_occurrences(owner_id,task_id,reference)
     async def list_event_tasks(self, owner_id, limit=10):
+        owner_id=int(owner_id)
+        if self._event_tasks_negatively_cached(owner_id):
+            return []
+        generation=self._event_cache_generation
         try:
-            result=await self._run(lambda:self._client.table("ai_tasks").select("*").eq("owner_id",owner_id).eq("status","active").eq("schedule_type","event").order("id").limit(limit).execute(),label="task_event_query");self._mark_supabase_ok();return [_task_from_row(row) for row in (getattr(result,"data",None) or [])]
+            result=await self._run(lambda:self._client.table("ai_tasks").select("*").eq("owner_id",owner_id).eq("status","active").eq("schedule_type","event").order("id").limit(limit).execute(),label="task_event_query");self._mark_supabase_ok()
+            tasks=[_task_from_row(row) for row in (getattr(result,"data",None) or [])]
+            if tasks:
+                self._event_empty_until.pop(owner_id,None)
+            else:
+                self._remember_empty_event_tasks(owner_id,generation)
+            return tasks
         except Exception as exc:self._degrade("Supabase event task query failed; using fallback: %s",exc);return await self._fallback.list_event_tasks(owner_id,limit)
     async def update_task(self, owner_id, task_id, expected_version, updates):
         current=await self.get_task(owner_id,task_id)
@@ -1328,7 +1377,9 @@ class SupabaseTaskRepository(TaskRepository):
         merged=current.as_dict();merged.update(updates);merged["owner_id"]=owner_id;_validate_task_input(merged);outgoing={k:_serialize(v) for k,v in updates.items() if k not in {"id","created_at","updated_at","terminal_at","version"}};outgoing["version"]=expected_version+1
         if updates.get("status") in _TERMINAL_TASK_STATUSES and current.terminal_at is None:outgoing["terminal_at"]=_now().isoformat()
         try:
-            result=await self._run(lambda:self._client.table("ai_tasks").update(outgoing).eq("id",task_id).eq("owner_id",owner_id).eq("version",expected_version).execute());row=getattr(result,"data",None);self._mark_supabase_ok();return _task_from_row(row[0] if isinstance(row,list) else row) if row else None
+            result=await self._run(lambda:self._client.table("ai_tasks").update(outgoing).eq("id",task_id).eq("owner_id",owner_id).eq("version",expected_version).execute());row=getattr(result,"data",None);self._mark_supabase_ok();updated=_task_from_row(row[0] if isinstance(row,list) else row) if row else None
+            if updated is not None:self._invalidate_event_tasks(owner_id)
+            return updated
         except (ValueError,TypeError):raise
         except Exception as exc:
             self._degrade("Supabase task update failed; using fallback: %s",exc)
@@ -1336,6 +1387,7 @@ class SupabaseTaskRepository(TaskRepository):
                 "update_task",
                 lambda: self._fallback.update_task(owner_id,task_id,expected_version,updates),
             )
+            if updated is not None:self._invalidate_event_tasks(owner_id)
             return self._annotate_fallback(updated)
     async def advance_next_run(self, owner_id, task_id, expected_version, next_run_at):
         """Advance ONLY the boundary: ONE CAS write, no pre-read.
@@ -1384,7 +1436,9 @@ class SupabaseTaskRepository(TaskRepository):
         except asyncio.CancelledError:raise
         except Exception as exc:
             self._degrade("Supabase task delete read failed; using fallback: %s",exc,align_ids=True)
-            return self._annotate_deletion(await self._fallback.delete_task(owner_id,task_id,expected_version))
+            result=await self._fallback.delete_task(owner_id,task_id,expected_version)
+            if result.deleted:self._invalidate_event_tasks(owner_id)
+            return self._annotate_deletion(result)
         if record is None:
             self._mark_supabase_ok()
             return TaskDeletionResult(DELETION_NOT_FOUND,task_id)
@@ -1397,9 +1451,12 @@ class SupabaseTaskRepository(TaskRepository):
         except asyncio.CancelledError:raise
         except Exception as exc:
             self._degrade("Supabase task delete failed; using fallback: %s",exc,align_ids=True)
-            return self._annotate_deletion(await self._fallback.delete_task(owner_id,task_id,expected_version))
+            result=await self._fallback.delete_task(owner_id,task_id,expected_version)
+            if result.deleted:self._invalidate_event_tasks(owner_id)
+            return self._annotate_deletion(result)
         rows=getattr(deleted,"data",None)
         self._mark_supabase_ok()
+        if rows:self._invalidate_event_tasks(owner_id)
         if not rows:
             # The row changed or disappeared between the CAS read and the
             # delete: no durable row removal can be claimed.
