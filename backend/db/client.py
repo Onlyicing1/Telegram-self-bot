@@ -196,8 +196,13 @@ def _timed_db_call(fn, args, kwargs, label: str = ""):
     started = time.monotonic()
     try:
         from contextlib import nullcontext
+
+        from backend.db import restriction
         from backend.observability import egress_attribution as egress
 
+        # A worker that was queued before a restriction was confirmed must not
+        # issue its request either. This is the last point before the socket.
+        restriction.raise_if_restricted()
         scope = egress.operation_label(label) if label else nullcontext()
         with scope:
             return fn(*args, **kwargs)
@@ -208,6 +213,14 @@ def _timed_db_call(fn, args, kwargs, label: str = ""):
             pass
         try:
             _note_transport_teardown(exc)
+        except Exception:
+            pass
+        try:
+            # Record the restriction HERE, in the worker, before the exception
+            # travels back to the event loop: an item already queued in the
+            # pool must see the breaker open when it starts, instead of running
+            # its own doomed request while the caller is still being woken.
+            restriction.observe_exception(exc)
         except Exception:
             pass
         raise
@@ -238,7 +251,13 @@ async def run_sync_db(fn, *args, timeout=_DB_TIMEOUT, egress_label="", **kwargs)
     reusable pool instead. Uses the centralized operation watchdog so a stuck
     operation emits structured OP_TIMEOUT diagnostics instead of dying silently.
     """
+    from backend.db import restriction
     from backend.runtime.operation_watchdog import guarded_await
+
+    # While the project is known to be restricted no request is dispatched at
+    # all — not even into the worker pool. The repository's existing degraded
+    # path still runs; only the doomed round trip is skipped.
+    restriction.raise_if_restricted()
 
     op_name = getattr(fn, "__name__", "db_unknown")
     loop = asyncio.get_running_loop()
@@ -247,7 +266,18 @@ async def run_sync_db(fn, *args, timeout=_DB_TIMEOUT, egress_label="", **kwargs)
     )
     started = time.monotonic()
     try:
-        return await guarded_await(coro, name=f"db:{op_name}", timeout=timeout)
+        result = await guarded_await(coro, name=f"db:{op_name}", timeout=timeout)
+    except asyncio.CancelledError:
+        raise
+    except BaseException as exc:
+        # Classify a provider restriction from the failure itself. The
+        # exception is re-raised unchanged, so every caller keeps its
+        # existing error/fallback behaviour.
+        restriction.observe_exception(exc)
+        raise
+    else:
+        restriction.note_success()
+        return result
     finally:
         # Attribute the round trip to the callback click currently being served,
         # when there is one. A no-op for every other caller (startup, tasks, AI

@@ -115,6 +115,10 @@ _ALLOWED_OCCURRENCE_TRANSITIONS = {
 # through the shared in-memory fallback.
 FALLBACK_REASON_UNAVAILABLE = "unavailable"
 FALLBACK_REASON_LOCAL_RESOURCE = "local_resource"
+# The provider refused the WHOLE project (egress quota exhausted). No request
+# can succeed until the owner's plan changes, so the shared breaker suppresses
+# them and the degraded reason says so instead of claiming a store outage.
+FALLBACK_REASON_RESTRICTED = "restricted"
 # errnos that mean THIS process/host could not acquire a resource (a blocking
 # ``connect()`` auto-binding an ephemeral port, an exhausted fd table, an
 # exhausted memory/route cache). They are transient local conditions and say
@@ -225,13 +229,16 @@ def _classify_degradation(exc) -> str:
     A cooldown-skipped call carries its classification on the exception, so a
     skipped operation is never reported as a Supabase outage.
     """
-    if getattr(exc, "reason", None) == FALLBACK_REASON_LOCAL_RESOURCE:
+    reason = getattr(exc, "reason", None)
+    if reason in (FALLBACK_REASON_LOCAL_RESOURCE, FALLBACK_REASON_RESTRICTED):
+        return reason
+    if _is_local_resource_failure(exc):
         return FALLBACK_REASON_LOCAL_RESOURCE
-    return (
-        FALLBACK_REASON_LOCAL_RESOURCE
-        if _is_local_resource_failure(exc)
-        else FALLBACK_REASON_UNAVAILABLE
-    )
+    from backend.db import restriction
+
+    if restriction.is_restriction(exc):
+        return FALLBACK_REASON_RESTRICTED
+    return FALLBACK_REASON_UNAVAILABLE
 
 
 # Bound on the exception-chain description logged once per episode. Six links
@@ -1072,20 +1079,21 @@ class SupabaseTaskRepository(TaskRepository):
         """Enter the degraded state with a TRUTHFUL reason.
 
         Every exception still degrades (resilience is unchanged); only the
-        REASON is classified, so a local resource error never becomes a
+        REASON is classified, so a provider-wide quota restriction is never
+        reported as a store outage and a local resource error never becomes a
         "Supabase unavailable" claim while a real store failure still does.
 
-        A local-resource failure additionally arms the bounded cooldown, and
-        its structured ``TASK_FALLBACK_CLASSIFIED`` diagnostic is emitted ONCE
-        per continuous episode — the per-operation warning at each call site
-        is deduplicated the same way by ``_degrade``.
+        A local-resource failure arms the bounded cooldown. A confirmed
+        project restriction needs neither: the shared breaker already
+        suppresses every request, so it is reported ONCE per episode instead of
+        once per incoming event. The ``TASK_FALLBACK_CLASSIFIED`` diagnostic
+        stays local-resource specific; the per-operation warning at each call
+        site is deduplicated the same way by ``_degrade``.
         """
-        local = _classify_degradation(exc) == FALLBACK_REASON_LOCAL_RESOURCE
+        reason = _classify_degradation(exc)
         self._fallback_active = True
-        self._fallback_reason = (
-            FALLBACK_REASON_LOCAL_RESOURCE if local else FALLBACK_REASON_UNAVAILABLE
-        )
-        if not local:
+        self._fallback_reason = reason
+        if reason == FALLBACK_REASON_UNAVAILABLE:
             # A store-level failure is not a local-resource episode: never let a
             # stale cooldown hide it, and never suppress its reporting.
             self._local_resource_until = 0.0
@@ -1095,6 +1103,12 @@ class SupabaseTaskRepository(TaskRepository):
             # A cooldown-SKIPPED call must not extend the window: otherwise a
             # continuous stream of events would keep pushing the deadline
             # forward and the durable path would never be retried.
+            return
+        if reason == FALLBACK_REASON_RESTRICTED:
+            # A project-wide restriction supersedes the short local-resource
+            # window, and the breaker already suppresses every request.
+            self._local_resource_until = 0.0
+            self._degraded_announced = True
             return
         self._local_resource_until = time.monotonic() + _LOCAL_RESOURCE_COOLDOWN_SECONDS
         if self._degraded_announced:
@@ -1137,13 +1151,14 @@ class SupabaseTaskRepository(TaskRepository):
         """Enter the degraded state and report it — at most once per episode.
 
         ``message`` keeps the call site's own wording and carries exactly one
-        ``%s`` for the exception. A sustained local-resource condition must not
-        emit a fresh warning pair for every caller (every incoming Telegram
-        event), so only the FIRST failure of an episode is logged; a genuine
-        store failure, and the first failure after recovery, are always logged.
+        ``%s`` for the exception. A sustained local-resource or restriction
+        episode must not emit a fresh warning pair for every caller (every
+        incoming Telegram event), so only the FIRST failure of such an episode
+        is logged; a genuine store failure, and the first failure after
+        recovery, are always logged.
         """
-        local = _classify_degradation(exc) == FALLBACK_REASON_LOCAL_RESOURCE
-        announce = (not local) or (not self._degraded_announced)
+        reason = _classify_degradation(exc)
+        announce = (reason == FALLBACK_REASON_UNAVAILABLE) or (not self._degraded_announced)
         if align_ids:
             self._degrade_to_fallback(exc)
         else:

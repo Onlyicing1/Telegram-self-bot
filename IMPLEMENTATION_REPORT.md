@@ -1,3 +1,140 @@
+# Implementation Report — LifeOS delivery log
+
+**Latest delivery:** Supabase egress-quota restriction breaker (2026-12-03).
+Earlier deliveries are preserved verbatim below.
+
+---
+
+# Supabase egress-quota restriction breaker (2026-12-03)
+
+**Base:** `origin/main` `7ad2476`
+**Status:** **IMPLEMENTED · TESTED OFFLINE (mock transport) · NOT LIVE VERIFIED ·
+NOT DEPLOYED.**
+
+No SQL was executed, no Supabase schema, row or setting was changed, no Render
+configuration or environment variable was touched, and no live Supabase,
+Telegram, Render or provider request was made from this workspace.
+
+## 1. Root cause
+
+After Supabase answered `exceed_egress_quota`, the application kept issuing one
+`ai_tasks` event-task query per incoming Telegram message: 58,423 attempts,
+58,298 failed, in 145 minutes (99.8% failure). The dispatcher queries before it
+knows whether any event task exists, and no failure state existed to stop it.
+
+## 2. Why the existing negative cache failed
+
+The cache only stores a **confirmed healthy empty** answer and is explicitly not
+consulted while the repository is degraded. The first refusal set
+`fallback_active = True`, and only a successful durable operation clears that
+flag — impossible while the project refuses everything. The local-resource
+cooldown that also suppresses retries is armed only for local OS errnos, never
+for a provider refusal. The cache was therefore empty and bypassed for the whole
+episode; the missing piece was a failure state, not a longer TTL. (Full source
+walk: `INVESTIGATION.md` Part 5 §5.3.)
+
+## 3. Implemented changes
+
+| File | Change |
+|---|---|
+| `backend/db/restriction.py` *(new)* | The one process-wide breaker: explicit marker detection, bounded window (60 s → 900 s cap), fail-fast admission, one recovery probe, bounded state, snapshot/reset for tests |
+| `backend/db/transport.py` | `HTTP1Session.send` admits/observes every PostgREST request — covers the `asyncio.to_thread` callers too |
+| `backend/db/client.py` | `run_sync_db` refuses before dispatch; `_timed_db_call` refuses a queued worker and records a restriction in the worker; a successful round trip clears the state |
+| `backend/ai/database/task_repository.py` | `FALLBACK_REASON_RESTRICTED`; `_classify_degradation` recognises the marker; one warning per episode; no local cooldown for a restriction |
+| `backend/ai/task_management_interface.py` | Truthful degraded note for a quota restriction (never "Supabase unavailable") |
+| `tests/test_supabase_quota_restriction.py` *(new, 17 tests)* | Detection, storm suppression, concurrency, shared boundaries, fallback, recovery, cache correctness, cooldown/probe semantics |
+| `tests/conftest.py` | Autouse reset of the process-global breaker between tests |
+
+Not changed: the event handler registration, the dispatcher, the trigger
+matcher, the scheduler and its cadence, occurrence creation/claim/CAS, the 30 s
+negative cache and its invalidation, the in-memory fallback semantics, the
+schema, and every environment variable. No second scheduler, executor,
+repository, client or update loop was added.
+
+## 4. Behaviour verified through mocks/unit tests
+
+| Requirement | Test |
+|---|---|
+| Repeated lookups after a confirmed restriction do not query per event | `test_repeated_events_after_a_quota_restriction_issue_one_request` (25 events, 1 request, 1 warning) |
+| Concurrent callers cannot create a storm | `test_concurrent_events_are_bounded_by_the_dispatch_pool` (30 tasks ≤ pool width, second wave 0) |
+| The negative cache still works for durable empty results | `test_an_empty_durable_read_after_recovery_backs_the_negative_cache` |
+| Ordinary transient failures are not cached and keep being attempted | `test_an_ordinary_failure_keeps_the_existing_semantics`, `test_only_the_providers_own_marker_is_a_restriction` |
+| The in-memory fallback still serves tasks | `test_the_in_memory_fallback_still_serves_tasks_during_a_restriction` |
+| A restriction is never a successful empty answer | same test group: `_event_empty_until == {}`, `fallback_active` true, reason `restricted` |
+| A successful later probe restores normal operation | `test_a_successful_probe_restores_visibility_and_the_negative_cache` |
+| Scheduler and other repository reads share the boundary | `test_the_scheduler_and_task_reads_share_the_same_boundary` |
+| The transport boundary (to_thread callers) suppresses and recovers | `test_the_shared_transport_detects_and_suppresses`, `test_a_normal_response_from_the_transport_clears_the_restriction` |
+| One probe, bounded escalation, no straggler recovery | `test_the_window_fails_fast_and_admits_exactly_one_probe`, `test_a_refused_probe_escalates_but_stays_bounded`, `test_a_probe_failure_without_a_restriction_rearms_the_same_window`, `test_a_straggler_success_never_clears_an_open_window`, `test_the_probe_slot_is_released_after_a_successful_probe` |
+| The degraded surface names the restriction | `test_the_degraded_note_names_the_restriction_not_an_outage` |
+
+Existing suites that exercise the touched paths and still pass unchanged:
+`test_task_event_negative_cache.py`, `test_task_fallback_cooldown.py`,
+`test_task_fallback_classification.py`, `test_external_call_efficiency.py`,
+`test_task_request_optimizations.py`, `test_task_repository.py`, and the
+task/todo/taskloom set (1,166 passed).
+
+## 5. Tests executed — exact results
+
+| Check | Result |
+|---|---|
+| `pytest tests/test_supabase_quota_restriction.py` | **17 passed** |
+| Focused set (new file + negative cache + fallback cooldown/classification + external-call efficiency + request optimizations + repository + scheduler) | **117 passed, 1 failed** — the known pre-existing `test_task_scheduler.py::test_recovered_interrupted_occurrence_is_picked_up_by_run_once` |
+| All `tests/test_task*.py tests/test_todo*.py tests/test_taskloom*.py` | **1,166 passed, 1 failed** — the same known failure |
+| Full suite | **8,262 passed, 27 skipped, 7 failed** |
+| `python -m compileall` (changed modules and tests) | exit 0 |
+| `git diff --check` | clean |
+
+The seven full-suite failures: six are the pre-existing failures recorded by the
+previous delivery (`test_database_architecture_doc`,
+`test_database_setup_order`, `test_outbound_bandwidth_policy` month rollover,
+`test_private_message_db_security`, `test_render_bandwidth_sources_diagnostic`
+six-hour bound on a fresh VM, `test_task_scheduler` recovery). The seventh,
+`test_40_usage_read_side.py::test_daily_usage_read`, is wall-clock dependent and
+was run at **01:05 UTC**: it places a usage record 26 hours back and asserts it
+falls in "yesterday", which is only true after 02:00 UTC. It is untouched by
+this change (the usage repository is not in the diff) and is reported here as an
+environmental failure, not a regression.
+
+## 6. Not verified against live Supabase
+
+- No real restriction response was received: detection is exercised with the
+  exact `postgrest.APIError` shape and with a real `HTTP1Session.send` against a
+  fake `httpx` send.
+- No live recovery was performed, and no Render bandwidth, request count or
+  latency was measured.
+- The request counts in `INVESTIGATION.md` Part 5 §5.7 are counts on the real
+  code paths with a counter transport; they are not production measurements.
+
+## 7. Expected recovery behaviour
+
+When the project stops refusing requests, the next probe (at most 15 minutes
+after the previous one) gets a non-restriction response, the breaker clears, and
+the next event issues one ordinary query. If it returns rows they are dispatched
+normally; if it returns none the 30 s negative window is restored. A restart
+costs one refused request and then re-opens the window.
+
+## 8. Remaining limitations
+
+- The breaker is process-local; a second process/replica keeps its own window.
+  This bot is a single process.
+- Supabase Storage uses a separate supabase-py session and is not covered; no
+  Storage operation appeared in the recorded storm.
+- The 60 s/900 s schedule is an engineering choice, not a tuned value.
+- A restriction starting inside a valid 30 s negative window is observed at the
+  next post-TTL query (one request), as before.
+- Nothing here establishes why the egress quota was consumed.
+
+## 9. Next project step
+
+Deploy, then re-read the five-minute `[RENDER_EGRESS]` lines during the next
+restriction. Expect one `task_event_query` and no per-message call-site growth;
+if the quota is restored, confirm a probe clears the state and that the
+`TASK_FALLBACK` warnings appear once per episode rather than once per event.
+
+---
+
+# Prior deliveries (preserved verbatim)
+
 # Implementation Report — Recurring-task request efficiency (2026-12-02)
 
 **Base:** `main` `cac17e3` (2026-12-02), integrated by merge before delivery.

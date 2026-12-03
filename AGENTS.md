@@ -520,6 +520,14 @@ error.
   `S####` format.
 - Heavy Supabase calls run via `asyncio.to_thread` with a bounded timeout so
   they cannot block the event loop.
+- A confirmed provider restriction (`exceed_egress_quota`) is handled by ONE
+  process-wide breaker (`backend/db/restriction.py`) at the shared PostgREST
+  transport and at `run_sync_db`: requests fail fast with `SupabaseRestricted`
+  inside a bounded window (60 s, doubling to a 900 s cap) with exactly ONE
+  recovery probe when it expires. A verified response clears it; a straggler
+  success never does. Repositories keep their existing fallback, and
+  `FALLBACK_REASON_RESTRICTED` keeps a quota refusal distinct from an outage in
+  the task surfaces.
 
 ---
 
