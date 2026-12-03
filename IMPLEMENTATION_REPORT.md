@@ -78,9 +78,9 @@ task/todo/taskloom set (1,166 passed).
 | Check | Result |
 |---|---|
 | `pytest tests/test_supabase_quota_restriction.py` | **17 passed** |
-| Focused set (new file + negative cache + fallback cooldown/classification + external-call efficiency + request optimizations + repository + scheduler) | **117 passed, 1 failed** — the known pre-existing `test_task_scheduler.py::test_recovered_interrupted_occurrence_is_picked_up_by_run_once` |
+| Focused set (new file + negative cache + fallback cooldown/classification + external-call efficiency + request optimizations + repository + scheduler) | **118 passed, 1 failed** — the known pre-existing `test_task_scheduler.py::test_recovered_interrupted_occurrence_is_picked_up_by_run_once` |
 | All `tests/test_task*.py tests/test_todo*.py tests/test_taskloom*.py` | **1,166 passed, 1 failed** — the same known failure |
-| Full suite | **8,262 passed, 27 skipped, 7 failed** |
+| Full suite | **8,263 passed, 27 skipped, 7 failed** |
 | `python -m compileall` (changed modules and tests) | exit 0 |
 | `git diff --check` | clean |
 
