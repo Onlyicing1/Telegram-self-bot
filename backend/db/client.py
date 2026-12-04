@@ -3072,8 +3072,8 @@ def store_reads_blocked() -> bool:
 
     A restriction is not a transient outage: no read can succeed until the
     breaker's own recovery probe clears it, so a caller that retries a failed
-    configuration read on a short timer only spends worker dispatches and log
-    volume on attempts that cannot succeed. This is the shared predicate for
+    configuration read on a short timer only spends store calls and log volume
+    on attempts that cannot succeed. This is the shared predicate for
     those retry decisions — the normal path resumes as soon as the window
     closes.
     """
@@ -3122,9 +3122,9 @@ async def aed_store_mode() -> str:
     if store_reads_blocked():
         # The probe cannot succeed while the project is restricted. Returning
         # the same "legacy" decision its failure produced keeps every caller's
-        # behaviour identical, without one worker dispatch and one log line per
-        # attempt. It is deliberately NOT cached, so the real probe runs again
-        # the moment the recovery window closes.
+        # behaviour identical, without one suppressed store call and one log
+        # line per attempt. It is deliberately NOT cached, so the real probe
+        # runs again the moment the recovery window closes.
         return "legacy"
     try:
         mode, definitive = await _run_sync(_aed_probe_store_sync)

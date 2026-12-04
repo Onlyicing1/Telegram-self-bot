@@ -82,7 +82,7 @@ sample only because it requires inbound private traffic; the defect is the same.
 
 | File | Why it changed |
 |---|---|
-| `backend/db/client.py` | Added `store_reads_blocked()` — one predicate over the existing breaker, so a caller can tell "transient failure, retry" from "provider refusal, retrying is pointless". `aed_store_mode()` now short-circuits to `"legacy"` while restricted: the same decision a failing probe produced, with no worker dispatch and no log line. The short-circuit is deliberately **not cached**, so the real probe runs again the moment the window closes. |
+| `backend/db/client.py` | Added `store_reads_blocked()` — one predicate over the existing breaker, so a caller can tell "transient failure, retry" from "provider refusal, retrying is pointless". `aed_store_mode()` now short-circuits to `"legacy"` while restricted: the same decision a failing probe produced, with no store call and no log line. The short-circuit is deliberately **not cached**, so the real probe runs again the moment the window closes. |
 | `backend/services/anti_edit_delete_service.py` | `ensure_loaded_async()` skips the read attempt entirely while `store_reads_blocked()`. The feature stays fail-closed exactly as before (`_loaded` False => `is_enabled()` False => `default_state()`), and loads on the first event after recovery. The 5-second retry for genuine transient failures is unchanged. |
 | `backend/services/private_message_service.py` | The same guard in its `ensure_loaded_async()`, for the same reason. Mutations remain refused until the stored state is actually known. |
 | `tests/test_restricted_store_retry.py` | **New**, 9 focused tests (S6). Drives the real store helpers, the real service load paths and the real breaker. |
@@ -112,9 +112,10 @@ not measured**, so no byte total is asserted.
 **The honest conclusion is that this change does not reduce the ~2.23 MB/h by a
 measurable amount.** Every attempt it removes was already suppressed before a
 socket was opened, so the byte saving is zero or near it. What it removes is
-recurring *work*: one worker dispatch plus two log lines every 5 seconds, i.e.
-roughly **17,000 log lines/day** and **17,000 pointless dispatches/day** that no
-longer happen.
+recurring *work*: two suppressed store calls and two log lines every 5 seconds —
+roughly **34,500 log lines/day** and **34,500 suppressed calls/day** that no
+longer happen. Neither call ever reached a worker thread either: the breaker
+raises at the top of `run_sync_db`, before `run_in_executor`.
 
 ### Why the remainder cannot be attributed from source
 
@@ -203,8 +204,10 @@ expires.
 5. **The private-message guard is reasoned, not observed in production.** The
    sampled logs contained AED lines only; the private-message path is fixed
    because it is the same defect, and its tests are synthetic.
-6. **No profiling of CPU or executor saturation was done.** The "17,000
-   dispatches/day" figure is arithmetic from the retry interval, not a profile.
+6. **No profiling of CPU or executor saturation was done.** The "34,500
+   calls/day" figure is arithmetic from the retry interval, not a profile, and
+   it never represented worker-thread occupancy because the breaker raises
+   before the executor is used.
 7. **Render's health-check cadence is not visible in this repository.** If it is
    aggressive, its responses are part of the residual and cannot be reduced from
    application code.
