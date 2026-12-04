@@ -216,7 +216,7 @@ expires.
 | Files modified | `backend/db/client.py`, `backend/services/anti_edit_delete_service.py`, `backend/services/private_message_service.py`, `IMPLEMENTATION_REPORT.md`; new `tests/test_restricted_store_retry.py` |
 | Commit | `28d9128b7aa90dd0ca301c71a7a6ef949aa2a648` — `perf(db): stop retrying suppressed store reads during a restriction` |
 | Branch | `main` |
-| `origin/main` | `28d9128b7aa90dd0ca301c71a7a6ef949aa2a648` (verified with `git fetch origin +refs/heads/main:refs/remotes/origin/main` -> `git rev-parse origin/main` -> `git merge-base --is-ancestor HEAD origin/main`, exit 0) |
+| `origin/main` | `28d9128b7aa90dd0ca301c71a7a6ef949aa2a648` at the moment the code commit was verified (`git fetch origin +refs/heads/main:refs/remotes/origin/main` -> `git rev-parse origin/main` -> `git merge-base --is-ancestor HEAD origin/main`, exit 0). Report-only commits that record this table sit after it on the same branch; the code commit is the one that matters. |
 | Working tree | clean; `git diff origin/main HEAD` empty |
 
 ---
