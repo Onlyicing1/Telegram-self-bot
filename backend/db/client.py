@@ -3067,6 +3067,21 @@ def reset_aed_store_mode() -> None:
     _aed_store_mode = None
 
 
+def store_reads_blocked() -> bool:
+    """True while a confirmed provider restriction makes every store read fail.
+
+    A restriction is not a transient outage: no read can succeed until the
+    breaker's own recovery probe clears it, so a caller that retries a failed
+    configuration read on a short timer only spends worker dispatches and log
+    volume on attempts that cannot succeed. This is the shared predicate for
+    those retry decisions — the normal path resumes as soon as the window
+    closes.
+    """
+    from backend.db import restriction
+
+    return restriction.is_restricted()
+
+
 def _aed_probe_store_sync() -> tuple[str, bool]:
     """Decide the ONE AED store for this process: the dedicated tables when they
     are readable, the legacy ``bot_settings`` shards otherwise.
@@ -3104,6 +3119,13 @@ async def aed_store_mode() -> str:
     global _aed_store_mode
     if _aed_store_mode is not None:
         return _aed_store_mode
+    if store_reads_blocked():
+        # The probe cannot succeed while the project is restricted. Returning
+        # the same "legacy" decision its failure produced keeps every caller's
+        # behaviour identical, without one worker dispatch and one log line per
+        # attempt. It is deliberately NOT cached, so the real probe runs again
+        # the moment the recovery window closes.
+        return "legacy"
     try:
         mode, definitive = await _run_sync(_aed_probe_store_sync)
     except Exception as exc:

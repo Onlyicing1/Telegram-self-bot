@@ -1,3 +1,229 @@
+# Implementation Report — Remaining bandwidth attribution and suppressed-work cleanup
+
+**Scope of this report:** the investigation requested after `7f8aa65` was deployed
+(2026-12-03) and the rate had already fallen from ~25.4 MB/h to ~2.23 MB/h
+(≈55.7 MB / 24 h). It records what the source proves about the remaining
+traffic, what was changed, and what remains unknown. It does not claim the
+remaining bandwidth is explained or fixed.
+
+Previous deliveries are preserved verbatim below this report.
+
+---
+
+## 1. What the production observation actually shows
+
+| Observation | What it means | Evidence |
+|---|---|---|
+| Bandwidth fell ~25.4 → 2.23 MB/h after `7f8aa65` | The removed Supabase storm was the dominant source; ~2.23 MB/h remains | Owner's Render metrics |
+| AI activity zero in the inspected samples | No AI provider traffic was involved in the remainder | Owner sample |
+| Telegram connected, updates frequent | The MTProto session is live and is a legitimate traffic source | Owner sample |
+| Supabase still refuses with `exceed_egress_quota` | The project is still restricted; the breaker keeps suppressing | Owner sample |
+| **78 `AED_DB` lines in 3 minutes**, all saying the request was *suppressed* | These are **not 78 HTTP requests**. Every one of them is work that never reached a socket | Code, §2 |
+
+The last row is the single most misread datum in this incident. The message text
+("the request was suppressed and the existing degraded path was used") is emitted
+by `SupabaseRestricted`, which `run_sync_db` raises **before** dispatching into
+the worker pool (`backend/db/client.py`, `restriction.raise_if_restricted()` at
+the top of `run_sync_db`) and which `HTTP1Session.send` raises again before the
+socket. A suppressed line is therefore proof of **zero outbound bytes**, and
+counting those lines as traffic overstates egress by the entire number.
+
+## 2. Root causes of the repeated AED work
+
+The Anti-Edit / Anti-Delete feature is **OFF** by default and was off in
+production. It still produced the log volume because of two independent defects
+on the "load the configuration, then check `enabled`" path.
+
+### 2.1 The store probe was never cached while restricted
+
+`backend/db/client.py::_aed_probe_store_sync()` returns `(mode, definitive)` and
+`aed_store_mode()` cached the decision **only when `definitive` was true**. A
+definitive result requires one of `42P01` / `PGRST205` / "does not exist" / "could
+not find the table".
+
+A provider restriction is none of those. The probe therefore raised
+`SupabaseRestricted`, `aed_store_mode()` caught it, logged
+`[AED_DB] store probe FAILED`, and returned `"legacy"` **without caching
+anything** — so the next AED entry point probed again, and the one after that,
+forever. Every AED surface paid this: `_read_config`, `_persist_state`,
+`load_rows_async`, `_save_rows`, `cleanup_expired`, and the panel builders.
+
+### 2.2 The configuration read retried every 5 seconds, forever
+
+`backend/services/anti_edit_delete_service.py::ensure_loaded_async()` retries a
+failed read no more often than `_LOAD_RETRY_SECONDS` (5.0). That is correct for a
+transient outage and wrong for a confirmed restriction, which cannot succeed
+until the plan changes.
+
+The three capture handlers (`_aed_new_message`, `_aed_message_edited`,
+`_aed_message_deleted`) each call `ensure_loaded_async()` **before** the
+`is_enabled()` check, exactly as they must (an unloaded cache reads as
+"disabled", which would silently drop captures in the startup window). So every
+incoming update re-entered the retry path, and one attempt was made per 5-second
+window:
+
+```
+3 minutes / 5 s      = 36 attempts
+36 x 2 log lines     = 72   (probe FAILED + read FAILED)
++ a few from the panel / 6-hourly retention paths  = 78 observed
+```
+
+That arithmetic reproduces the production sample. The lines were real; the
+requests were not.
+
+### 2.3 The same 5-second retry existed in the private-message policy
+
+`backend/services/private_message_service.py::ensure_loaded_async()` had an
+identical `_LOAD_RETRY_SECONDS = 5.0` retry, reached from the incoming-message
+gate for every eligible private message. It was not visible in the 3-minute
+sample only because it requires inbound private traffic; the defect is the same.
+
+## 3. Changes
+
+| File | Why it changed |
+|---|---|
+| `backend/db/client.py` | Added `store_reads_blocked()` — one predicate over the existing breaker, so a caller can tell "transient failure, retry" from "provider refusal, retrying is pointless". `aed_store_mode()` now short-circuits to `"legacy"` while restricted: the same decision a failing probe produced, with no worker dispatch and no log line. The short-circuit is deliberately **not cached**, so the real probe runs again the moment the window closes. |
+| `backend/services/anti_edit_delete_service.py` | `ensure_loaded_async()` skips the read attempt entirely while `store_reads_blocked()`. The feature stays fail-closed exactly as before (`_loaded` False => `is_enabled()` False => `default_state()`), and loads on the first event after recovery. The 5-second retry for genuine transient failures is unchanged. |
+| `backend/services/private_message_service.py` | The same guard in its `ensure_loaded_async()`, for the same reason. Mutations remain refused until the stored state is actually known. |
+| `tests/test_restricted_store_retry.py` | **New**, 9 focused tests (S6). Drives the real store helpers, the real service load paths and the real breaker. |
+| `IMPLEMENTATION_REPORT.md` | This report. |
+
+**Not changed, deliberately:** no new scheduler, executor, task, polling loop or
+execution authority; no schema, SQL, migration or `DATABASE_ARCHITECTURE.md`
+change; no Deep Save change; no change to the breaker, its boundaries, its
+window schedule or its probe policy; no change to any feature's enabled
+behaviour. The existing single Telegram update loop, `RuntimeSupervisor`
+ownership and the 6-hourly `memory_cleanup` worker are untouched.
+
+## 4. What the source proves about the remaining real traffic
+
+Request counts below are derived from constants in the code. **Payload sizes are
+not measured**, so no byte total is asserted.
+
+| Path | Real outbound requests | Cost | Reducible without behaviour change? |
+|---|---|---|---|
+| Supabase (PostgREST) | **<= 96 / day** — the breaker admits exactly one recovery probe per window; windows double 60->120->240->480->900 s and cap at 900 s, so <= 4/hour at steady state | One refusal body per probe | No — this is the guard's own recovery mechanism |
+| Render metrics API (`/v1/metrics/bandwidth`) | **288 / day** — `RENDER_CACHE_TTL_SECONDS = 300`, refreshed from the existing 30 s heartbeat but cached | Up to 30 days of hourly points per call | No — the 300 s maximum cache age is a documented governor safety property, and the read gates media admission |
+| Telegram keepalive (`get_me`) | **1,440 / day** — `_INTERVAL = 60.0` | One small RPC | No — it is how a healthy-idle account proves liveness |
+| Telegram session (updates/acks/reconnects) | driven by the account | — | No — this is the feature |
+| Heartbeat, failsafe, memory cleanup | local; 4 DB-touching sweeps/day | — | Already minimal |
+| Task scheduler wakes | <= 1,440 / day, silent on a restriction (only per-task scheduling failures log) | one suppressed-or-real query | No — it is the single scheduler |
+
+**The honest conclusion is that this change does not reduce the ~2.23 MB/h by a
+measurable amount.** Every attempt it removes was already suppressed before a
+socket was opened, so the byte saving is zero or near it. What it removes is
+recurring *work*: one worker dispatch plus two log lines every 5 seconds, i.e.
+roughly **17,000 log lines/day** and **17,000 pointless dispatches/day** that no
+longer happen.
+
+### Why the remainder cannot be attributed from source
+
+Attribution needs a measurement, not a reading of the code. The repository
+already has the correct instrument and it is **off by default**:
+`RENDER_EGRESS_ATTRIBUTION=1` (`backend/observability/egress_attribution.py`)
+counts Telegram MTProto payload at the connection codec, HTTP request/response
+bodies, and Telegram update constructor types, and emits a bounded summary from
+the existing heartbeat. It is the only way to split the residual between
+Telegram, the Render metrics read and HTTP responses. Nothing in this change
+turns it on.
+
+## 5. Disabled features: verified, not assumed
+
+| Feature | Claim | Verification |
+|---|---|---|
+| Anti-Edit / Anti-Delete (default OFF) | No capture, no entity resolution, no store retry | Handlers return at `is_enabled()` before `_resolve_peer_identity`; the config read is now skipped entirely while the store is refused |
+| Private-message policy | No entity resolution for out-of-scope events | `_scope_facts` + `identity_rejection` run as a zero-I/O prefilter before `ensure_loaded_async()` |
+| Bio / Username engines | No polling when inactive | `_resume_bio_cron` / `_resume_username_cron` start the shared scheduler only when the stored state is active or the env flag is set |
+| AED retention | Runs on the **existing** 6-hourly worker, not a new loop | `memory_cleanup` -> `cleanup_expired()`; it reads once per owner per sweep, which retention requires |
+| Per-update attribution | No-op when disabled | `record_telegram_update` / `record_telegram_message` return immediately unless `RENDER_EGRESS_ATTRIBUTION=1` |
+
+## 6. Tests
+
+New file `tests/test_restricted_store_retry.py` — **9 passed**:
+
+1. `store_reads_blocked()` follows the breaker (false -> true -> false).
+2. `aed_store_mode()` dispatches **no** probe while restricted and logs nothing.
+3. A cached definitive decision is still used and never re-probed.
+4. The short-circuit is not cached: after recovery the real probe runs once and caches.
+5. The production 3-minute window (36 x 5 s ticks) through the **real** load path emits **zero** `[AED_DB]` lines, leaves the feature disabled and leaves `state() == default_state()`.
+6. The feature loads on the first event after recovery (guard never pins it).
+7. A genuine transient failure keeps its bounded 5-second retry, and the read is retried once the window elapses.
+8. The private-message config load is skipped while restricted.
+9. The private-message config load runs after recovery.
+
+Results actually observed:
+
+| Command | Result |
+|---|---|
+| `pytest tests/test_restricted_store_retry.py -q` | **9 passed**, 0 failed |
+| `pytest tests/test_supabase_quota_restriction.py tests/test_anti_edit_delete.py tests/test_private_message_management.py tests/test_private_message_scope.py tests/test_private_message_panel.py tests/test_private_message_db_security.py -q` | **389 passed, 1 failed** — the failure is the pre-existing `test_the_documented_counts_match_the_repository` (44 migration files vs the documented 43; this change adds no migration) |
+| `pytest -q` (full suite) | **8,273 passed, 27 skipped, 6 failed** in 177.99 s |
+| `python -m compileall -q backend` | exit 0 |
+
+The 6 full-suite failures are exactly the known pre-existing set:
+`test_database_architecture_doc::test_every_migration_file_is_classified_in_the_audit_section`,
+`test_database_setup_order::test_the_audited_order_is_recorded_in_the_audit_table`,
+`test_outbound_bandwidth_policy::test_utc_month_rollover_ignores_the_previous_month_floor`,
+`test_private_message_db_security::test_the_documented_counts_match_the_repository`,
+`test_render_bandwidth_sources_diagnostic::test_maybe_run_is_bounded_to_six_hours`,
+`test_task_scheduler::test_recovered_interrupted_occurrence_is_picked_up_by_run_once`.
+No new failure was introduced. (A seventh failure recorded in the earlier
+baseline, `test_40_usage_read_side::test_daily_usage_read`, is wall-clock
+dependent — it fails only before 02:00 UTC — and passed in this run.)
+
+**The `7f8aa65` guard still works:** `tests/test_supabase_quota_restriction.py`
+passed in full, unchanged. The breaker's boundaries, one-probe-per-window rule,
+straggler rule, escalation cap and `FALLBACK_REASON_RESTRICTED` classification are
+untouched by this change; `aed_store_mode()` consults the breaker and never
+modifies it.
+
+**Recovery is not delayed by the guard.** The breaker admits its probe from the
+first caller that crosses the deadline. The task scheduler wakes at least every
+60 s (`WAKE_INTERVAL_SECONDS = 60.0`) and every one of its queries crosses
+`run_sync_db`, so a probe is still offered within a bounded minute after a window
+expires.
+
+## 7. Limitations and remaining uncertainties
+
+1. **The residual ~2.23 MB/h is not attributed.** I can bound the request counts
+   of every code path (table in S4) but not their bytes, and Render's metric is
+   the only authority on what the platform actually counted. It is equally
+   possible that the platform counts traffic this code cannot see (health-check
+   responses, platform-level connections, inbound counted in the same series).
+2. **No byte-level before/after measurement was made.** There is no development
+   deployment, no Supabase egress allowance and no Render traffic in this
+   environment. Any claim that this change lowers the Render number would be
+   invented; the change removes work and log volume, not measured bytes.
+3. **`RENDER_EGRESS_ATTRIBUTION` was not enabled.** It remains off, as designed.
+   Turning it on for one day is the next step that would attribute the remainder.
+4. **`_aed_probe_store_sync` remains unable to distinguish "restricted" from
+   "not definitive" in its own result.** The fix works at the `aed_store_mode()`
+   boundary instead of changing the probe's contract; the probe's classification
+   semantics are unchanged.
+5. **The private-message guard is reasoned, not observed in production.** The
+   sampled logs contained AED lines only; the private-message path is fixed
+   because it is the same defect, and its tests are synthetic.
+6. **No profiling of CPU or executor saturation was done.** The "17,000
+   dispatches/day" figure is arithmetic from the retry interval, not a profile.
+7. **Render's health-check cadence is not visible in this repository.** If it is
+   aggressive, its responses are part of the residual and cannot be reduced from
+   application code.
+
+## 8. Delivery
+
+| Item | Value |
+|---|---|
+| Files modified | `backend/db/client.py`, `backend/services/anti_edit_delete_service.py`, `backend/services/private_message_service.py`, `IMPLEMENTATION_REPORT.md`; new `tests/test_restricted_store_retry.py` |
+| Commit | recorded in the delivery verification appended by the session that pushed it |
+| Branch | `main` |
+
+---
+
+# Prior deliveries (preserved verbatim)
+
+The delivery below was the latest one before this report; its "Latest delivery"
+line describes that earlier state, not the current one.
+
 # Implementation Report — LifeOS delivery log
 
 **Latest delivery:** Supabase egress-quota restriction breaker (2026-12-03).
