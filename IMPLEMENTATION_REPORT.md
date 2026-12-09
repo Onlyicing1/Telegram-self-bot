@@ -7,7 +7,9 @@
 **Starting HEAD:** `cac17e330b1627b66cd4bd0bb24098c2bdfa5a1b`
 (`feat(observability): attribute idle Render traffic by call site and update type`)
 
-**Final commit SHA:** recorded in the delivery record of this session (see §9).
+**Fix commit:** `adfdc6446aa549d01a9b71b1f28df649917e7e02`
+
+**Final pushed commit (merge with `origin/main`):** `407ca9ce2cde26c7e4e95135a5c068ecd9ea4a60`
 
 **Status:** implemented, validated offline, committed and pushed to `origin/main`.
 **No live Render, Telegram, Supabase or OpenRouter verification was performed.**
@@ -260,11 +262,22 @@ requests.
   `backend/ai/task_scheduler.py`, `backend/web/app.py`,
   `backend/bot/handlers/ai_test_progress.py`, `tests/test_model_tester.py`,
   `tests/test_request_storm_regressions.py` (new), `IMPLEMENTATION_REPORT.md`.
-* Committed directly on `main` and pushed to `origin main` (no rebase, no
-  force-push, no history rewrite, no merge needed because `origin/main` had not
-  advanced).
-* Commit SHA, `git rev-parse origin/main` and `git ls-remote origin
-  refs/heads/main` are verified after the push in the session delivery record.
+* Committed directly on `main` as `adfdc64` and pushed to `origin main` (no
+  rebase, no force-push, no history rewrite).
+* `origin/main` advanced to `bb6dde7` while this work was in progress, so it was
+  integrated with a normal merge (`--no-edit`, no rebase): merge commit
+  `407ca9c`. The only conflict was in `IMPLEMENTATION_REPORT.md`; it was
+  resolved by keeping this report and appending the other delivery's own report
+  verbatim as Part 2, so no editor content was lost. The merged tree was
+  re-validated before the merge commit.
+* Verified after the push: `git rev-parse HEAD` =
+  `407ca9ce2cde26c7e4e95135a5c068ecd9ea4a60`; `git rev-parse origin/main` =
+  `407ca9ce2cde26c7e4e95135a5c068ecd9ea4a60`; `git ls-remote origin
+  refs/heads/main` = `407ca9ce2cde26c7e4e95135a5c068ecd9ea4a60`;
+  `git merge-base --is-ancestor 407ca9c origin/main` exit 0 and
+  `--is-ancestor adfdc64 origin/main` exit 0.
+* Final `git status` on `main`: clean. Both stashes still listed (`stash@{0}`,
+  `stash@{1}`) and neither was popped or dropped.
 * Both existing stashes (`stash@{0}`, `stash@{1}`) and the unrelated untracked
   file `tests/test_runtime_session_terminal.py`, when present, were left
   untouched.
