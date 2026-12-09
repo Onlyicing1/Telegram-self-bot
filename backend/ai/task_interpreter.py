@@ -95,6 +95,16 @@ CANDIDATE_SCHEMA = {
                             "actions still run at the task's own boundary."
                         ),
                     },
+                    "wait_after_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 86400,
+                        "description": (
+                            "OPTIONAL relative wait for a LATER action: seconds to "
+                            "wait after the PREVIOUS action completes. Cannot be "
+                            "combined with not_before on the same action."
+                        ),
+                    },
                     "condition": {
                         "type": "object",
                         "description": (

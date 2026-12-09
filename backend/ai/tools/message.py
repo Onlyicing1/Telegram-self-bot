@@ -53,6 +53,11 @@ class SendMessageTool(Tool):
         )
 
     @property
+    def consumable_output_fields(self) -> tuple[str, ...]:
+        """The sent message's exact identity, chainable by a later action."""
+        return ("message_id", "chat_id")
+
+    @property
     def parameters(self) -> dict[str, Any]:
         from backend.helper.font_style import FONT_KEYS
 
@@ -131,15 +136,22 @@ class SendMessageTool(Tool):
             from backend.telegram_api import TelegramAPI
             telegram = TelegramAPI(client)
         try:
-            await telegram.send_message(chat_id, text)
+            sent = await telegram.send_message(chat_id, text)
         except Exception as exc:  # noqa: BLE001 — surfaced to the retry boundary
             return ToolResult(
                 success=False,
                 message=f"Telegram send failed: {type(exc).__name__}: {exc}",
                 data={"error_class": type(exc).__name__},
             )
+        data: dict[str, Any] = {"text": text, "chat_id": int(chat_id)}
+        message_id = sent.get("id") if isinstance(sent, dict) else None
+        if isinstance(message_id, int) and not isinstance(message_id, bool) and message_id > 0:
+            data["message_id"] = message_id
+        sent_chat = sent.get("chat_id") if isinstance(sent, dict) else None
+        if isinstance(sent_chat, int) and not isinstance(sent_chat, bool) and sent_chat != 0:
+            data["chat_id"] = int(sent_chat)
         return ToolResult(
             success=True,
-            message=f"{sym.ICON_SEND} Sent to chat {chat_id}.",
-            data={"text": text, "chat_id": int(chat_id)},
+            message=f"{sym.ICON_SEND} Sent to chat {data['chat_id']}.",
+            data=data,
         )

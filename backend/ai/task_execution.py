@@ -6,7 +6,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import re
@@ -43,6 +43,7 @@ from backend.ai.task_contract import (
     resolve_action_arguments,
     resolve_action_waits,
     resolve_conditions,
+    resolve_relative_waits,
     selected_branch_from_runs,
     validate_prepared_action,
     validate_question_text,
@@ -518,6 +519,39 @@ def _run_record_mismatch(
     return ""
 
 
+def _resume_relative_wait(
+    occurrence: OccurrenceRecord,
+) -> tuple[int, datetime] | None:
+    """The (action position, boundary) a relative wait already parked on.
+
+    A relative wait is computed once, from the instant the previous action
+    completed, and then persisted as ``waiting_until`` by the SAME park write
+    an absolute wait uses. Reusing that stored instant on the wake prevents a
+    resumed occurrence from starting a fresh wait (which could postpone the
+    delete indefinitely). A malformed/absent record is simply no override.
+    """
+    for metadata in (occurrence.result_metadata, occurrence.error_metadata):
+        if not isinstance(metadata, dict):
+            continue
+        position = metadata.get("waiting_action")
+        until = metadata.get("waiting_until")
+        if (
+            isinstance(position, int)
+            and not isinstance(position, bool)
+            and position >= 1
+            and isinstance(until, str)
+            and until.strip()
+        ):
+            try:
+                boundary = datetime.fromisoformat(until.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if boundary.tzinfo is None or boundary.utcoffset() is None:
+                boundary = boundary.replace(tzinfo=timezone.utc)
+            return position, boundary.astimezone(timezone.utc)
+    return None
+
+
 def _bounded_metadata(value: dict[str, Any]) -> dict[str, Any]:
     encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     if len(encoded.encode()) > MAX_METADATA_BYTES:
@@ -788,6 +822,22 @@ class TaskExecutionCoordinator:
                 occurrence, f"invalid_wait_boundary: {wait_error}", 0, 0
             )
 
+        # Relative waits use the SAME durable parking contract: the boundary
+        # is computed from the instant the previous action completed, then
+        # persisted as the occurrence's own ``retry_at``. Re-proved here so a
+        # stored definition can never start an unbounded or contradictory
+        # wait.
+        relative_waits, relative_error = resolve_relative_waits(actions)
+        if relative_error:
+            occurrence_trace(
+                "validation_result", check="relative_wait", outcome="failed",
+                category="invalid_relative_wait",
+            )
+            return await self._fail(
+                occurrence, f"invalid_relative_wait: {relative_error}", 0, 0
+            )
+        resume_relative_wait = _resume_relative_wait(occurrence)
+
         # The bounded question contract, re-proved with the SAME rule creation
         # enforced: bounded question arguments, no question inside a
         # conditional branch, and no wait boundary before the first question.
@@ -902,6 +952,8 @@ class TaskExecutionCoordinator:
                 self._execute_chain(
                     occurrence, calls, execution_calls, state, execution_context,
                     waits, reference, layout,
+                    relative_waits=relative_waits,
+                    resume_relative_wait=resume_relative_wait,
                 ),
                 timeout=execution_timeout,
             )
@@ -999,6 +1051,9 @@ class TaskExecutionCoordinator:
         waits: list[datetime | None],
         reference: datetime,
         layout: BranchLayout | None = None,
+        *,
+        relative_waits: list[int | None] | None = None,
+        resume_relative_wait: tuple[int, datetime] | None = None,
     ) -> _ChainOutcome:
         """Run ONE occurrence's ordered actions as a durable chain.
 
@@ -1152,6 +1207,28 @@ class TaskExecutionCoordinator:
                     )
                     continue
             boundary = waits[position - 1] if position - 1 < len(waits) else None
+            relative = (
+                relative_waits[position - 1]
+                if relative_waits is not None and position - 1 < len(relative_waits)
+                else None
+            )
+            if relative is not None:
+                if (
+                    resume_relative_wait is not None
+                    and resume_relative_wait[0] == position
+                ):
+                    # The SAME relative wait this occurrence already parked on:
+                    # reuse its durable boundary instead of starting again.
+                    boundary = resume_relative_wait[1]
+                else:
+                    # This point is reached only AFTER the previous action
+                    # succeeded, so the requested delay really starts at send
+                    # completion, not at task creation.
+                    boundary = datetime.now(timezone.utc) + timedelta(seconds=relative)
+                occurrence_trace(
+                    "action_relative_wait", position=position, seconds=relative,
+                    not_before=boundary.isoformat(),
+                )
             if boundary is not None and reference < boundary:
                 paused_at, paused_until = position, boundary
                 occurrence_trace(

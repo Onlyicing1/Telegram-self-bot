@@ -1321,6 +1321,14 @@ def pending_question_correlation_error(
 # state the schema constraint, the claim CAS, the recovery exemption and the
 # wake loop already agree on) and resumes through the Phase 3A skip rule.
 WAIT_KEY = "not_before"
+#: The RELATIVE form of the same durable wait: seconds to wait after the
+#: PREVIOUS action of this chain succeeds. It is validated at creation and
+#: re-proved at execution, then parked through the SAME ``retry_pending`` +
+#: ``retry_at`` eligibility pair as an absolute boundary. The two forms are
+#: mutually exclusive on one action (a contradictory wait fails closed).
+WAIT_AFTER_KEY = "wait_after_seconds"
+MIN_WAIT_AFTER_SECONDS = 1
+MAX_WAIT_AFTER_SECONDS = 24 * 60 * 60
 #: An ISO-8601 date+time with an optional offset fits far inside this.
 MAX_WAIT_CHARS = 64
 #: No boundary may name an instant further ahead than this (the interval
@@ -1422,6 +1430,53 @@ def resolve_action_waits(
         normalized.append({**action, WAIT_KEY: boundary.isoformat()})
         boundaries.append(boundary)
     return boundaries, normalized, ""
+
+
+def resolve_relative_waits(actions: Any) -> tuple[list[int | None], str]:
+    """``(seconds, error)`` for each action's relative wait, fail closed.
+
+    A relative wait is only meaningful on a LATER action: the action runs
+    after the previous action succeeded, and the boundary is that completion
+    instant plus the requested seconds. It cannot be combined with an absolute
+    ``not_before`` on the same action, and it cannot follow a condition (a
+    condition declares no side effect to complete). The value is a whole
+    number inside :data:`MIN_WAIT_AFTER_SECONDS`–:data:`MAX_WAIT_AFTER_SECONDS`.
+    """
+    if not isinstance(actions, list) or not actions:
+        return [], ""
+    seconds: list[int | None] = []
+    for position, action in enumerate(actions, start=1):
+        if not isinstance(action, dict):
+            return [], "each action must be an object"
+        value = action.get(WAIT_AFTER_KEY)
+        if value is None:
+            seconds.append(None)
+            continue
+        if isinstance(value, bool) or not isinstance(value, int):
+            return [], (
+                f"action {position}: a relative wait must be a whole number of seconds"
+            )
+        if not MIN_WAIT_AFTER_SECONDS <= value <= MAX_WAIT_AFTER_SECONDS:
+            return [], (
+                f"action {position}: the relative wait must be "
+                f"{MIN_WAIT_AFTER_SECONDS}–{MAX_WAIT_AFTER_SECONDS} seconds"
+            )
+        if position == 1:
+            return [], (
+                "action 1: a relative wait needs an earlier action to complete first"
+            )
+        if WAIT_KEY in action:
+            return [], (
+                f"action {position}: a relative wait cannot be combined with an "
+                "absolute wait boundary"
+            )
+        previous = actions[position - 2]
+        if isinstance(previous, dict) and CONDITION_KEY in previous:
+            return [], (
+                f"action {position}: a relative wait cannot follow a condition action"
+            )
+        seconds.append(value)
+    return seconds, ""
 
 
 @dataclass(frozen=True)

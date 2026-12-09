@@ -861,6 +861,10 @@ def _wizard_render(draft: TaskDraft, owner_id: int | None = None) -> tuple[str, 
             lines.append(f"**Content:** {sym.CONTENT_STATIC} `{draft.text.strip() or '— not set —'}`")
             if definition is not None and definition.key == "message":
                 lines.append(f"**Font:** {task_wizard.font_label(draft.font)}")
+                lines.append(
+                    "**After send:** "
+                    f"{task_wizard.post_send_label(draft.post_send, draft.delete_delay_seconds)}"
+                )
         builder.add_row(sym.label(sym.OP_EDIT, "Edit content"), f"action:taskloom_wizard:step:{STEP_DETAILS}")
         builder.add_row(sym.label(sym.SCHEDULE_DAILY, "Schedule"), f"action:taskloom_wizard:step:{STEP_SCHEDULE}")
         builder.add_row(sym.label(sym.OP_SAVE, "Review changes"), f"action:taskloom_wizard:step:{STEP_REVIEW}")
@@ -936,6 +940,20 @@ def _wizard_render(draft: TaskDraft, owner_id: int | None = None) -> tuple[str, 
                 if draft.font != "default":
                     builder.add_row(
                         "Clear font", "action:taskloom_wizard:set:font:default"
+                    )
+                lines.append("")
+                lines.append(
+                    "**After send:** "
+                    f"{task_wizard.post_send_label(draft.post_send, draft.delete_delay_seconds)}"
+                )
+                for behavior in task_wizard.POST_SEND_VALUES:
+                    builder.add_row(
+                        task_wizard.POST_SEND_LABELS[behavior],
+                        f"action:taskloom_wizard:set:post_send:{behavior}",
+                    )
+                if draft.post_send == task_wizard.POST_SEND_DELAY:
+                    builder.add_row(
+                        "Set delete delay…", f"input:{_WIZARD_PANEL}:delay"
                     )
         builder.add_row(f"Next: schedule {sym.OP_NEXT}", f"action:taskloom_wizard:step:{STEP_SCHEDULE}")
         back_step = (
@@ -1099,7 +1117,8 @@ def _wizard_set_action(draft: TaskDraft, key: str) -> TaskDraft:
         content_mode="" if definition.supports_ai else STATIC_MODE,
         step=STEP_CONTENT if definition.supports_ai else STEP_DETAILS,
         source="", language="", max_length=None, show_source=False,
-        text="", notice="",
+        text="", post_send=task_wizard.POST_SEND_KEEP,
+        delete_delay_seconds=None, notice="",
     )
 
 
@@ -1115,6 +1134,22 @@ def _wizard_apply(draft: TaskDraft, field: str, raw: str) -> TaskDraft:
             if raw == AI_MODE and (definition is None or not definition.supports_ai):
                 raise TaskWizardError("this action requires static text")
             return draft.updated(content_mode=raw, step=STEP_DETAILS, notice="")
+        if field == "post_send":
+            if draft.action != "message":
+                raise TaskWizardError(
+                    "post-send deletion is available for message tasks only"
+                )
+            behavior = raw.strip()
+            if behavior not in task_wizard.POST_SEND_VALUES:
+                raise TaskWizardError("unknown post-send behavior")
+            delay = None
+            if behavior == task_wizard.POST_SEND_INSTANT:
+                delay = task_wizard.INSTANT_DELETE_DELAY_SECONDS
+            elif behavior == task_wizard.POST_SEND_DELAY:
+                delay = draft.delete_delay_seconds
+            return draft.updated(
+                post_send=behavior, delete_delay_seconds=delay, notice=""
+            )
         if field == "lang":
             code = "" if raw in ("none", "any", "") else raw
             if code and code not in task_wizard.LANGUAGE_POLICY:
@@ -1374,6 +1409,13 @@ def _wizard_input_handler(field: str):
                 at = task_wizard.parse_once_at(text)
                 draft = draft.updated(schedule_type="once", once_at=at)
                 notice = f"{sym.OP_SAVE} Once at {at.replace('T', ' ')[:16]}"
+            elif field == "delay":
+                value = task_wizard.parse_delete_delay(text)
+                draft = draft.updated(
+                    post_send=task_wizard.POST_SEND_DELAY,
+                    delete_delay_seconds=value,
+                )
+                notice = f"{sym.OP_SAVE} Delete after {value} seconds"
             elif field == "font":
                 key = " ".join((text or "").split()).lower()
                 if key in ("", "none", "default", "clear", "off", "-"):
@@ -1428,6 +1470,10 @@ _INPUT_PROMPTS = {
     "weekly": "**Weekly time**\n\nSend a weekday and time (e.g. `Monday 09:30`).\n\n_Reply below._",
     "once": "**Start time**\n\nSend the local start as YYYY-MM-DD HH:MM (e.g. `2026-09-20 09:30`).\n\n_Reply below._",
     "tz": "**Timezone**\n\nSend an IANA timezone (e.g. `Asia/Tehran`).\n\n_Reply below._",
+    "delay": (
+        "**Delete delay**\n\nSend the number of seconds to wait after the "
+        "message is sent.\n\n_Reply below._"
+    ),
     "font": (
         "**Display font**\n\n"
         "Send one of:\n`"
