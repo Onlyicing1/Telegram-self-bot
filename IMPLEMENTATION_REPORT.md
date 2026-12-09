@@ -1,4 +1,200 @@
-# Implementation Report — Complete model catalogs and non-repeating fallback candidates
+# Implementation Report — Taskloom Telegram selector loads the complete Gemini catalog
+
+**Date:** 2026-12-09
+
+**Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS), `main`
+
+**Starting HEAD:** `2a0a4c760da5999e89bd0c365a38b322b9fb27a6`
+(the previous catalog/fallback delivery, confirmed live by the owner)
+
+**Fix commit:** `bdd347037ab4c37774fa4fc847f0adbe3b4e1ad8`
+(`fix: load the complete model catalog in the Taskloom selector`)
+
+**Status:** implemented and validated offline. **The live Telegram panel was
+not viewed after deployment, and no live provider call was made.** The final
+acceptance check remains: open Task #22 → Edit → Model → Gemini after this
+commit is live and confirm the page shows the discovered catalog, not only the
+two offline models.
+
+---
+
+## 1. The actual selector path and the root cause
+
+The Telegram path was completely separate from the catalog endpoints fixed in
+`2a0a4c7`:
+
+```
+Task → Edit → Model routing (action:taskloom_wizard:step:model)
+  → taskloom._render_model_step
+    → taskloom._model_choices(provider)
+      → task_model_routing.catalog_models(provider)
+        → model_discovery.get_cached_models(provider)
+          or model_discovery.fallback_models(provider)
+      → [:MAX_MODEL_CHOICES]        # 8
+```
+
+`_model_choices` never called `fetch_models`. It could only read the
+process-local discovery cache, or the curated offline list when that cache was
+empty. The cache is populated only when another surface calls `fetch_models`:
+the catalog endpoints, the Model Tester's run, or the AI provider model panel.
+Opening the Taskloom editor runs none of them, and provider catalog requests are
+optional traffic (OFF by default). On the live Render process the cache was
+therefore empty for this path.
+
+The curated offline list for Gemini is exactly:
+
+```
+_FALLBACK_CATALOG["gemini"] = ["gemini-2.5-flash", "gemini-2.5-pro"]
+```
+
+That is precisely the two-button list in the screenshot. The selector was
+silently presenting the offline degradation list as if it were the complete
+catalog. The `models[:30]` fix in `2a0a4c7` changed the HTTP endpoint, not
+this path. Even with a populated cache, `[:MAX_MODEL_CHOICES]` would still have
+hidden every model after the eighth.
+
+There was no provider/capability exception and no pagination failure on this
+path: discovery simply never ran.
+
+## 2. Implementation
+
+### 2.1 One authoritative discovery call
+
+`backend/ai/task_model_routing.py` adds
+`discover_catalog_models(provider, *, refresh=False)`. It wraps the EXISTING
+`model_discovery.fetch_models` — the same call the Model Tester and the catalog
+endpoints use — with `get_api_key_for_provider` / `get_base_url_for_provider`.
+It adds no second discovery implementation.
+
+- Returns `(ids, state)` with `status` (`ok`, `empty`, `error`, `incomplete`,
+  `no_key`, `unknown_provider`), `source` and `count`.
+- `ok` means the complete live catalog. A partial paginated set is discarded
+  by discovery and reported `incomplete`; the curated list is returned with
+  that state, never as a complete catalog.
+- `no_key` is distinct from a failed request.
+- Ids pass the same chat-capability filter and deterministic sort as
+  `catalog_models`, so the buttons and the routing validation use one set.
+  A discovered 3.x model now passes `valid_pair` because the same
+  `fetch_models` result is in the process cache.
+
+### 2.2 The Telegram callback path
+
+`backend/bot/handlers/taskloom.py`:
+
+- `_ensure_model_catalog(provider, refresh=False)` loads the complete list
+  before a model page is rendered. A complete result is reused for five
+  minutes; a failed/partial one retries after 30 seconds; `refresh=True` forces
+  a new provider request. A newer complete result replaces the old snapshot.
+- `_wizard_action` runs the discovery for the selected provider on the real
+  callback that opens the model page (`set:model_provider`,
+  `set:fb_provider`, `step:model_name`, `step:model_fb_name`). It first edits
+  the same panel to `Loading the <provider> model catalog…`; failures are
+  swallowed so the panel still renders.
+- A new `refresh_models` action edits the panel to `Refreshing the <provider>
+  model catalog…`, calls discovery with `force_refresh`, and re-renders with an
+  honest result notice. This is the retry path after a failure or incomplete
+  result.
+- The model page renders the COMPLETE list in pages of `MAX_MODEL_CHOICES`
+  (8), with `N models · page x/y`, Previous/More model rows and a permanent
+  Refresh row. Button callbacks carry the ABSOLUTE index into the full list,
+  so pagination is not truncation and a selection resolves to the exact
+  catalog entry. `model_page` is UI-only draft state and is never persisted.
+- A non-OK discovery is shown as a state line: no API key, incomplete
+  (partial result discarded), error, or empty. The offline list is never
+  labelled complete. A failed discovery still allows the curated models to be
+  selected, but the page says they are offline.
+- Provider pages no longer reject a provider whose catalog is empty before
+  the model page opens. The owner reaches the empty/error state and the
+  Refresh button instead of a dead-end notice.
+
+`backend/ai/task_wizard.py` adds the UI-only `model_page` field to `TaskDraft`.
+No routing, fallback, persistence or candidate contract changed.
+
+`ProviderManager`, the scheduler, the executor, the database, Supabase,
+`DATABASE_ARCHITECTURE.md` and Render configuration are untouched. Auto mode,
+manual primary selection, fallback scope/order and edit/reopen behavior are
+unchanged.
+
+## 3. Tests
+
+New `tests/test_taskloom_model_selector_catalog.py` — **6 tests**, driving the
+real Telegram wizard callback and rendering path (`_wizard_action` →
+rendered buttons), with the real `fetch_models` pagination over a fake HTTP
+boundary:
+
+1. Three Gemini pages with 40 eligible 2.x/3.x models: every model appears
+   across the pages; page count and total are rendered; image, embedding and
+   non-`generateContent` models are excluded; the displayed set equals the
+   validated catalog.
+2. The second page fails: status is `incomplete`, the partial page is
+   discarded, the page states this, and only the two curated offline models
+   are shown.
+3. A failed discovery is recovered by Refresh: the loading edit is sent, a
+   newer successful result replaces the offline list, and status becomes `ok`.
+4. A stale complete snapshot is replaced by a newer successful discovery
+   (no old model remains selectable).
+5. Selecting a 3.x model from a later page stores the exact
+   `(gemini, gemini-3-pro-preview)` pair and produces a valid routing payload.
+6. The selector and the router validate the same complete model set.
+
+Existing routing and editor tests still pass, including the edit → save →
+reopen cycle (`test_edit_round_trip_preserves_every_model_setting`) and all
+Taskloom UI suites.
+
+Results (Python 3.12 virtualenv, repository requirements installed):
+
+```
+pytest tests/test_taskloom_model_selector_catalog.py          -> 6 passed
+pytest <selector + routing + edit round trip suites>          -> 45 passed
+pytest <other Taskloom suites>                                -> 123 passed
+pytest -q   # full suite
+    -> 8,378 passed, 27 skipped, 6 failed (186.08 s)
+python -m compileall -q backend                               -> exit 0
+git diff --check                                              -> clean
+```
+
+Five failures are the same pre-existing failures recorded by the previous
+delivery (migration/doc inventory, documented private-message counts,
+month-rollover fixture, six-hour bandwidth bound). The sixth,
+`test_history_ai_tools.py::test_map_calls_are_paced_instead_of_fired_as_one_burst`,
+is a timing test that passed twice when rerun alone; it is unrelated to this
+change and flaky under full-suite load.
+
+## 4. Delivery and remote verification
+
+- Fix commit: `bdd347037ab4c37774fa4fc847f0adbe3b4e1ad8`.
+- Base: `2a0a4c760da5999e89bd0c365a38b322b9fb27a6`.
+- Push: `2a0a4c7..bdd3470  HEAD -> main` (no force push, no rebase, no
+  history rewrite).
+- `git fetch` + `git rev-parse origin/main` + `git ls-remote origin
+  refs/heads/main` all report `bdd347037ab4c37774fa4fc847f0adbe3b4e1ad8`.
+- `git merge-base --is-ancestor origin/main HEAD` exited 0; the fix commit is
+  an ancestor of the remote branch.
+- `git status --porcelain` was empty after the code push.
+- This documentation commit only records the delivery; a commit cannot contain
+  its own SHA. It changes no code.
+
+## 5. Limitations and acceptance
+
+- **No live verification.** The tests prove the real Telegram callback and
+  render path with a fake HTTP boundary. They do not prove the live Telegram
+  client rendered the panel, and no live Gemini request was made. The owner
+  must confirm the panel after this commit is deployed.
+- The live panel will page through the catalog (8 models per page) instead of
+  showing every model on one screen. This is a Telegram keyboard bound, not a
+  truncation: the total count, Previous/More rows and absolute-index selection
+  keep every eligible model reachable. Use **More models** to reach later
+  3.x entries when the provider returns more than one page.
+- The catalog still relies on the provider's own listing, the
+  `generateContent` method and the existing chat-family filter. There is no
+  separate "retired" flag in the API; a model the provider stops listing is
+  not shown.
+- When discovery fails, the curated offline list is shown with an explicit
+  state; it is not a live-availability claim. The Refresh row retries.
+
+---
+
+# Appendix A — Previous delivery report (complete provider catalogs and fallback)
 
 **Date:** 2026-12-09
 
@@ -214,12 +410,15 @@ its own SHA. It changes no code.
 
 ---
 
-# Appendix A — Previous delivery report (as delivered at `1f9c314`)
+---
+
+## Appendix B — Previous delivery report (as delivered at `1f9c314`)
+
 
 > Kept for history. Its SHAs, scope and verification describe the per-task
 > model routing delivery; this task's changes are described above.
 
-# Implementation Report — Editable post-send behavior and per-task model routing
+### Previous report: Editable post-send behavior and per-task model routing
 
 **Date:** 2026-12-09
 
