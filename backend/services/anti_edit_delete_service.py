@@ -342,11 +342,21 @@ async def ensure_loaded_async() -> None:
 
     A failed read leaves ``_loaded`` False (the feature fails closed) and is
     retried no more often than ``_LOAD_RETRY_SECONDS``.
+
+    A confirmed provider restriction is not a transient failure: the read
+    cannot succeed until the restriction's own recovery probe clears it, and
+    the three capture handlers re-enter here on every incoming update. Retrying
+    on this timer while restricted therefore produced work and logs that could
+    never change the outcome, so it is skipped until the window closes.
     """
     global _loaded, _load_task, _load_task_loop, _load_retry_at
     owner = _owner_id
     loop = _running_loop()
     if _loaded and _state:
+        return
+    from backend.db import client as db_client
+
+    if db_client.store_reads_blocked():
         return
     if time.monotonic() < _load_retry_at:
         return

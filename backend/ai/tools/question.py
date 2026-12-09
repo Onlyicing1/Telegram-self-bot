@@ -90,6 +90,11 @@ class AskOwnerTool(Tool):
         return int(QUESTION_TIMEOUT_SECONDS)
 
     @property
+    def non_idempotent(self) -> bool:
+        # A retried question is a second Telegram message to the owner.
+        return True
+
+    @property
     def consumable_output_fields(self) -> tuple[str, ...]:
         # The answer is the declared chainable field; a later action consumes
         # it with the existing reference contract, a condition reads it with

@@ -324,7 +324,7 @@ class _ClaimRepo:
     def __init__(self):
         self.claimed = []
 
-    async def claim_occurrence(self, owner_id, task_id, occurrence_key):
+    async def claim_occurrence(self, owner_id, task_id, occurrence_key, *, occurrence=None):
         self.claimed.append((owner_id, task_id, occurrence_key))
         return SimpleNamespace(
             status="running", task_id=task_id, occurrence_key=occurrence_key,

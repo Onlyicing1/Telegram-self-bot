@@ -260,16 +260,80 @@ fallback). Full suite at delivery: 8,249 passed, 27 skipped, the same 5
 pre-existing failures.
 
 Remaining verified request-count candidates, **unimplemented and subordinate to
-B1–B5**: a negative event-task cache with write-through invalidation; the
-missing `ai_task_occurrences` indexes; collapsing the read-before-CAS in
-`claim_occurrence`/`transition_occurrence`; replacing the per-wake
-`next_run_hint` request; the redundant task read inside `create_occurrence`; a
-positive event-task snapshot cache; Anti-Edit capture-read elimination; and
-retention for terminal occurrences. Wake/poll cadence is deliberately NOT a
+B1–B5**: the missing `ai_task_occurrences` indexes; collapsing the
+read-before-CAS in `claim_occurrence`/`transition_occurrence`; replacing the
+per-wake `next_run_hint` request; the redundant task read inside
+`create_occurrence`; a positive event-task snapshot cache; Anti-Edit
+capture-read elimination; and retention for terminal occurrences. The negative
+event-task cache left this list on 2026-12-02 (see below). Wake/poll cadence is deliberately NOT a
 candidate here: it is user/owner-facing behavior and any change would require a
 separate explicit owner decision.
 
 No additional database optimization is implemented by this entry.
+
+### B6 follow-up — recurring hot path, second pass (2026-12-02)
+
+**Status:** Implemented, tested offline; **not live-verified**.
+
+This follow-up implements the verified request-count candidates listed above
+that R1–R3 left open: the redundant `ai_tasks` read inside `create_occurrence`,
+the read-before-CAS in `claim_occurrence` and `transition_occurrence`, and the
+two per-action run writes on a single-action chain. It also stops the
+ahead-of-time provider round for a multi-action AI task, whose result the
+one-`PreparedAction` metadata column could never store; such a task keeps its
+occurrence-time preparation.
+
+Source-derived effect on top of R1–R3: **13 → 6** PostgREST requests per
+successful single-action occurrence (notifications off; 14 → 7 with them on),
+and **2 → 1** provider calls per dynamic multi-action occurrence. Against the
+pre-R1–R3 baseline that is 16 → 6 / 16 → 7. The ~12 wake requests per 4-minute
+cycle are deliberately unchanged, as is the event dispatcher.
+
+Every CAS predicate, the occurrence idempotency read, occurrence history,
+retries, recovery and restart behavior are unchanged; no schema, cache or
+second executor was introduced. Detail: `INVESTIGATION.md` §2–§7 and
+`IMPLEMENTATION_REPORT.md` Part 1. Full suite: 8,234 passed, 27 skipped, the
+same 6 pre-existing failures.
+
+### Event-task negative cache (2026-12-02)
+
+**Status:** **IMPLEMENTED · TESTED OFFLINE · NOT LIVE VERIFIED.** This is the
+request-count candidate that was listed above as unimplemented.
+
+A confirmed healthy empty `ai_tasks` event-task result is now cached per owner
+for a bounded 30 s monotonic TTL inside `SupabaseTaskRepository.list_event_tasks`.
+The cache is negative-only (a non-empty answer is never stored), owner-scoped
+and bounded to 32 owners; it is not consulted while the repository is degraded
+or in the local-resource cooldown, and fallback/memory answers are never
+stored. Creation, every `update_task` mutation (definition/schedule-type/status
+including pause/resume) and a real `delete_task` invalidate it write-through; a
+failed mutation does not. A generation counter discards an empty in-flight read
+that raced a successful mutation.
+
+Transport-double counts: 6 messages with no event task were 6 requests, now 1;
+0 requests for a message inside the window; 1 after expiry; one per event while
+an event task exists (unchanged); one immediately after a mutation
+(invalidation); cooldown behavior and genuine-failure attempts are unchanged.
+No byte or bandwidth saving was measured, and the migration/runtime were not
+deployed. Detail: `INVESTIGATION.md` §6 and `IMPLEMENTATION_REPORT.md`.
+
+### Supabase quota-restriction breaker (2026-12-03)
+
+**Status:** **IMPLEMENTED · TESTED OFFLINE · NOT LIVE VERIFIED.**
+
+After Supabase answered `exceed_egress_quota` (2026-12-02/03) the application
+issued one event-task query per incoming message — 58,423 attempts, 99.8%
+failed — because the negative cache is only filled by a confirmed healthy empty
+answer and is bypassed while the repository is degraded. The new
+`backend/db/restriction.py` records the provider's explicit marker at the shared
+PostgREST transport and at `run_sync_db`: requests fail fast inside a bounded
+window (60 s doubling to a 900 s cap) with exactly one recovery probe per
+expiry, and any verified response clears it. Task surfaces report `restricted`
+(never "Supabase unavailable"). No schema, scheduler, cache TTL, fallback or
+environment change. Source-derived bound for the observed 145-minute window: at
+most 16 Supabase requests (up to four in flight at detection plus 12 probes)
+instead of 59,275 attempts; no bandwidth measurement was made. Detail:
+`INVESTIGATION.md` Part 5 and `IMPLEMENTATION_REPORT.md`.
 
 ## Current delivery: G4-A / F1 — Single-source evidence foundation
 

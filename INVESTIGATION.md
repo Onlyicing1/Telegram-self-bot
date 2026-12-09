@@ -1,3 +1,461 @@
+# INVESTIGATION — LifeOS outbound traffic and Supabase request behaviour
+
+**Latest part:** Part 5 — Supabase egress-quota retry storm (2026-12-03).
+Parts 1–4 are the earlier investigations, preserved verbatim below. Where Part 5
+supersedes a statement in Part 4 it says so explicitly.
+
+---
+
+# Part 5 — Supabase egress-quota retry storm (2026-12-03, VERIFIED IN SOURCE)
+
+**Status:** root cause verified in the current source; fix implemented and
+tested offline; **not live verified and not deployed**.
+
+No Supabase, Telegram, Render or provider request was made from this workspace.
+The production figures below are supplied evidence (Render logs and the
+`RENDER_EGRESS` attribution counters); every statement about the code is a
+source reference.
+
+## 5.1 Evidence and method
+
+Supplied production evidence:
+
+- Supabase answered with an explicit service restriction: "Service for this
+  project is restricted due to the following violations: exceed_egress_quota.
+  The project owner must upgrade their plan or remove spend caps to restore
+  service."
+- 2026-12-02 22:04 → 2026-12-03 00:29 UTC (145 minutes): 58,423
+  `task_event_query` attempts, 58,298 failed (99.8%); 449 `scheduler_wake`
+  attempts, 423 failed; 403 unlabeled `postgrest` attempts, 358 failed.
+- Five-minute windows: 74 queries / 0 failures at 22:04; 688 / 637 at 22:09;
+  2,665 / all failed at 22:14; then 2,200–2,600 failed per window.
+- ~11 MB of inbound response data attributed to `task_event_query` in that
+  period.
+
+Method: read the complete call graph from the Telethon handler to PostgREST,
+plus every component that uses the shared Supabase client, at `7ad2476`. Where
+the production volume cannot be derived from source alone (the incoming
+message rate), that is stated as an assumption, not a conclusion.
+
+## 5.2 The complete task-event request path (verified)
+
+```
+Telegram NewMessage (self account, every chat)
+  → backend/bot/handlers/task_events.py::_task_event_handler
+      (registered with events.NewMessage(), no direction filter)
+  → backend/bot/handlers/private_message.py::enforce_incoming
+      (no I/O for groups/channels/outgoing; it can only stop a private message)
+  → TaskAnswerResolver.handle_event
+      (reads the repository only for an owner reply to a known question)
+  → TaskEventDispatcher.handle_event
+      → repository.list_event_tasks(owner_id, 20)      ← EVERY message
+          → SupabaseTaskRepository._run
+              → backend/db/client.py::run_sync_db
+                  → one shared HTTP/1.1 PostgREST session
+      → trigger matching only after the rows are returned
+```
+
+Facts that follow from the source:
+
+- **The query precedes every relevance check.** `handle_event` calls
+  `list_event_tasks` before it parses a schedule or evaluates a trigger
+  (`backend/ai/task_event_dispatcher.py`), so a message that cannot match any
+  task still costs the query.
+- **There is one repository instance, not many.** `RuntimeSupervisor` builds the
+  repository once and hands the same object to the dispatcher, the scheduler,
+  the AI tools and the answer resolver. The storm was repeated execution of one
+  caller (one per incoming message), not several authorities.
+- **Concurrent handlers are real.** Each update is dispatched in its own task,
+  so several `list_event_tasks` calls can be in flight; they are independent
+  requests, not a duplicate of one call.
+- **No other `NewMessage` handler adds a per-message Supabase request.**
+  `anti_edit_delete`, `ghost_seen`, history, evidence and todo register no
+  `NewMessage` handler; the AI, reaction and emoji paths handle outgoing
+  messages. The event-task query is the only unconditional one.
+
+## 5.3 Why the previous negative cache did not prevent the storm
+
+This is the decisive finding. The cache (commit `e0eccca`, documented by
+`7ad2476`) is correct for its own contract — a **confirmed healthy empty**
+answer — and useless for an outage, by construction:
+
+1. **It is only filled by success.** `_remember_empty_event_tasks` runs only
+   after a durable query returned zero rows. A failed query never creates an
+   entry (verified: `list_event_tasks` → `except` → `_degrade` → fallback).
+2. **It is not consulted while degraded.**
+   `_event_tasks_negatively_cached` returns `False` when `self._fallback_active`
+   is true or the local-resource cooldown is open.
+3. **The first refusal sets `fallback_active = True`.** A quota refusal is an
+   ordinary exception at the repository, so `_mark_fallback` records the
+   degraded state.
+4. **Only a success clears it.** `_mark_supabase_ok` — and nothing else — resets
+   `_fallback_active`. While the project refuses every request, no success is
+   possible, so the flag stays set for the whole episode.
+5. **The existing cooldown does not apply.** `_LOCAL_RESOURCE_COOLDOWN_SECONDS`
+   is armed only for local OS errnos (`_is_local_resource_failure`); a provider
+   refusal is classified `unavailable` and arms nothing.
+6. **Nothing else throttles the query.** The dispatcher has per-message caps
+   (20 tasks, 5 executions) but no request suppression; the repository's `_run`
+   checks only the local cooldown.
+
+Net effect: **one refusal permanently disables the only suppression mechanism,
+and the next message issues the next query.** At the observed message rate that
+is 6.7 requests/second; the cache was empty, and even a populated entry would
+only have reduced that to one request per 30 s, not to zero.
+
+The cache's own TTL (30 s) is therefore not the bug and was deliberately left
+unchanged. The missing piece was a *failure* state: a project-wide refusal is
+not a transient error and must stop requests instead of being retried by every
+event.
+
+## 5.4 Quota-error handling before this fix (verified)
+
+`postgrest` raises `APIError` for any non-2xx response; `.message` carries the
+body's message (the restriction text), and `.details` carries the raw body when
+the JSON cannot be parsed. The chain reaches the repository unchanged.
+
+| Failure class | Before this fix |
+|---|---|
+| Ordinary transient transport error (`ConnectError`, `RemoteProtocolError`) | Degraded to memory; one attempt per event; classified `unavailable` |
+| HTTP/read timeout (`ReadTimeout`, application deadline) | Same as above; the worker keeps the socket until the transport deadline |
+| Authentication / authorization (`42501`, `PGRST301`, expired key) | Same as above; indistinguishable from an outage |
+| **Supabase service restriction (`exceed_egress_quota`)** | **Same as above: one new request per event, forever** |
+| Empty successful result | Cached for 30 s (the negative cache) |
+| Other permanent database error (bad column, invalid input) | Validation errors re-raise; transport-shaped errors degrade |
+
+There was **no retry loop inside the repository** — the "retry" was the next
+Telegram message, and the next scheduler wake. That is why the traffic tracked
+message volume rather than a fixed cadence, and why no backoff existed to
+intervene.
+
+## 5.5 Other Supabase operations in the same window (verified)
+
+- **`scheduler_wake` (449 attempts / 423 failed).** `TaskScheduler.run_once`
+  performs at most three reads per wake (`list_due_retry_occurrences`,
+  `list_due_tasks` labelled `scheduler_wake`, `next_run_hint` labelled
+  `scheduler_wake`) and sleeps up to `WAKE_INTERVAL_SECONDS = 60`. 449 / 145 min
+  ≈ 3.1 per minute, exactly the source cadence. Every one of them failed, and
+  nothing suppressed them: the scheduler degrades to the in-memory repository
+  and tries again on the next wake.
+- **`postgrest` (403 attempts / 358 failed).** This is the attribution label for
+  requests whose call site passes no label: `backend/ai/config_store.py`,
+  `usage_repository`, `provider_stats_repository`, `panel_settings_repository`,
+  `ghost_seen_v2`, `startup_check`, evidence reads. They use
+  `asyncio.to_thread` rather than `run_sync_db`, but the **same** Supabase
+  client, the same project and the same restriction.
+- **Conclusion:** the restriction is project-wide, so the failure was not one
+  broken caller but every caller continuing to ask a project that had already
+  refused. The fix therefore belongs at a shared boundary, not in the dispatcher
+  alone.
+
+## 5.6 The fix: one breaker at the shared boundaries
+
+New `backend/db/restriction.py`, enforced at two points that every Supabase
+caller already crosses:
+
+1. `backend/db/transport.py::HTTP1Session.send` — the one shared PostgREST
+   transport, which also covers the `asyncio.to_thread` callers.
+2. `backend/db/client.py::run_sync_db` (and inside its worker
+   `_timed_db_call`) — so a refused call never occupies a worker thread, and a
+   call queued before the restriction was recorded still refuses before the
+   socket.
+
+Semantics:
+
+- **Explicit detection only.** A failure is a restriction when its exception
+  chain (message/details/hint/args/response text, bounded to 8 links) contains
+  the provider's own marker (`exceed_egress_quota`). No status-code guessing, no
+  reclassification of transport errors, timeouts, auth failures, empty results
+  or other database errors.
+- **Bounded window, fail fast.** While open, every caller raises
+  `SupabaseRestricted` without a request. Existing callers already handle an
+  exception by degrading/falling back, so no caller needed new logic.
+- **One cooperative recovery probe.** When the window expires exactly one
+  caller is admitted; every other caller keeps failing fast. There is no
+  per-caller retry and no stampede.
+- **Bounded escalation.** A probe that is refused again doubles the next window
+  from 60 s to a 900 s (15 min) cap. The schedule is an engineering choice for
+  request volume versus recovery latency, not a production-tuned value; no
+  billing-cycle date is known or assumed.
+- **Honest recovery.** Any response that is not a restriction proves the project
+  is serving again and clears the state immediately. A success received
+  *before* the window expired (a straggler admitted earlier) deliberately does
+  **not** clear it. A probe that fails without a restriction response re-arms
+  the current window instead of leaving every later call as a new probe.
+- **Bounded state.** One monotonic deadline, one cooldown value, one probe flag,
+  one episode counter, under one lock. Nothing is stored durably, so a restart
+  resets to a single probe attempt.
+
+Repository changes (no new repository, no new authority):
+
+- `FALLBACK_REASON_RESTRICTED = "restricted"` keeps a provider refusal distinct
+  from `unavailable` and from `local_resource`.
+- `_classify_degradation` recognises the marker (and the breaker's own
+  exception), and `_mark_fallback`/`_degrade` report a restriction **once per
+  episode** instead of once per incoming event, without arming the local
+  cooldown.
+- `backend/ai/task_management_interface.py::fallback_note` gained a truthful
+  note for the restricted reason (it previously would have said "Supabase
+  unavailable").
+
+Unchanged: the 30 s negative cache and all its invalidation, the in-memory
+fallback semantics, task uniqueness/version/CAS behaviour, the scheduler and its
+cadence, the dispatcher, occurrence creation and the event handler registration.
+
+## 5.7 Deterministic request counts (counter transport, not live)
+
+| Scenario | Before | After |
+|---|---|---|
+| First event after the restriction | 1 request | 1 request (the detection) |
+| 25 further events in the same window | 25 requests | **0** |
+| 30 concurrent events | 1 request per generated task | **≤ 4** (the dispatch pool width) |
+| Second wave of 30 concurrent events | 30 | **0** |
+| `list_due_tasks` / `next_run_hint` / `list_tasks` during the window | 1 each | **0** |
+| `run_sync_db` call during the window | 1 worker + 1 request | **0** (refused before dispatch) |
+| Transport caller (`asyncio.to_thread`) during the window | 1 request | **0** |
+| Probe after the window expires | n/a | **1**, shared by all callers |
+| Probe refused again | n/a | next window 120 s, then 240 s … capped at 900 s |
+| Probe succeeds | n/a | state cleared, normal traffic resumes |
+| Ordinary transient failure | 1 attempt/event | 1 attempt/event (unchanged) |
+| Durable empty read while healthy | cached 30 s | cached 30 s (unchanged) |
+
+For the observed 145-minute window the schedule above yields **at most 16
+requests** (up to four requests already in flight when the restriction was
+first recorded, plus 12 probes) where 59,275 Supabase attempts were recorded
+(58,423 + 449 + 403). That is a source-derived bound on request count, **not** a
+bandwidth measurement.
+
+## 5.8 What is not concluded
+
+- No live Supabase or Render measurement was performed; the request bound above
+  is arithmetic over the implemented schedule.
+- The incoming-message rate is not independently measured in this workspace;
+  the attribution counters and the source path are consistent with one query per
+  message, and the 99.8% failure rate rules out a retry loop inside the
+  repository.
+- Nothing here claims the egress quota was exceeded by the application, nor that
+  the plan/limit is wrong. The cause of the quota consumption is outside this
+  investigation.
+- Supabase **Storage** requests use a different supabase-py session and are not
+  covered by this breaker. No Storage operation appears in the observed storm.
+- The breaker is process-local. A second process or replica would keep its own
+  window (this bot is a single process).
+
+## 5.9 Recovery and remaining limits
+
+- When the owner restores the project, the next probe (at most 15 minutes after
+  the previous one) succeeds and clears the state; normal traffic resumes on the
+  following request. A restart resets the state and costs one refused request.
+- Existing task definitions become visible again on the first successful query,
+  and the negative cache is repopulated only from a genuine empty answer.
+- No recovery burst: events that arrived during the window were already answered
+  by the fallback and are not replayed; the first post-recovery request is the
+  probe, and the next events share the ordinary 30 s negative window.
+- The 900 s cap is a trade-off: faster recovery detection would cost more probes
+  while the restriction persists. It is documented rather than tuned.
+
+---
+
+# Prior investigations (preserved verbatim)
+
+> Everything below is the earlier record, unchanged. It describes behaviour as of
+> its own date. Two statements are superseded by Part 5: a genuine store failure
+> no longer produces one request per event when the failure is an explicit
+> `exceed_egress_quota` restriction, and the degraded reason for that case is now
+> `restricted` rather than `unavailable`. The negative cache, its 30 s TTL and its
+> invalidation rules are unchanged.
+
+# INVESTIGATION — Recurring Task Request Usage
+
+> Source-verified diagnosis of the requests generated by the recurring
+> Taskloom task system. Baseline: `main` `cac17e3` (2026-12-02), which already
+> carries the R1–R3 hot-path work (`8e0b974`, 2026-11-29). This delivery builds
+> on that baseline; it does not repeat or revert it. No live Telegram, Supabase,
+> AI-provider or Render request was made to produce this document. Every count
+> is derived from the actual call graph and exercised with transport doubles,
+> not from function names, logs or guesswork.
+
+## 1. Scope and method
+
+The recurring system is one scheduler and one execution coordinator:
+
+```
+RuntimeSupervisor._start_task_scheduler
+  → TaskScheduler.run()                       backend/ai/task_scheduler.py
+      → run_once()
+          → _run_due_retries()                list_due_retry_occurrences (1 query)
+          → _run_due_sweeps()                 list_due_tasks (1 query per sweep)
+              → _process_due_task(task)
+                  → create_occurrence(...)    occurrence persistence
+                  → _execute_claimed(...)     claim CAS + coordinator
+                      → TaskExecutionCoordinator.execute(...)
+                          → ToolExecutor → registered tool → service / Telegram
+                  → advance_next_run(...)     task boundary CAS
+          → _sleep_seconds()                  next_run_hint (1 query)
+```
+
+The three recurring action types the owner asked about are the registered tools
+the task's action snapshot can carry:
+
+| Action | Tool | What execution actually does |
+|---|---|---|
+| Bio update | `bio_set_text` | `bio_service.do_text` — Telegram profile update + existing `bio_state` persistence |
+| Username update | `username_set_text` | `username_service.do_text` — Telegram profile update + existing `username_state` persistence |
+| Message writing | `send_message` | one `TelegramAPI.send_message` to the task's trusted destination |
+
+All three share the same scheduler, occurrence claim, CAS transitions and
+`ToolExecutor`; none has a private loop, queue or AI call. The Bio/Username
+profile **cron** (`backend/profile/scheduler.py`) is a separate feature and is
+not used by these tasks.
+
+## 2. Is a fixed message regenerated by AI?
+
+No. The decision is explicit and source-verified:
+
+- `TaskExecutionCoordinator.execute` reads the task definition once and sets
+  `generation_authorized = bool(task.ai_instruction.strip())`
+  (`backend/ai/task_execution.py`). Only a task that **persists** an
+  `ai_instruction` enters `AIActionPreparator`; a task without one executes its
+  stored `action_snapshot` arguments verbatim.
+- Creation grounds `ai_instruction` in the original owner request
+  (`backend/ai/task_contract.ground_ai_instruction`). A generic fixed message
+  (for example "every 4 minutes send hello") derives no content policy and has
+  no Bio/Username change intent, so a model-supplied instruction is **dropped**
+  and the task stays static.
+- The Glass wizard stores fixed text in STATIC mode (`text` non-empty, no
+  `ai_instruction`) and stores `text: ""` plus an instruction only in AI mode
+  (`backend/ai/task_wizard.build_candidate`). Dynamic generation is therefore
+  an explicit, separate mode.
+
+The one confirmed AI waste is different: **prepare-ahead for a multi-action AI
+task**. `TaskExecutionCoordinator.prepare_ahead` generated content ahead of the
+boundary and returned it without persisting it, because
+`preparation_metadata` stores exactly ONE `PreparedAction`. The boundary then
+prepared again. That is one provider round per occurrence whose result could
+never be used; R1–R3 did not change this path.
+
+AI requests are only ever provider `chat()` calls. They are distinct from
+Supabase/PostgREST requests (task/occurrence state) and from Telegram MTProto
+requests (the actual message/profile mutation).
+
+## 3. Database requests
+
+One PostgREST round trip per repository builder `.execute()`.
+
+### 3.1 Already removed by the R1–R3 baseline
+
+- **R2** proves notifier opt-out from the task row the caller already holds:
+  −2 reads when notifications are off, −1 when they are on.
+- **R3** writes `advance_next_run` with one CAS PATCH and no pre-read: −1.
+- Net at `cac17e3`: **16 → 13** requests per single-action execution with
+  notifications off, **16 → 14** with them on (the ROADMAP B6 figure).
+
+### 3.2 Confirmed redundant requests removed by this delivery
+
+For one successful single-action occurrence (the fixed-message case) at
+`cac17e3`:
+
+| Step | Reads | Writes | Why it was redundant |
+|---|---:|---:|---|
+| `create_occurrence` | 2 (`ai_tasks`, `ai_task_occurrences`) | 1 (insert) | the scheduler had just loaded the same task in `list_due_tasks` |
+| `claim_occurrence` | 1 (occurrence) | 1 (CAS update) | the caller already held the same row from creation |
+| coordinator `execute` | 1 (`ai_tasks`) | 0 | needed once for destination/instruction — retained |
+| `_persist_runs` before the action | 1 | 1 | for a one-action chain the durable claim already says `running`, and the terminal write carries the complete run record |
+| `_persist_runs` after the action | 1 | 1 | same; the terminal write is the durable record |
+| terminal `transition_occurrence` | 1 | 1 | the row was provably `running` from the claim |
+| `advance_next_run` | 0 | 1 | already one CAS write (R3) — retained |
+| outcome notifier | 0 | 0 | already skipped for an opted-out task (R2) — retained |
+| **total** | **7** | **6** | **13 requests** |
+
+The four verified redundancies removed here are the `ai_tasks` read in
+`create_occurrence`, the occurrence read before the claim CAS, the occurrence
+read before the terminal CAS, and the two per-action `_persist_runs`
+read+write pairs for a single-action chain. They total **7 requests**.
+
+### 3.3 Wake traffic
+
+The shared wake loop performs `list_due_retry_occurrences` + `list_due_tasks`
++ `next_run_hint` = 3 requests per wake (at most one wake per 60 s). A 4-minute
+task runs about four wakes per occurrence cycle, so ~12 wake requests remain.
+Cycle totals are therefore about **25 → 18** requests; the wake floor is
+untouched.
+
+## 4. Necessary database requests that remain
+
+These are not optimization targets; removing them would weaken correctness:
+
+- `list_due_tasks` / `list_due_retry_occurrences` — the scheduler's durable
+  source of what is due. There is no in-memory task authority.
+- `create_occurrence`'s **occurrence** read — the idempotency guard. The unique
+  `(task_id, occurrence_key)` row is what prevents a crash/restart or a
+  duplicate wake from sending the same message twice. The insert itself is the
+  durable occurrence history.
+- `claim_occurrence`'s CAS **write** — the cross-worker duplicate-execution
+  guard (`status` must still be `claimed`/`retry_pending`/`interrupted`).
+- coordinator `get_task` — resolves the trusted destination chat and the
+  `ai_instruction`. The occurrence snapshot deliberately carries neither, and
+  re-reading is what prevents a stale definition from executing after an edit.
+- terminal/retry/park **writes** — the durable outcome, attempt count,
+  `retry_at`, per-action run record and question/wait checkpoint.
+- `advance_next_run`'s CAS **write** — the durable recurring boundary; without
+  it a restart would re-execute the same boundary.
+- recovery queries, `list_event_tasks`, and the scheduler's 60 s wake queries.
+
+## 5. Requests whose necessity is not established (deliberately retained)
+
+1. **The 60-second poll ceiling.** `next_run_hint` already says when the next
+   boundary is, but the loop still caps the sleep at 60 s. Raising the cap
+   would delay (a) a newly created task that has no wake signal, (b) a
+   `waiting_answer` resume whose CAS sets `retry_at = now`, and (c) a
+   `retry_pending` backoff. The 3-query wake is small and bounded; changing it
+   would trade correctness/latency for request count, so it was left unchanged
+   and is recorded here as a deliberate retention, not an oversight.
+2. **`list_event_tasks` on incoming/outgoing Telegram messages.** This is the
+   event dispatcher, not the recurring scheduler. It is one query per event and
+   is already documented as required in `tests/test_external_call_efficiency.py`.
+   It was not modified.
+
+## 6. Smallest safe changes selected
+
+1. Pass the task the scheduler already loaded into `create_occurrence`; pass
+   the occurrence the scheduler or coordinator already holds into
+   `claim_occurrence` and every transition. Each write keeps its exact CAS
+   predicate (`status`/`version`), so the database still decides races; only
+   the redundant read-before-write is removed. A caller-supplied row is proven
+   to belong to the addressed owner/task/key before it is used.
+2. Do not write the per-action run record for a **single-action** chain: the
+   claim already persists `running`, and the terminal/retry/failure write
+   carries the complete record. Multi-action chains keep every write because
+   that is what prevents replaying an action that already succeeded.
+3. Do not run prepare-ahead for a multi-action AI task, whose result the
+   one-action metadata column cannot store.
+
+R2 (notifier) and R3 (advance) were already delivered upstream and are not
+re-implemented. No schema change, no migration, no second
+scheduler/executor/cache, and no in-memory task authority was introduced. Task
+definitions, occurrence history, CAS versions, retries, recovery and
+idempotency are unchanged.
+
+## 7. Expected effect (source-derived, not live-measured)
+
+| Case | Pre-R1–R3 | `cac17e3` | After |
+|---|---:|---:|---:|
+| DB requests per successful single-action occurrence (notifications off) | 16 | 13 | **6** |
+| DB requests per successful single-action occurrence (notifications on) | 16 | 14 | **7** |
+| DB requests per 4-minute cycle (incl. ~12 wake requests) | ~28 | ~25 | **~18** |
+| AI provider calls — fixed message | 0 | 0 | 0 |
+| AI provider calls — dynamic single-action occurrence | 1 | 1 | 1 |
+| AI provider calls — dynamic multi-action occurrence | 2 | 2 | **1** |
+| Telegram sends — fixed message | 1 | 1 | 1 |
+
+The remaining per-occurrence requests are the ones §4 proves necessary. The
+wake queries dominate when the task cadence is long; they are retained for the
+reliability reasons in §5.
+
+---
+
+# Prior investigation (preserved)
+
 # INVESTIGATION — Render bandwidth usage, the accounting gap, and the Bandwidth panel
 
 **Date:** 2026-12-01
@@ -747,6 +1205,13 @@ The query is one PostgREST request:
 `ai_tasks select * where owner_id and status='active' and
 schedule_type='event' order id limit 20` (`task_repository.py:1280`).
 
+**Since 2026-12-02 this request is issued at most once per bounded window per
+owner.** `SupabaseTaskRepository.list_event_tasks` caches a CONFIRMED HEALTHY
+empty answer for 30 s (monotonic deadline), so a quiet account's message burst
+costs one request instead of one per message. A non-empty answer is never
+cached. See §6 for the design, invalidation coverage, measurements and the
+remaining race.
+
 The other NewMessage handlers do not add a per-message Supabase request:
 
 * `anti_edit_delete` loads its configuration once (a failed load is gated by a
@@ -854,3 +1319,126 @@ Observe one or more five-minute windows with the flag enabled:
 
 Part 3's "Appearance image renditions" row is superseded by the image
 feature removal (`d2343bf`): the route and Storage access no longer exist.
+
+
+## 6. Negative event-task cache (implemented 2026-12-02, tested offline)
+
+### 6.1 Verified call path, before and after
+
+Before (every Telegram `NewMessage`):
+
+```
+task_events handler
+  → private-message policy (no I/O for groups/outgoing)
+  → TaskAnswerResolver (reads only for an owner reply to a known question)
+  → TaskEventDispatcher.handle_event
+      → repository.list_event_tasks(owner_id, 20)
+          → PostgREST ai_tasks select ... status='active' schedule_type='event'
+      → parse/match only if rows were returned
+```
+
+After, the same path, with the repository answering from an owner-scoped
+negative entry when one is valid:
+
+```
+… same handler → dispatcher
+      → repository.list_event_tasks
+          ├─ healthy + unexpired empty entry for THIS owner → [] (0 requests)
+          └─ otherwise → the same PostgREST query
+                           └─ empty result → store the entry
+                           └─ non-empty result → never stored
+```
+
+Nothing above the repository changed: event registration
+(`events.NewMessage()` with no directional filter), the private-message gate,
+the answer resolver, trigger matching, occurrence creation/idempotency,
+`TaskExecutionCoordinator`, `ToolExecutor` and notification behavior are
+untouched.
+
+### 6.2 Design
+
+- **Negative only.** Only a durable query that returned zero active event
+  tasks is stored. A non-empty answer is never cached, so there is no positive
+  snapshot and no second task authority; Supabase remains the only source of
+  truth.
+- **Owner-scoped.** The map key is `owner_id`; a hit for one owner is never
+  visible to another. The map is bounded to 32 owners (expired entries are
+  pruned first, then the oldest entry is evicted), so arbitrary owner ids
+  cannot grow it indefinitely.
+- **Bounded TTL on a monotonic clock.** 30 s (`time.monotonic()`); no wall
+  clock, no scheduler, no background refresh.
+- **Health-gated.** The entry is not consulted while the repository is
+  `fallback_active` or inside the existing local-resource cooldown. A genuine
+  store failure therefore never reads as a cached healthy empty; the failure
+  is attempted, classified and logged exactly as before, and a failed read
+  never creates an entry. A fallback/memory answer is never stored.
+- **Write-through invalidation.** Every successful mutation that can change the
+  active event-task set removes the owner's entry before the caller continues:
+  - `create_task` (durable success and degraded/fallback success);
+  - `update_task` (the single path for label/definition edits, schedule-type
+    changes, status transitions, pause/resume/complete/fail/expire —
+    `transition_task` and the management service delegate to it);
+  - `delete_task` (only a real row removal; not-found/stale CAS writes
+    nothing and does not invalidate).
+  A failed mutation (validation error, failed CAS, failed delete) leaves the
+  entry intact.
+- **In-flight safety.** A generation counter is captured when the query starts
+  and re-checked before the empty result is stored. Every invalidation bumps
+  it, so an empty result that raced a successful mutation is discarded instead
+  of overwriting the newer state.
+
+### 6.3 Request counts (transport-double measurements, not live)
+
+| Scenario | Before | After |
+|---|---|---|
+| 6 messages, no active event task | 6 | **1** |
+| Message inside the 30 s window | 1 | **0** |
+| First message after expiry | 1 | **1** |
+| Message with ≥1 active event task | 1 | **1** (negative-only cache never stores rows) |
+| Immediately after create / resume / schedule change / delete | 1 | **1** (entry invalidated) |
+| Inside local-resource cooldown | **0** durable attempts | **0** (unchanged) |
+| Genuine store failure | 1 attempt per event | **1 per event** (unchanged; never cached) |
+
+These are repository request counts, not bytes. No bandwidth saving is claimed
+or measured; framed HTTP/TLS/TCP overhead is outside this cache.
+
+### 6.4 Tests
+
+`tests/test_task_event_negative_cache.py` (13 tests) drives the real
+`SupabaseTaskRepository` with the existing in-memory fallback and a transport
+double, asserting the `task_event_query` call-site label count (not dispatcher
+invocations):
+
+- one request for repeated empty events; expiry re-queries; non-empty results
+  are never stored;
+- creation, pause→resume, event↔non-event schedule changes and deletion are
+  visible on the next event; failed validation and a stale CAS do not
+  invalidate;
+- concurrent empty fill vs. creation discards the stale empty;
+- owners do not share entries; the map stays at ≤32 owners;
+- genuine failures are never cached and keep being attempted; the existing
+  cooldown suite (`tests/test_task_fallback_cooldown.py`) is unchanged and
+  passes.
+
+`tests/test_external_call_efficiency.py` was updated: its dispatcher contract
+(one repository call per event, never per task) is unchanged, and its table now
+states the repository may answer inside the 30 s window without a request.
+
+### 6.5 Remaining race and limitations
+
+- **Cross-process/cross-replica writes are invisible to the cache.** This bot
+  is a single process, and every in-process mutation invalidates
+  synchronously. A task created by another process (or a direct database
+  write) is not seen until the 30 s TTL expires.
+- **Creation window.** Between the durable insert committing and
+  `_invalidate_event_tasks` running there is no `await`, but a concurrent
+  event task cannot observe a stale entry in that interval in a single event
+  loop; the generation check also discards an empty read that started before
+  the mutation.
+- **Outage detection is deferred, not hidden.** While an entry is valid no
+  request is made, so a store outage beginning inside the window is first
+  observed on the next post-TTL query. The entry is never served once the
+  repository knows it is degraded, and no failure is reclassified.
+- **Unverified live.** No Supabase/Render/Telegram measurement was performed;
+  the TTL value (30 s) is a bounded engineering choice, not a production-tuned
+  number, and actual byte savings were not measured.

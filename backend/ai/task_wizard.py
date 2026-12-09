@@ -53,6 +53,11 @@ MAX_SOURCE_CHARS = 64
 MAX_LABEL_CHARS = 256
 MAX_INTERVAL_MINUTES = 7 * 24 * 60
 MAX_LENGTH_VALUE = 1000
+#: The bounded post-send delete delay this wizard can express (one day, the
+#: same cap the relative wait contract enforces).
+MAX_DELETE_AFTER_MINUTES = 24 * 60
+#: The ONE registered single-message delete action a wizard workflow may use.
+DELETE_MESSAGE_ACTION = "delete_message_by_id"
 
 STEP_ACTION = "action"
 STEP_CONTENT = "content"
@@ -65,6 +70,22 @@ STEP_EDIT = "edit"
 
 STATIC_MODE = "static"
 AI_MODE = "ai"
+
+#: What happens to a message this task sends. The default keeps it; the other
+#: two build the SAME durable chain: send -> relative wait -> exact delete.
+POST_SEND_KEEP = "keep"
+POST_SEND_INSTANT = "instant"
+POST_SEND_DELAY = "delay"
+POST_SEND_VALUES = (POST_SEND_KEEP, POST_SEND_INSTANT, POST_SEND_DELAY)
+POST_SEND_LABELS = {
+    POST_SEND_KEEP: "Keep Message",
+    POST_SEND_INSTANT: "Delete Instantly",
+    POST_SEND_DELAY: "Delete After Delay",
+}
+#: "Instantly" still uses the durable path: two seconds is enough for Telegram
+#: to return the sent message's identity, and the wait still begins only after
+#: the send action completed.
+INSTANT_DELETE_SECONDS = 2
 
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 
@@ -172,6 +193,11 @@ class TaskDraft:
     # Display-font key for a static message action (the canonical
     # ``backend.helper.font_style`` allow-list; no second Unicode system).
     font: str = "default"
+    # The post-send choice. A custom delay is stored in whole minutes; the
+    # fixed instant delete is two seconds. Both use the ONE deterministic
+    # two-step workflow, which uses only registered actions.
+    post_send: str = POST_SEND_KEEP
+    delete_after_minutes: int = 0
     # Non-zero when this draft is EDITING an existing task: the same draft
     # contract and the same CAS update path, never a second task definition.
     editing_task_id: int = 0
@@ -242,6 +268,33 @@ def parse_max_length(text: str) -> int | None:
         raise TaskWizardError("enter the maximum length as a whole number") from exc
     if not 1 <= value <= MAX_LENGTH_VALUE:
         raise TaskWizardError(f"the maximum length must be 1–{MAX_LENGTH_VALUE} characters")
+    return value
+
+
+def post_send_label(behavior: str, delay_minutes: int = 0) -> str:
+    """The selected behavior in one short review line."""
+    if behavior == POST_SEND_INSTANT:
+        return f"Delete after {INSTANT_DELETE_SECONDS} seconds"
+    if behavior == POST_SEND_DELAY:
+        if isinstance(delay_minutes, int) and not isinstance(delay_minutes, bool) and delay_minutes > 0:
+            return f"Delete after {delay_minutes} minutes"
+        return POST_SEND_LABELS[POST_SEND_DELAY]
+    return POST_SEND_LABELS[POST_SEND_KEEP]
+
+
+def parse_delete_after(text: str) -> int:
+    """A bounded post-send delete delay in minutes (0 clears it)."""
+    raw = " ".join((text or "").split()).lower()
+    if raw in {"none", "never", "off", "clear", "-", "0"}:
+        return 0
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise TaskWizardError("enter the delete delay as a whole number of minutes") from exc
+    if not 1 <= value <= MAX_DELETE_AFTER_MINUTES:
+        raise TaskWizardError(
+            f"the delete delay must be 1–{MAX_DELETE_AFTER_MINUTES} minutes, or 0 to keep the message"
+        )
     return value
 
 
@@ -420,12 +473,56 @@ def build_candidate(
         font = normalize_font_key(draft.font)
         if font != DEFAULT_FONT_KEY:
             arguments["font"] = font
+    actions = [{"name": definition.tool, "arguments": arguments}]
+    behavior = draft.post_send
+    # Existing callers/tests set only the custom delay; it still means
+    # "Delete After Delay" unless the owner explicitly chose another behavior.
+    if behavior == POST_SEND_KEEP and draft.delete_after_minutes:
+        behavior = POST_SEND_DELAY
+    if definition.key != "message":
+        if behavior != POST_SEND_KEEP:
+            raise TaskWizardError(
+                "post-send deletion requires a static message task"
+            )
+    elif behavior not in POST_SEND_VALUES:
+        raise TaskWizardError("choose what happens to the sent message")
+    elif behavior != POST_SEND_KEEP:
+        if mode != STATIC_MODE:
+            raise TaskWizardError(
+                "deleting the sent message requires a static message task"
+            )
+        minutes = draft.delete_after_minutes
+        if behavior == POST_SEND_INSTANT:
+            seconds = INSTANT_DELETE_SECONDS
+        else:
+            if (
+                isinstance(minutes, bool)
+                or not isinstance(minutes, int)
+                or not 1 <= minutes <= MAX_DELETE_AFTER_MINUTES
+            ):
+                raise TaskWizardError(
+                    f"the delete delay must be 1–{MAX_DELETE_AFTER_MINUTES} minutes"
+                )
+            seconds = minutes * 60
+        # The EXACT id and chat the send produced: bounded references to action
+        # 1's declared output. The wait is RELATIVE, so every recurrence waits
+        # its own delay. No chat history is searched.
+        actions.append(
+            {
+                "name": DELETE_MESSAGE_ACTION,
+                "arguments": {
+                    "message_id": {"$ref": {"action": 1, "field": "message_id"}},
+                    "chat_id": {"$ref": {"action": 1, "field": "chat_id"}},
+                },
+                "not_before_seconds": seconds,
+            }
+        )
     candidate: dict[str, Any] = {
         "label": _label(draft, definition),
         "schedule_type": draft.schedule_type,
         "schedule": schedule,
         "timezone": timezone,
-        "actions": [{"name": definition.tool, "arguments": arguments}],
+        "actions": actions,
         "notification_destination": (
             {"chat_id": int(chat_id)}
             if definition.key == "message" and isinstance(chat_id, int) and chat_id != 0
@@ -473,6 +570,41 @@ def draft_from_task(task: Any, *, step: str = STEP_SCHEDULE) -> TaskDraft:
     if key is None:
         raise TaskWizardError("this task's action cannot be edited here")
     definition = ACTION_DEFINITIONS[key]
+    # A chain this editor cannot FAITHFULLY reproduce is refused instead of
+    # being silently reduced to its first action (which would delete a real
+    # part of the owner's definition on save).
+    post_send = POST_SEND_KEEP
+    delete_after_minutes = 0
+    if len(actions) > 2:
+        raise TaskWizardError("this task's action chain cannot be edited here")
+    if len(actions) == 2:
+        follow = actions[1] if isinstance(actions[1], dict) else {}
+        follow_args = follow.get("arguments") if isinstance(follow.get("arguments"), dict) else {}
+        seconds = follow.get("not_before_seconds")
+        expected_message = {"$ref": {"action": 1, "field": "message_id"}}
+        expected_chat = {"$ref": {"action": 1, "field": "chat_id"}}
+        if (
+            key != "message"
+            or follow.get("name") != DELETE_MESSAGE_ACTION
+            or follow_args.get("message_id") != expected_message
+            or (
+                follow_args.get("chat_id") is not None
+                and follow_args.get("chat_id") != expected_chat
+            )
+            or isinstance(seconds, bool)
+            or not isinstance(seconds, int)
+        ):
+            raise TaskWizardError("this task's action chain cannot be edited here")
+        if seconds == INSTANT_DELETE_SECONDS:
+            post_send = POST_SEND_INSTANT
+        elif (
+            seconds % 60 == 0
+            and 1 <= seconds // 60 <= MAX_DELETE_AFTER_MINUTES
+        ):
+            post_send = POST_SEND_DELAY
+            delete_after_minutes = seconds // 60
+        else:
+            raise TaskWizardError("this task's delete delay cannot be edited here")
     arguments = first.get("arguments") if isinstance(first.get("arguments"), dict) else {}
     instruction = getattr(task, "ai_instruction", None)
     if isinstance(instruction, str) and instruction.strip():
@@ -532,6 +664,8 @@ def draft_from_task(task: Any, *, step: str = STEP_SCHEDULE) -> TaskDraft:
         label=str(getattr(task, "label", "") or ""),
         text=str(arguments.get("text") or ""),
         font=normalize_font_key(arguments.get("font")) if arguments.get("font") else DEFAULT_FONT_KEY,
+        post_send=post_send,
+        delete_after_minutes=delete_after_minutes,
         source=source,
         language=language,
         max_length=max_length,
@@ -618,6 +752,17 @@ def review_lines(
         font = candidate["actions"][0]["arguments"].get("font")
         if font:
             lines.append(("Font", f"{font_label(font)} · {font_preview(font)}"))
+        sent_actions = candidate["actions"]
+        if len(sent_actions) > 1:
+            seconds = int(sent_actions[1].get("not_before_seconds") or 0)
+            after_send = (
+                f"Delete after {INSTANT_DELETE_SECONDS} seconds"
+                if seconds == INSTANT_DELETE_SECONDS
+                else f"Delete after {seconds // 60} minutes"
+            )
+        else:
+            after_send = POST_SEND_LABELS[POST_SEND_KEEP]
+        lines.append(("After send", after_send))
     lines.append(("Schedule", schedule_summary(candidate["schedule_type"], candidate["schedule"])))
     lines.append(("Timezone", candidate["timezone"]))
     lines.append(("First run", first_run_summary(candidate["schedule_type"], candidate["schedule"])))

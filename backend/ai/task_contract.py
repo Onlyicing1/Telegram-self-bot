@@ -366,7 +366,14 @@ ACTION_RUNS_KEY = "actions"
 #: select, so it never ran and never will in this occurrence.
 BRANCH_SKIPPED_STATUS = "skipped"
 ACTION_RUN_STATUSES = frozenset(
-    {"pending", "running", "succeeded", "failed", BRANCH_SKIPPED_STATUS}
+    {
+        "pending", "running", "succeeded", "failed",
+        BRANCH_SKIPPED_STATUS,
+        # The side effect may have happened, but its result was not durably
+        # recorded (a lost write or an ambiguous Telegram timeout). Never a
+        # success, never a safe retry: the occurrence stops and reports it.
+        "uncertain",
+    }
 )
 MAX_REFERENCE_FIELD_CHARS = 64
 MAX_ACTION_OUTPUT_FIELDS = 3
@@ -579,13 +586,21 @@ def build_action_run(
     *,
     output: dict[str, Any] | None = None,
     error: str = "",
+    wait_until: Any = None,
 ) -> dict[str, Any]:
-    """One bounded per-action run record, validated as it is built."""
+    """One bounded per-action run record, validated as it is built.
+
+    ``wait_until`` records the ABSOLUTE instant a relative wait resolved to,
+    so a resumed occurrence waits out the remainder of the SAME wait instead
+    of computing a fresh one.
+    """
     value: dict[str, Any] = {"position": position, "tool": tool, "status": status}
     if status == "succeeded":
         value["output"] = dict(output or {})
-    elif status == "failed":
+    elif status in ("failed", "uncertain"):
         value["error"] = " ".join(str(error or "").split())[:MAX_ACTION_ERROR_CHARS]
+    if wait_until is not None and str(wait_until).strip():
+        value["wait_until"] = " ".join(str(wait_until).split())[:MAX_WAIT_CHARS]
     return validate_action_run(value)
 
 
@@ -593,7 +608,7 @@ def validate_action_run(value: Any) -> dict[str, Any]:
     """Normalize ONE action run record; every deviation fails closed."""
     if not isinstance(value, dict):
         raise TaskContractError("an action run must be an object")
-    allowed = {"position", "tool", "status", "output", "error"}
+    allowed = {"position", "tool", "status", "output", "error", "wait_until"}
     if set(value) - allowed:
         raise TaskContractError("an action run carries unsupported fields")
     position = value.get("position")
@@ -609,17 +624,22 @@ def validate_action_run(value: Any) -> dict[str, Any]:
     error = value.get("error")
     if output is not None and status != "succeeded":
         raise TaskContractError("only a succeeded action carries an output")
-    if error is not None and status != "failed":
-        raise TaskContractError("only a failed action carries an error")
+    if error is not None and status not in ("failed", "uncertain"):
+        raise TaskContractError("only a failed or uncertain action carries an error")
     normalized = {"position": position, "tool": tool.strip(), "status": status}
     if status == "succeeded":
         if not isinstance(output, dict) or len(output) > MAX_ACTION_OUTPUT_FIELDS:
             raise TaskContractError("an action output must be a bounded object")
         normalized["output"] = bounded_action_output(output, tuple(output))
-    elif status == "failed":
+    elif status in ("failed", "uncertain"):
         if not isinstance(error, str):
             raise TaskContractError("an action error must be text")
         normalized["error"] = " ".join(error.split())[:MAX_ACTION_ERROR_CHARS]
+    wait_until = value.get("wait_until")
+    if wait_until is not None:
+        if not isinstance(wait_until, str) or not wait_until.strip() or len(wait_until) > MAX_WAIT_CHARS:
+            raise TaskContractError("an action wait_until must be a bounded timestamp string")
+        normalized["wait_until"] = " ".join(wait_until.split())
     if len(json.dumps(normalized, ensure_ascii=False, separators=(",", ":")).encode()) > MAX_ACTION_RUNS_BYTES:
         raise TaskContractError("an action run exceeds its bounded size")
     return normalized
@@ -1310,7 +1330,11 @@ def pending_question_correlation_error(
 
 # ── Durable wait boundaries ─────────────────────────────────────────────────
 # One action may carry ONE optional reserved field, ``not_before``: an ISO-8601
-# timestamp naming the earliest instant at which THAT action may run. It is
+# timestamp naming the earliest instant at which THAT action may run. It may
+# instead carry ``not_before_seconds``, a bounded RELATIVE delay: a recurring
+# task needs that because an absolute instant stored at creation would be past
+# on every later run. The relative form resolves to an absolute instant once,
+# on the occurrence's own run record, before the chain parks. It is
 # data in the task definition, never model-resolved at execution: validated at
 # creation against the task's own timezone (and normalized to an absolute UTC
 # instant there, so the stored definition no longer depends on the timezone),
@@ -1321,6 +1345,14 @@ def pending_question_correlation_error(
 # state the schema constraint, the claim CAS, the recovery exemption and the
 # wake loop already agree on) and resumes through the Phase 3A skip rule.
 WAIT_KEY = "not_before"
+#: The RELATIVE form: seconds to wait, measured when the chain reaches that
+#: action. A recurring task needs this — an absolute instant stored at creation
+#: would be in the past on every run after the first. The resolved boundary is
+#: persisted before the occurrence parks, so a restart resumes the SAME wait.
+WAIT_SECONDS_KEY = "not_before_seconds"
+#: A bounded wait: at most one day. Longer delays belong in the schedule, not
+#: in a parked occurrence.
+MAX_WAIT_SECONDS = 24 * 3600
 #: An ISO-8601 date+time with an optional offset fits far inside this.
 MAX_WAIT_CHARS = 64
 #: No boundary may name an instant further ahead than this (the interval
@@ -1378,15 +1410,56 @@ def resolve_wait_boundary(value: Any, *, timezone_name: Any) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
+def _relative_wait_seconds(value: Any) -> int:
+    """The ONE accepted relative wait: a bounded whole number of seconds."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TaskContractError("a relative wait must be a whole number of seconds")
+    if not 1 <= value <= MAX_WAIT_SECONDS:
+        raise TaskContractError(
+            f"a relative wait must be 1–{MAX_WAIT_SECONDS} seconds"
+        )
+    return value
+
+
+def resolve_relative_waits(actions: Any) -> tuple[list[int | None], str]:
+    """``(seconds by action, error)`` for one action chain.
+
+    Re-proved before execution with the SAME rule creation enforced. Only the
+    presence of the relative key is decided here; its absolute boundary is
+    computed once by the coordinator and persisted on the action's run record.
+    """
+    if not isinstance(actions, list) or not actions:
+        return [], ""
+    values: list[int | None] = []
+    for position, action in enumerate(actions, start=1):
+        if not isinstance(action, dict):
+            return [], "each action must be an object"
+        if WAIT_SECONDS_KEY not in action:
+            values.append(None)
+            continue
+        if WAIT_KEY in action:
+            return [], (
+                f"action {position}: a wait must be either absolute "
+                f"('{WAIT_KEY}') or relative ('{WAIT_SECONDS_KEY}'), not both"
+            )
+        try:
+            values.append(_relative_wait_seconds(action[WAIT_SECONDS_KEY]))
+        except TaskContractError as exc:
+            return [], f"action {position}: {exc}"
+    return values, ""
+
+
 def resolve_action_waits(
     actions: Any, *, timezone_name: Any, reference: Any
 ) -> tuple[list[datetime | None], list[dict[str, Any]] | None, str]:
     """``(boundaries, normalized actions, error)`` for one action chain.
 
     Enforced at task creation — where the returned actions carry each
-    boundary as an absolute UTC ISO string, so persistence never stores an
-    instant that depends on the task's timezone — and re-proved verbatim
-    before any execution. Ordering is part of the contract: a boundary may
+    absolute boundary as an absolute UTC ISO string, so persistence never
+    stores an instant that depends on the task's timezone — and re-proved
+    verbatim before any execution. A relative boundary is validated here and
+    kept as seconds; the execution boundary resolves and persists its
+    absolute instant. Ordering is part of the contract: a boundary may
     not be EARLIER than a previous action's boundary (the chain would
     contradict its own order), and none may be more than
     ``MAX_WAIT_AHEAD_SECONDS`` ahead of the reference. A past boundary stays
@@ -1402,6 +1475,21 @@ def resolve_action_waits(
     for position, action in enumerate(actions, start=1):
         if not isinstance(action, dict):
             return [], None, "each action must be an object"
+        if WAIT_SECONDS_KEY in action:
+            if WAIT_KEY in action:
+                return [], None, (
+                    f"action {position}: a wait must be either absolute "
+                    f"('{WAIT_KEY}') or relative ('{WAIT_SECONDS_KEY}'), not both"
+                )
+            try:
+                seconds = _relative_wait_seconds(action[WAIT_SECONDS_KEY])
+            except TaskContractError as exc:
+                return [], None, f"action {position}: {exc}"
+            # No absolute instant exists at creation. The execution boundary
+            # resolves it, persists it and re-proves it.
+            boundaries.append(None)
+            normalized.append({**action, WAIT_SECONDS_KEY: seconds})
+            continue
         value = action.get(WAIT_KEY)
         if value is None:
             boundaries.append(None)

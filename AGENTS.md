@@ -520,6 +520,14 @@ error.
   `S####` format.
 - Heavy Supabase calls run via `asyncio.to_thread` with a bounded timeout so
   they cannot block the event loop.
+- A confirmed provider restriction (`exceed_egress_quota`) is handled by ONE
+  process-wide breaker (`backend/db/restriction.py`) at the shared PostgREST
+  transport and at `run_sync_db`: requests fail fast with `SupabaseRestricted`
+  inside a bounded window (60 s, doubling to a 900 s cap) with exactly ONE
+  recovery probe when it expires. A verified response clears it; a straggler
+  success never does. Repositories keep their existing fallback, and
+  `FALLBACK_REASON_RESTRICTED` keeps a quota refusal distinct from an outage in
+  the task surfaces.
 
 ---
 
@@ -616,7 +624,17 @@ error.
   waiting action left `pending` and no attempt consumed; the single scheduler
   claims it when due and the chain resumes at that action. A restart leaves a
   parked wait untouched (it is excluded from recovery), and a running
-  occurrence keeps its `restart_side_effect_uncertain` contract.
+  occurrence keeps its `restart_side_effect_uncertain` contract. The SAME
+  action may instead carry `not_before_seconds` (1–86400) for a RELATIVE wait:
+  the absolute instant is resolved once when the chain reaches it — after the
+  preceding action completed, never from the occurrence's start time — and
+  stored on that action's run record (`wait_until`), so a restart serves the
+  remainder of the SAME wait instead of starting a new one. **Uncertain side effects**: a
+  `send_message` or `ask_owner` action is non-idempotent; a Telegram
+  timeout, an interrupted `running` action, or a lost progress write for such
+  an action is recorded `uncertain` and the occurrence fails as
+  `action_side_effect_uncertain` — it is NEVER retried, so a message cannot be
+  delivered twice. A proven refusal keeps the ordinary terminal-failure path.
   **Bounded conditional branching**: at most ONE action of a chain may be a
   condition — `{"condition": {"source": {"action": <earlier action>,
   "field": <a field that action's tool declares chainable>}, "operator":
