@@ -571,6 +571,7 @@ class TaskExecutionCoordinator:
         context: ToolContext,
         client_provider=None,
         preparator: AIActionPreparator | None = None,
+        clock=None,
     ) -> None:
         self.repository = repository
         self.executor = executor
@@ -578,6 +579,12 @@ class TaskExecutionCoordinator:
         self.context = context
         self.client_provider = client_provider
         self.preparator = preparator
+        #: Wall clock used to resolve a RELATIVE wait. It is read when the
+        #: chain REACHES the waiting action, i.e. after the preceding action
+        #: returned. The scheduler's ``now`` is the occurrence's start instant
+        #: and would shorten the wait by the action's own duration; tests
+        #: inject a fixed or advancing clock here.
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
 
     def _fresh_context(self) -> ToolContext:
         """Return a context bound to the CURRENT self client when a provider
@@ -1283,7 +1290,19 @@ class TaskExecutionCoordinator:
                 # the remainder of the SAME wait instead of waiting again.
                 recorded_wait = recorded.get("wait_until") if isinstance(recorded, dict) else None
                 persisted = _parse_wait_instant(recorded_wait)
-                boundary = persisted or (reference + timedelta(seconds=seconds))
+                if persisted is not None:
+                    boundary = persisted
+                else:
+                    # A relative wait starts NOW — when the chain reached this
+                    # action, after every earlier action completed — not at the
+                    # occurrence's start/wake instant. A slow send must not
+                    # shorten the two minutes that follow it.
+                    reached_at = self._clock()
+                    if not isinstance(reached_at, datetime):
+                        reached_at = datetime.now(timezone.utc)
+                    elif reached_at.tzinfo is None:
+                        reached_at = reached_at.replace(tzinfo=timezone.utc)
+                    boundary = reached_at + timedelta(seconds=seconds)
                 wait_text = boundary.isoformat()
                 if not isinstance(recorded, dict) or recorded.get("wait_until") != wait_text:
                     state[position] = build_action_run(

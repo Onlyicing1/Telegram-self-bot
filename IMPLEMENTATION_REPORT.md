@@ -86,9 +86,11 @@ retries.
    `message_id`; a later reference then fails closed — it is never guessed.
 2. **A relative wait resolved once.** Any action may carry
    `not_before_seconds` (1–86400) instead of `not_before`. Creation validates
-   the bound. Execution resolves it to an absolute instant **once**, writes it
-   on that action's run record as `wait_until`, and parks the occurrence on the
-   existing `retry_pending` + `retry_at` pair. A restart reads the persisted
+   the bound. Execution resolves it to an absolute instant **once, at the
+   moment the chain reaches that action** — after the preceding action
+   returned — writes it on that action's run record as `wait_until`, and parks
+   the occurrence on the existing `retry_pending` + `retry_at` pair. A restart
+   reads the persisted
    instant and serves the remainder of the SAME wait. No new status, table,
    scheduler or blocking sleep.
 3. **Explicit uncertainty at the action level.** A new run status,
@@ -100,6 +102,10 @@ retries.
    - the executor's own deadline cancelling a non-idempotent tool (`error=timeout`);
    - a `running` non-idempotent action found at the start of a retry;
    - a `succeeded` non-idempotent action whose progress write was lost.
+
+   This is action-level metadata and a failure reason only: the occurrence
+   status stays the existing `failed`, and no value is added to the database
+   occurrence-status set.
 4. **Proven failures keep the existing path.** A Telegram API refusal that
    proves nothing was sent (e.g. a validation/flood error raised before
    delivery) stays an ordinary terminal failure. The ordinary retry contract is
@@ -132,13 +138,13 @@ retries.
 | `backend/ai/tools/question.py` | `non_idempotent = True` | A retried question is a second Telegram message |
 | `backend/ai/tools/base.py` | Documents the optional `non_idempotent` property and adds `declared_non_idempotent()` | One shared declaration read by creation/execution |
 | `backend/ai/task_contract.py` | Adds `not_before_seconds` (+ `resolve_relative_waits`, 1–86400 bound, mutual exclusion with `not_before`); adds the `uncertain` run status; adds the bounded `wait_until` field on a run record | Durable relative wait and explicit uncertainty, no schema change |
-| `backend/ai/task_execution.py` | Resolves and persists a relative boundary once; refuses to replay a `running`/`uncertain` non-idempotent action; stops on a lost progress write for such an action; reports `action_side_effect_uncertain` on timeout/exception | Closes the three duplicate-send paths |
+| `backend/ai/task_execution.py` | Resolves and persists a relative boundary once, taken from the clock when the waiting action is reached (after the preceding action returned); refuses to replay a `running`/`uncertain` non-idempotent action; stops on a lost progress write for such an action; reports `action_side_effect_uncertain` on timeout/exception | Closes the three duplicate-send paths and gives the wait its full duration |
 | `backend/ai/task_candidate.py` | Preserves `not_before_seconds` at the untrusted-candidate boundary and bounds it | The wizard/AI candidate must not silently drop a wait |
 | `backend/ai/task_creation.py` | Accepts the relative wait through the same creation validator | Creation re-proves the same contract as execution |
 | `backend/ai/task_wizard.py` | `delete_after_minutes` draft field; builds the closed two-action workflow; review row; edit-mode round-trip/refusal | User-facing deterministic creation |
 | `backend/bot/handlers/taskloom.py` | “Delete after…” input, prompt, display and clear row | Same, in the existing Glass wizard |
 | `AGENTS.md` | §9 records the relative wait and the uncertain-side-effect rule | The source-of-truth document must not drift from the code |
-| `tests/test_task_workflow_chain.py` | **New, 16 tests** | The focused contract below |
+| `tests/test_task_workflow_chain.py` | **New, 20 tests** | The focused contract below |
 | `tests/test_task_send_execution.py` | Replaced the test that expected a timed-out send to retry, with the uncertain contract + a proven-failure test | The old expectation encoded the duplicate-message bug |
 | `tests/test_task_trigger_events.py` | Replaced the send-timeout retry test with the uncertain contract; added an idempotent-action retry test | Preserve the retry assertion without retrying a send |
 
@@ -169,6 +175,9 @@ action 2  delete_message_by_id     {message_id: {"$ref": {"action": 1,
 - Progress is written after every completed action of a multi-action chain.
 - A restart resumes at the first action that is not durably `succeeded`; the
   parked wait is excluded from recovery and keeps its original instant.
+- A relative wait starts when the chain reaches the waiting action, after the
+  preceding action completed: a 45 s send followed by 120 s parks at 165 s,
+  never at 120 s.
 - Bounds unchanged: at most 5 actions, 32 KiB action payload, 3 output fields
   with 128-char text, 6 KiB run record, 1–86400 s relative wait, 3 attempts.
 - Owner isolation, occurrence-key uniqueness, versioning and CAS are unchanged.
@@ -177,7 +186,7 @@ action 2  delete_message_by_id     {message_id: {"$ref": {"action": 1,
 
 ## 6. Tests and exact results
 
-New `tests/test_task_workflow_chain.py` — **16 passed**, covering:
+New `tests/test_task_workflow_chain.py` — **20 passed**, covering:
 
 1. send records only `message_id` + `chat_id` (no Telethon object/text);
 2. send without an id invents nothing;
@@ -196,15 +205,22 @@ New `tests/test_task_workflow_chain.py` — **16 passed**, covering:
 13. the wizard builds the exact two-action workflow, survives the untrusted
     candidate boundary, and round-trips through edit prefill;
 14. editing an unrepresentable chain is refused, never shortened;
-15. out-of-range delete delays are refused.
+15. out-of-range delete delays are refused;
+16. a relative wait starts after the send completes (45 s send + 120 s wait
+    parks at NOW+165, not NOW+120);
+17. three early wakes spend no attempt, keep one boundary, and never re-send;
+18. the scheduler leaves an early relative wait untouched and finishes the
+    workflow on attempt 1 at the due wake;
+19. uncertainty keeps the frozen occurrence contract: status `failed`, no
+    `uncertain` occurrence status, uncertainty only in action metadata.
 
 Existing suites:
 
 | Check | Result |
 |---|---|
-| 17 task suites (chains, waits, delete, answers, questions, conditions, recovery, repository, scheduler, creation, candidate, wizard, Taskloom UI/editor/input, reliability, execution) | **517 passed, 1 failed** — the pre-existing `test_recovered_interrupted_occurrence_is_picked_up_by_run_once` |
-| `tests/test_task_trigger_events.py` + `test_task_send_execution.py` + the new file | **63 passed** |
-| Full suite | **8,291 passed, 27 skipped, 6 failed** in 203.33 s |
+| 17 task suites (chains, waits, delete, answers, questions, conditions, recovery, repository, scheduler, creation, candidate, wizard, Taskloom UI/editor/input, reliability, execution) | **521 passed, 1 failed** — the pre-existing `test_recovered_interrupted_occurrence_is_picked_up_by_run_once` |
+| `tests/test_task_trigger_events.py` + `test_task_send_execution.py` + the new file | **67 passed** |
+| Full suite | **8,295 passed, 27 skipped, 6 failed** in 190.09 s |
 | `python -m compileall -q backend` | exit 0 |
 | `git diff --check` | clean (exit 0) |
 
@@ -235,9 +251,11 @@ unchanged.
   stops the workflow as `action_side_effect_uncertain`. If the terminal write
   itself cannot reach the database, the row stays `running` and the same
   restart contract resolves it later. In neither case is the send repeated.
-- The relative wait is measured from the occurrence's execution reference, not
-  from the exact instant the send completed. A slow send shortens the visible
-  delay by its own duration; it never lengthens it.
+- The relative wait is measured from the wall-clock instant the chain reaches
+  the waiting action, after the preceding action returned. A slow send delays
+  the delete by its own duration; it never shortens the wait. The instant is
+  taken once and persisted, so a restart keeps it. The clock is per process;
+  a process clock jump between the send and the wait shifts the boundary.
 - A proven-but-ambiguous transport error that is NOT reported as a timeout
   (for example a raw connection reset inside the tool) remains an ordinary
   terminal failure: it cannot duplicate the message, but the workflow does not

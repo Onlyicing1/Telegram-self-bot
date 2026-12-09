@@ -24,15 +24,20 @@ from types import SimpleNamespace
 
 import pytest
 
-from backend.ai.database.task_repository import InMemoryTaskRepository
+from backend.ai.database.task_repository import (
+    OCCURRENCE_STATUSES,
+    InMemoryTaskRepository,
+)
 from backend.ai.task_candidate import MAX_ACTIONS, TaskCandidate, TaskCandidateError
 from backend.ai.task_contract import (
+    ACTION_RUN_STATUSES,
     MAX_WAIT_SECONDS,
     resolve_action_waits,
     resolve_relative_waits,
 )
 from backend.ai.task_creation import TaskCreationError, TaskCreationService
 from backend.ai.task_execution import TaskExecutionCoordinator
+from backend.ai.task_scheduler import TaskScheduler
 from backend.ai.task_wizard import (
     STATIC_MODE,
     TaskDraft,
@@ -71,6 +76,27 @@ class FakeTelegramAPI:
         if self.sent_id is None:
             return {"chat_id": chat_id}
         return {"id": int(self.sent_id), "chat_id": chat_id}
+
+
+class MutableClock:
+    def __init__(self, value: datetime):
+        self.value = value
+
+    def __call__(self) -> datetime:
+        return self.value
+
+
+class SlowSendTelegramAPI(FakeTelegramAPI):
+    """A send that takes wall-clock time before it returns its message id."""
+
+    def __init__(self, clock: MutableClock, **kwargs):
+        super().__init__(**kwargs)
+        self.clock = clock
+
+    async def send_message(self, chat_id, text):
+        result = await super().send_message(chat_id, text)
+        self.clock.value += timedelta(seconds=45)
+        return result
 
 
 class RecordingDeleteTool:
@@ -162,13 +188,18 @@ async def _start(repo, actions, *, key="k"):
     return task, claimed
 
 
-def _coordinator(repo, telegram, delete, *, owner=OWNER, factory=CountingExecutor):
+def _coordinator(repo, telegram, delete, *, owner=OWNER, factory=CountingExecutor, clock=None):
     ctx = ToolContext(telegram=telegram, owner_id=owner, tz_str="UTC")
     registry = ToolRegistry()
     registry.register(SendMessageTool(ctx))
     registry.register(delete)
     executor = factory(registry, ctx)
-    return TaskExecutionCoordinator(repo, executor, owner, ctx), executor
+    return (
+        TaskExecutionCoordinator(
+            repo, executor, owner, ctx, clock=clock or (lambda: NOW)
+        ),
+        executor,
+    )
 
 
 # ── 1. The send exposes ONLY the exact message identity ─────────────────────
@@ -297,6 +328,88 @@ async def test_a_completed_send_is_never_replayed_on_a_retry():
     await coordinator.execute(resumed, now=BOUNDARY + timedelta(seconds=1))
 
     assert telegram.sends == [(CHAT, TEXT)]
+    assert delete.calls == [{"message_id": 501}]
+
+
+@pytest.mark.asyncio
+async def test_a_relative_wait_starts_after_the_send_completes():
+    repo = InMemoryTaskRepository()
+    clock = MutableClock(NOW)
+    telegram = SlowSendTelegramAPI(clock, sent_id=501)
+    delete = RecordingDeleteTool()
+    coordinator, _ = _coordinator(repo, telegram, delete, clock=clock)
+    task, claimed = await _start(repo, [_send(), _delete()])
+
+    first = await coordinator.execute(claimed, now=NOW)
+
+    assert first.status == "waiting"
+    parked = await repo.get_occurrence(OWNER, task.id, "k")
+    # The send took 45s, so the two-minute wait ends at NOW+165 — never at
+    # NOW+120, which would give only 75 seconds after the send completed.
+    assert parked.retry_at == NOW + timedelta(seconds=45 + WAIT_SECONDS)
+    assert parked.retry_at > BOUNDARY
+    assert parked.result_metadata["waiting_until"] == parked.retry_at.isoformat()
+
+
+@pytest.mark.asyncio
+async def test_wait_parks_use_no_attempt_and_never_replay_the_send():
+    repo = InMemoryTaskRepository()
+    telegram = FakeTelegramAPI(sent_id=501)
+    delete = RecordingDeleteTool()
+    coordinator, _ = _coordinator(repo, telegram, delete)
+    task, claimed = await _start(repo, [_send(), _delete()])
+
+    assert (await coordinator.execute(claimed, now=NOW)).status == "waiting"
+
+    # Three early wakes are three durable claims. A wait is not a failure:
+    # each one re-parks on the SAME instant, spends no attempt, and the
+    # succeeded send is skipped rather than repeated.
+    for seconds in (10, 20, 30):
+        again = await repo.claim_occurrence(OWNER, task.id, "k")
+        assert (
+            await coordinator.execute(again, now=NOW + timedelta(seconds=seconds))
+        ).status == "waiting"
+        parked = await repo.get_occurrence(OWNER, task.id, "k")
+        assert parked.status == "retry_pending"
+        assert parked.retry_at == BOUNDARY
+        assert parked.attempt == 1
+        assert parked.error_metadata.get("error_class") is None
+        assert telegram.sends == [(CHAT, TEXT)]
+
+    due = await repo.claim_occurrence(OWNER, task.id, "k")
+    done = await coordinator.execute(due, now=BOUNDARY + timedelta(seconds=1))
+
+    assert done.status == "succeeded"
+    assert telegram.sends == [(CHAT, TEXT)]
+    assert delete.calls == [{"message_id": 501}]
+    stored = await repo.get_occurrence(OWNER, task.id, "k")
+    assert stored.attempt == 1  # the whole workflow used one attempt
+
+
+@pytest.mark.asyncio
+async def test_the_scheduler_serves_a_relative_wait_without_spending_an_attempt():
+    repo = InMemoryTaskRepository()
+    telegram = FakeTelegramAPI(sent_id=501)
+    delete = RecordingDeleteTool()
+    coordinator, _ = _coordinator(repo, telegram, delete)
+    task, claimed = await _start(repo, [_send(), _delete()])
+    await coordinator.execute(claimed, now=NOW)
+    sends_after_park = list(telegram.sends)
+
+    scheduler = TaskScheduler(repo, OWNER, coordinator, outcome_notifier=None)
+    # An early wake is not a failure retry: it does not touch the occurrence.
+    assert await scheduler.run_once(now=NOW + timedelta(seconds=30)) == 0
+    parked = await repo.get_occurrence(OWNER, task.id, "k")
+    assert parked.status == "retry_pending" and parked.attempt == 1
+    assert parked.error_metadata.get("error_class") is None
+    assert telegram.sends == sends_after_park
+
+    # The due wake resumes the SAME occurrence, skips the succeeded send, and
+    # finishes inside the one attempt the whole workflow ever had.
+    assert await scheduler.run_once(now=BOUNDARY + timedelta(seconds=1)) == 1
+    stored = await repo.get_occurrence(OWNER, task.id, "k")
+    assert stored.status == "succeeded" and stored.attempt == 1
+    assert telegram.sends == sends_after_park
     assert delete.calls == [{"message_id": 501}]
 
 
@@ -489,6 +602,31 @@ async def test_an_interrupted_non_idempotent_action_is_not_replayed():
     assert result.error == "action_side_effect_uncertain"
     assert telegram.sends == []  # never repeated
     assert delete.calls == []
+
+
+@pytest.mark.asyncio
+async def test_uncertainty_keeps_the_frozen_occurrence_status_contract():
+    from backend.telegram_api.exceptions import TelegramTimeoutError
+
+    # The DB-facing occurrence status set is unchanged: uncertainty is NOT an
+    # occurrence status and can never be written to the row's status column.
+    assert "uncertain" not in OCCURRENCE_STATUSES
+    assert "action_side_effect_uncertain" not in OCCURRENCE_STATUSES
+
+    repo = InMemoryTaskRepository()
+    telegram = FakeTelegramAPI(error=TelegramTimeoutError("send timed out"))
+    coordinator, _ = _coordinator(repo, telegram, RecordingDeleteTool())
+    task, claimed = await _start(repo, [_send()])
+    result = await coordinator.execute(claimed, now=NOW)
+
+    assert result.status in OCCURRENCE_STATUSES
+    assert result.status == "failed"
+    stored = await repo.get_occurrence(OWNER, task.id, "k")
+    assert stored.status == "failed"  # the existing terminal status
+    # Uncertainty is the failure REASON plus bounded action-level metadata.
+    assert stored.error_metadata["error_class"] == "action_side_effect_uncertain"
+    assert stored.error_metadata["actions"][0]["status"] == "uncertain"
+    assert "uncertain" in ACTION_RUN_STATUSES
 
 
 # ── 6. The executor boundary stays the only execution path ─────────────────
