@@ -7,7 +7,8 @@
 **Starting HEAD:** `06cb713df188d414ef87102d0b524bb48d7ad362`
 (`docs: record the verified Model Tester and Scheduler delivery SHAs`)
 
-**Feature commit:** the commit that adds this report.
+**Feature commit:** `45d54516cecc120120015693a3af3ef34f5e3611`
+(`06cb713..45d5451` pushed to `origin/main`).
 
 **Status:** implemented and validated offline. **No live Telegram, Render,
 Supabase or provider verification was performed.** No SQL was executed, no
@@ -211,10 +212,13 @@ git diff --check
 - Focused suites (post-send, wizard, editor UX, input UX, UI, milestone,
   selection, dynamic model fallback, model selection/UI, model tester, task
   request optimizations/efficiency): **316 passed**.
-- Full suite: see §7 for the exact result of the final run on the delivered
-  tree. The remaining failures are pre-existing on `06cb713` and unrelated
-  (migration/doc inventory counts, a November bandwidth rollover fixture and a
-  six-hour diagnostic bound).
+- Full suite on the delivered tree (`45d5451`, clean worktree):
+  **8,358 passed, 27 skipped, 5 failed**. All five failures reproduce on the
+  untouched base `06cb713` and are unrelated to this change:
+  `test_database_architecture_doc` (new migration not yet in the audit table),
+  `test_database_setup_order`, `test_private_message_db_security` (documented
+  counts), `test_outbound_bandwidth_policy` (November rollover fixture) and
+  `test_render_bandwidth_sources_diagnostic` (six-hour bound).
 - `py_compile`: exit 0. `git diff --check`: exit 0.
 
 New tests cover: auto default; manual catalog validation; same-provider scope;
@@ -245,9 +249,20 @@ names the migration.
 
 ## 7. Delivery
 
-The feature commit, the pushed state of `origin/main` and the final
-working-tree state are recorded in the follow-up documentation commit after
-the push (repository convention: a commit cannot contain its own SHA).
+- Feature commit: `45d54516cecc120120015693a3af3ef34f5e3611`.
+- Base: `06cb713df188d414ef87102d0b524bb48d7ad362` (the starting
+  `origin/main`).
+- Push: `06cb713..45d5451  HEAD -> main`; `origin/main` re-fetched at the same
+  SHA with an empty diff against the delivered tree.
+- The worktree used for the delivery was clean at `45d5451`; the chat's main
+  working tree keeps its pre-existing unrelated changes untouched.
+- This documentation commit only records the SHAs (a commit cannot contain its
+  own SHA); it changes no code.
+
+One known consequence of the mandatory migration: the three migration/doc
+inventory tests stay red until the migration is applied and the audit table
+in `DATABASE_ARCHITECTURE.md` is updated. That document was deliberately not
+modified by this delivery.
 
 Not live verified: Telegram rendering of the new panels, an actual provider
 call using a manual task, Supabase storage of a manual routing (the column is
