@@ -376,7 +376,7 @@ async def test_a_failed_primary_is_not_retried_in_the_same_occurrence(monkeypatc
     pm.set_model_candidates("p", ["m1"])
     attempted: list[dict[str, Any]] = []
 
-    prepared = await _coordinator(pm)._prepare_calls(
+    prepared, _evidence = await _coordinator(pm)._prepare_calls(
         TEMPLATES, INSTRUCTION, attempted_candidates=attempted,
     )
 
@@ -400,7 +400,7 @@ async def test_consecutive_failures_advance_through_distinct_candidates(monkeypa
     pm = _manager(provider)
     pm.set_model_candidates("p", ["m1", "m2"])
 
-    prepared = await _coordinator(pm)._prepare_calls(TEMPLATES, INSTRUCTION)
+    prepared, _evidence = await _coordinator(pm)._prepare_calls(TEMPLATES, INSTRUCTION)
 
     assert provider.calls == ["primary", "m1", "m2"]
     assert prepared[0]["arguments"] == {"text": "hello"}
@@ -453,8 +453,8 @@ async def test_a_new_occurrence_may_use_the_primary_again(monkeypatch):
     pm.set_model_candidates("p", ["m1"])
     coordinator = _coordinator(pm)
 
-    first = await coordinator._prepare_calls(TEMPLATES, INSTRUCTION)
-    second = await coordinator._prepare_calls(TEMPLATES, INSTRUCTION)
+    first, _evidence = await coordinator._prepare_calls(TEMPLATES, INSTRUCTION)
+    second, _evidence = await coordinator._prepare_calls(TEMPLATES, INSTRUCTION)
 
     assert first == second
     assert provider.calls == ["primary", "m1", "primary", "m1"]
@@ -528,3 +528,45 @@ async def test_an_attempted_pair_is_excluded_and_reported(monkeypatch):
         if entry.get("reason") == "attempted_in_this_execution"
     ]
     assert [entry["model"] for entry in skipped] == ["primary"]
+
+
+@pytest.mark.asyncio
+async def test_manual_routing_does_not_repeat_a_failed_primary_in_the_next_round(monkeypatch):
+    """Per-task routing obeys the same execution-scoped exclusions.
+
+    A task that named its primary and one fallback still regenerates invalid
+    output in bounded rounds; the configured primary must not be asked twice
+    in that occurrence merely because a new round started.
+    """
+    monkeypatch.setattr(manager_module, "_RETRY_BACKOFF_SECONDS", 0.0)
+    provider = _ScriptedProvider(
+        "openai", "gpt-4o-mini",
+        responses=[_ok("not json"), _ok(_actions_payload())],
+    )
+    pm = _manager(provider)
+    routing = {
+        "mode": "manual",
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "fallback": True,
+        "fallback_scope": "same_provider",
+        "fallbacks": [{"provider": "openai", "model": "gpt-4o"}],
+    }
+    attempted: list[dict[str, Any]] = []
+
+    prepared, evidence = await _coordinator(pm)._prepare_calls(
+        TEMPLATES, INSTRUCTION,
+        attempted_candidates=attempted,
+        routing=routing,
+    )
+
+    assert provider.calls == ["gpt-4o-mini", "gpt-4o"]
+    assert prepared == [
+        {"name": "send_message", "arguments": {"text": "hello"}},
+    ]
+    assert [entry["outcome"] for entry in attempted] == ["invalid_json", "success"]
+    assert evidence["configured_model"] == "gpt-4o-mini"
+    assert (evidence["actual_provider"], evidence["actual_model"]) == (
+        "openai", "gpt-4o",
+    )
+    assert evidence["fallback_occurred"] is True

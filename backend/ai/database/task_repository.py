@@ -339,6 +339,13 @@ def _is_local_resource_failure(exc) -> bool:
 
 
 def _now(): return datetime.now(timezone.utc)
+def _missing_model_routing_column(exc) -> bool:
+    """True when the datastore itself says ai_tasks has no model_routing.
+
+    Used only to report a MISSING MIGRATION honestly (never to silently drop
+    the value): a task that names a model must not be stored without it.
+    """
+    return (_missing_column(exc) or "").strip().lower() == "model_routing"
 def _copy(value): return copy.deepcopy(value)
 def _json_bytes(value): return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
 def is_todo_schedule_type(value) -> bool:
@@ -374,6 +381,11 @@ def _validate_task_input(data):
     if not isinstance(data.get("schedule"), dict): raise ValueError("schedule must be an object")
     if not isinstance(data.get("notification_destination"), dict): raise ValueError("notification destination must be an object")
     if data.get("ai_instruction") is not None: validate_ai_instruction(data["ai_instruction"])
+    raw_routing = data.get("model_routing")
+    if raw_routing not in (None, {}):
+        from backend.ai.task_model_routing import TaskModelRoutingError, normalize_routing
+        try: data["model_routing"] = normalize_routing(raw_routing)
+        except TaskModelRoutingError as exc: raise ValueError(str(exc)) from exc
     _validate_json_payload(data.get("actions"), array=True, allow_empty_array=todo)
     if _json_bytes(data["schedule"]) > 16384 or _json_bytes(data["notification_destination"]) > 4096: raise ValueError("task JSON payload exceeds its bounded size")
 def _validate_occurrence_input(data):
@@ -475,7 +487,7 @@ class TaskDeletionResult:
 
 @dataclass
 class TaskRecord:
-    id: int; owner_id: int; label: str; schedule_type: str; schedule: dict[str, Any]; timezone: str; actions: list[dict[str, Any]]; notification_destination: dict[str, Any]; status: str = "active"; version: int = 1; next_run_at: datetime | None = None; created_at: datetime = field(default_factory=_now); updated_at: datetime = field(default_factory=_now); terminal_at: datetime | None = None; ai_instruction: str | None = None
+    id: int; owner_id: int; label: str; schedule_type: str; schedule: dict[str, Any]; timezone: str; actions: list[dict[str, Any]]; notification_destination: dict[str, Any]; status: str = "active"; version: int = 1; next_run_at: datetime | None = None; created_at: datetime = field(default_factory=_now); updated_at: datetime = field(default_factory=_now); terminal_at: datetime | None = None; ai_instruction: str | None = None; model_routing: dict[str, Any] = field(default_factory=dict)
     def as_dict(self): return _copy(self.__dict__)
 @dataclass
 class OccurrenceRecord:
@@ -556,6 +568,7 @@ def _history_schedule_from_row(row):
 def _task_from_row(row):
     value = {**row, "id": int(row["id"]), "owner_id": int(row["owner_id"]), "version": int(row.get("version", 1))}
     value.setdefault("ai_instruction", None)
+    value["model_routing"] = dict(value.get("model_routing") or {})
     for key in ("created_at", "updated_at", "next_run_at", "terminal_at"): value[key] = _parse_dt(value.get(key))
     value["schedule"] = dict(value.get("schedule") or {}); value["actions"] = list(value.get("actions") or []); value["notification_destination"] = dict(value.get("notification_destination") or {}); _validate_task_input(value)
     return TaskRecord(**{key: value[key] for key in TaskRecord.__dataclass_fields__})
@@ -658,7 +671,7 @@ class InMemoryTaskRepository(TaskRepository):
         if floor>self._id_floor: self._id_floor=floor
         if self._next_task_id<=self._id_floor: self._next_task_id=self._id_floor+1
     async def create_task(self, owner_id, data):
-        payload={**data,"owner_id":owner_id}; _validate_task_input(payload); r=TaskRecord(self._next_task_id,owner_id,payload["label"].strip(),payload["schedule_type"],_copy(payload["schedule"]),payload["timezone"].strip(),_copy(payload["actions"]),_copy(payload["notification_destination"]),payload.get("status","active"),1,payload.get("next_run_at"),ai_instruction=payload.get("ai_instruction")); self._tasks[r.id]=r; self._next_task_id+=1; return _copy(r)
+        payload={**data,"owner_id":owner_id}; _validate_task_input(payload); r=TaskRecord(self._next_task_id,owner_id,payload["label"].strip(),payload["schedule_type"],_copy(payload["schedule"]),payload["timezone"].strip(),_copy(payload["actions"]),_copy(payload["notification_destination"]),payload.get("status","active"),1,payload.get("next_run_at"),ai_instruction=payload.get("ai_instruction"),model_routing=_copy(payload.get("model_routing") or {})); self._tasks[r.id]=r; self._next_task_id+=1; return _copy(r)
     async def get_task(self, owner_id, task_id):
         r=self._tasks.get(task_id); return _copy(r) if r and r.owner_id==owner_id else None
     async def list_tasks(self, owner_id): return [_copy(r) for r in self._tasks.values() if r.owner_id==owner_id]
@@ -692,7 +705,7 @@ class InMemoryTaskRepository(TaskRepository):
         if not r or r.owner_id!=owner_id or r.version!=expected_version:return None
         if updates.get("status") and not _task_status_transition_allowed(r,updates["status"]):raise ValueError("invalid task status transition")
         merged=r.as_dict();merged.update(updates);merged["owner_id"]=owner_id;_validate_task_input(merged)
-        for k in ("label","schedule_type","schedule","timezone","actions","notification_destination","status","next_run_at","ai_instruction"):setattr(r,k,_copy(merged.get(k,getattr(r,k))))
+        for k in ("label","schedule_type","schedule","timezone","actions","notification_destination","status","next_run_at","ai_instruction","model_routing"):setattr(r,k,_copy(merged.get(k,getattr(r,k))))
         r.version+=1;r.updated_at=_now()
         if r.status in _TERMINAL_TASK_STATUSES and r.terminal_at is None:r.terminal_at=r.updated_at
         return _copy(r)
@@ -1291,7 +1304,9 @@ class SupabaseTaskRepository(TaskRepository):
             fn, timeout=timeout or self._timeout, egress_label=label
         )
     def _task_payload(self, owner_id, data):
-        payload={**data,"owner_id":owner_id};_validate_task_input(payload);return {k:_serialize(v) for k,v in payload.items() if k not in {"id","created_at","updated_at","terminal_at","version"}}
+        payload={**data,"owner_id":owner_id};_validate_task_input(payload)
+        if not payload.get("model_routing"): payload.pop("model_routing", None)
+        return {k:_serialize(v) for k,v in payload.items() if k not in {"id","created_at","updated_at","terminal_at","version"}}
     def _occurrence_payload(self, owner_id, data):
         payload={**data,"owner_id":owner_id};_validate_occurrence_input(payload);return {k:_serialize(v) for k,v in payload.items() if k not in {"id","created_at","updated_at"}}
     async def create_task(self, owner_id, data):
@@ -1308,6 +1323,11 @@ class SupabaseTaskRepository(TaskRepository):
             return record
         except (ValueError,TypeError):raise
         except Exception as exc:
+            if _missing_model_routing_column(exc):
+                raise ValueError(
+                    "the ai_tasks.model_routing column is missing; apply "
+                    "supabase/migrations/20261209000000_add_task_model_routing.sql"
+                ) from exc
             await self._observe_durable_ceiling(owner_id)
             self._degrade(
                 f"TASK_PERSIST_FALLBACK repository={type(self).__name__} "
@@ -1390,6 +1410,7 @@ class SupabaseTaskRepository(TaskRepository):
         if current is None or current.version!=expected_version:return None
         if "status" in updates and not _task_status_transition_allowed(current,updates["status"]):raise ValueError("invalid task status transition")
         merged=current.as_dict();merged.update(updates);merged["owner_id"]=owner_id;_validate_task_input(merged);outgoing={k:_serialize(v) for k,v in updates.items() if k not in {"id","created_at","updated_at","terminal_at","version"}};outgoing["version"]=expected_version+1
+        if "model_routing" in updates: outgoing["model_routing"]=dict(updates.get("model_routing") or {})
         if updates.get("status") in _TERMINAL_TASK_STATUSES and current.terminal_at is None:outgoing["terminal_at"]=_now().isoformat()
         try:
             result=await self._run(lambda:self._client.table("ai_tasks").update(outgoing).eq("id",task_id).eq("owner_id",owner_id).eq("version",expected_version).execute());row=getattr(result,"data",None);self._mark_supabase_ok();updated=_task_from_row(row[0] if isinstance(row,list) else row) if row else None
@@ -1397,6 +1418,11 @@ class SupabaseTaskRepository(TaskRepository):
             return updated
         except (ValueError,TypeError):raise
         except Exception as exc:
+            if _missing_model_routing_column(exc):
+                raise ValueError(
+                    "the ai_tasks.model_routing column is missing; apply "
+                    "supabase/migrations/20261209000000_add_task_model_routing.sql"
+                ) from exc
             self._degrade("Supabase task update failed; using fallback: %s",exc)
             updated=await self._fallback_for(
                 "update_task",

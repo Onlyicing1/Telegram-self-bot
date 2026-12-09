@@ -94,6 +94,7 @@ PREPARATION_FAILURE_CATEGORIES = frozenset({
     "invalid_json",
     "invalid_action_structure",
     "content_policy_rejected",
+    "invalid_model_routing",
     "preparation_failed",
 })
 
@@ -299,6 +300,10 @@ class AIActionPreparator:
 
     def __init__(self, provider_manager: Any) -> None:
         self._providers = provider_manager
+        #: The ProviderManager's own bounded routing record for the LAST call:
+        #: configured pair, actual pair, whether a fallback ran, why, and the
+        #: attempt order. Diagnostics only — never an execution decision.
+        self.last_routing_evidence: dict[str, Any] = {}
 
     async def prepare(
         self,
@@ -309,9 +314,11 @@ class AIActionPreparator:
         tz_str: str,
         policy: PreparationPolicy | None = None,
         attempted_candidates: list[dict[str, Any]] | None = None,
+        routing: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         from backend.ai.providers.base import ProviderResponse
 
+        self.last_routing_evidence = {}
         policy = policy or derive_policy(instruction)
         now = datetime.now(timezone.utc).isoformat()
         messages = [
@@ -350,6 +357,10 @@ class AIActionPreparator:
             self._providers.chat, "attempted_candidates"
         ):
             chat_kwargs["attempted_candidates"] = list(attempted_candidates)
+        if routing is not None:
+            # A task that stored a manual model passes it through the
+            # EXISTING provider seam; auto tasks send nothing.
+            chat_kwargs["routing"] = routing
         try:
             response: ProviderResponse = await asyncio.wait_for(
                 self._providers.chat(messages, **chat_kwargs),
@@ -397,6 +408,8 @@ class AIActionPreparator:
                     entry["outcome"] = category
                     return
 
+        evidence = response_meta.get("routing")
+        self.last_routing_evidence = dict(evidence) if isinstance(evidence, dict) else {}
         if not response.success:
             raise TaskPreparationError(
                 f"task preparation provider failed: {response.provider_name or 'unknown'}",
@@ -506,6 +519,8 @@ class AIActionPreparator:
         *,
         owner_id: int,
         tz_str: str,
+        attempted_candidates: list[dict[str, Any]] | None = None,
+        routing: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Prepare with bounded regeneration until the policy accepts.
 
@@ -528,6 +543,7 @@ class AIActionPreparator:
                     tz_str=tz_str,
                     policy=policy,
                     attempted_candidates=attempted,
+                    routing=routing,
                 )
             except TaskPreparationError as exc:
                 last_error = exc
@@ -1037,15 +1053,18 @@ class TaskExecutionCoordinator:
         # terminal outcome. A NEW execution starts empty, so it may use the
         # configured primary again (subject to the existing cooldowns).
         attempted_candidates: list[dict[str, Any]] = []
+        routing_evidence: dict[str, Any] = {}
         if generation_authorized:
             try:
                 prepared = self._prepared_from_metadata(occurrence, task)
                 if prepared is not None:
                     calls = prepared  # durably prepared ahead of time — no provider call at the boundary
+                    routing_evidence = self._stored_routing(occurrence)
                 else:
-                    prepared = await self._prepare_calls(
+                    prepared, routing_evidence = await self._prepare_calls(
                         calls, instruction, execution_context,
                         attempted_candidates=attempted_candidates,
+                        routing=self._task_routing(task),
                     )
                     self._validate_prepared_calls(calls, prepared)
                     calls = prepared
@@ -1056,6 +1075,20 @@ class TaskExecutionCoordinator:
                 # Presentation only: the validated calls stay intact for the
                 # audit metadata below; the executor receives the visible form.
                 execution_calls = present_calls(calls, instruction)
+                if routing_evidence:
+                    # Structured, content-free routing record (ids + outcomes).
+                    logger.info(
+                        "AI_TASK_ROUTING task_id=%s occurrence_key=%s configured=%s/%s "
+                        "actual=%s/%s fallback=%s reason=%s attempts=%d",
+                        occurrence.task_id, occurrence.occurrence_key,
+                        routing_evidence.get("configured_provider", "-"),
+                        routing_evidence.get("configured_model", "-"),
+                        routing_evidence.get("actual_provider", "-"),
+                        routing_evidence.get("actual_model", "-"),
+                        routing_evidence.get("fallback_occurred", False),
+                        routing_evidence.get("fallback_reason", "-") or "-",
+                        len(routing_evidence.get("attempts") or []),
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -1143,6 +1176,7 @@ class TaskExecutionCoordinator:
             "terminal_status": "succeeded" if outcome.failed_position is None else "failed",
             "actions": outcome.runs,
             **({"provider_attempts": routing_attempts} if routing_attempts else {}),
+            **self._routing_metadata(routing_evidence),
         })
         if outcome.failed_position is not None:
             return await self.handle_failure(
@@ -1953,7 +1987,9 @@ class TaskExecutionCoordinator:
                 return None
             templates.append({"name": name, "arguments": arguments})
         try:
-            prepared = await self._prepare_calls(templates, instruction)
+            prepared, evidence = await self._prepare_calls(
+                templates, instruction, routing=self._task_routing(task)
+            )
             self._validate_prepared_calls(templates, prepared)
         except asyncio.CancelledError:
             raise
@@ -1985,6 +2021,10 @@ class TaskExecutionCoordinator:
                 self.owner_id, occurrence.task_id, occurrence.occurrence_key,
                 occurrence.status if occurrence.status in {"claimed", "retry_pending", "interrupted"} else "claimed",
                 preparation_metadata=metadata,
+                # The routing decision travels WITH the prepared action: the
+                # boundary cannot re-derive which model answered ahead of time,
+                # so its execution record carries this bounded record.
+                **self._routing_metadata(evidence),
             )
         except (ValueError, TypeError):
             return prepared  # persistence failed; execution still prepares then
@@ -2040,7 +2080,8 @@ class TaskExecutionCoordinator:
         execution_context: ToolContext | None = None,
         *,
         attempted_candidates: list[dict[str, Any]] | None = None,
-    ) -> list[dict[str, Any]]:
+        routing: dict[str, Any] | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """Bounded preparation loop owned by the coordinator.
 
         Each round runs the preparation seam ONCE and re-proves BOTH the
@@ -2070,19 +2111,25 @@ class TaskExecutionCoordinator:
             prepare = preparator.prepare_validated
         policy = derive_policy(instruction)
         passes_attempts = _call_supports_keyword(prepare, "attempted_candidates")
-        extra_prepare_kwargs = (
-            {"attempted_candidates": attempted} if passes_attempts else {}
-        )
+        passes_routing = _call_supports_keyword(prepare, "routing")
         last_error: Exception | None = None
         attempt = 0
         for attempt in range(1, MAX_PREPARATION_ATTEMPTS + 1):
             try:
+                call_kwargs: dict[str, Any] = {"owner_id": owner_id, "tz_str": tz_str}
+                if passes_attempts:
+                    # Shared, execution-scoped attempt log: every round sees
+                    # the pairs earlier rounds already tried.
+                    call_kwargs["attempted_candidates"] = attempted
+                if routing is not None and passes_routing:
+                    # A task that stored a manual model passes it through the
+                    # EXISTING preparator seam; auto tasks send nothing, so
+                    # their request is byte-for-byte what it was before.
+                    call_kwargs["routing"] = routing
                 prepared = await prepare(
                     instruction,
                     [{"name": c["name"], "arguments": c["arguments"]} for c in templates],
-                    owner_id=owner_id,
-                    tz_str=tz_str,
-                    **extra_prepare_kwargs,
+                    **call_kwargs,
                 )
             except TaskPreparationError as exc:
                 if exc.category == "invalid_action_structure":
@@ -2103,7 +2150,8 @@ class TaskExecutionCoordinator:
                     policy_violation=exc.code,
                 )
                 continue
-            return prepared
+            evidence = getattr(preparator, "last_routing_evidence", None)
+            return prepared, (dict(evidence) if isinstance(evidence, dict) else {})
         raise TaskPreparationError(
             f"task preparation failed after {attempt} attempts: {last_error}",
             category=getattr(last_error, "category", None),
@@ -2158,6 +2206,70 @@ class TaskExecutionCoordinator:
                 raise TaskPreparationError(str(exc)) from exc
             if normalized["name"] != template["name"]:
                 raise TaskPreparationError("prepared action tool name does not match the task definition")
+
+    @staticmethod
+    def _task_routing(task: Any) -> dict[str, Any] | None:
+        """The task's stored routing, fail-closed (``None`` = auto).
+
+        A stored value that no longer validates stops the occurrence instead
+        of quietly routing it through the owner-wide default.
+        """
+        raw = getattr(task, "model_routing", None)
+        if not raw:
+            return None
+        from backend.ai.task_model_routing import TaskModelRoutingError, normalize_routing
+
+        try:
+            normalized = normalize_routing(raw)
+        except TaskModelRoutingError as exc:
+            raise TaskPreparationError(
+                f"this task's stored model routing is invalid: {exc}",
+                category="invalid_model_routing",
+                stage="routing",
+            ) from exc
+        return normalized or None
+
+    @staticmethod
+    def _stored_routing(occurrence: Any) -> dict[str, Any]:
+        """The routing record a prepare-ahead run persisted, if any."""
+        metadata = getattr(occurrence, "result_metadata", None)
+        if not isinstance(metadata, dict):
+            return {}
+        stored = metadata.get("model_routing")
+        return dict(stored) if isinstance(stored, dict) else {}
+
+    @staticmethod
+    def _routing_metadata(evidence: dict[str, Any]) -> dict[str, Any]:
+        """Bounded, content-free routing record for the execution metadata."""
+        if not isinstance(evidence, dict) or not evidence:
+            return {}
+        attempts = evidence.get("attempts")
+        bounded: list[dict[str, Any]] = []
+        for item in (attempts if isinstance(attempts, list) else [])[:8]:
+            if not isinstance(item, dict):
+                continue
+            bounded.append({
+                "provider": str(item.get("provider", ""))[:64],
+                "model": str(item.get("model", ""))[:120],
+                "outcome": str(item.get("outcome", ""))[:32],
+                **(
+                    {"category": str(item["category"])[:64]}
+                    if item.get("category") else {}
+                ),
+            })
+        return {
+            "model_routing": {
+                "mode": str(evidence.get("mode", "manual"))[:16],
+                "configured_provider": str(evidence.get("configured_provider", ""))[:64],
+                "configured_model": str(evidence.get("configured_model", ""))[:120],
+                "actual_provider": str(evidence.get("actual_provider", ""))[:64],
+                "actual_model": str(evidence.get("actual_model", ""))[:120],
+                "fallback_enabled": bool(evidence.get("fallback_enabled")),
+                "fallback_occurred": bool(evidence.get("fallback_occurred")),
+                "fallback_reason": str(evidence.get("fallback_reason", ""))[:120],
+                "attempts": bounded,
+            }
+        }
 
     @staticmethod
     def _preparation_updates(task: Any, calls: list[dict[str, Any]]) -> dict[str, Any]:

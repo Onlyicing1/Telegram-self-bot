@@ -340,6 +340,10 @@ class TaskCandidate:
     actions: list[dict[str, Any]]
     notification_destination: dict[str, Any]
     ai_instruction: str | None = None
+    #: Per-task AI model routing (``{}`` = auto/default). ``None`` means the
+    #: caller did not speak about routing at all, so an edit never clears a
+    #: stored preference behind the owner's back.
+    model_routing: dict[str, Any] | None = None
 
     @classmethod
     def from_untrusted(cls, value: Any) -> "TaskCandidate":
@@ -352,7 +356,7 @@ class TaskCandidate:
             value = dict(value)
             value["actions"] = value.pop("action")
         required = {"label", "schedule_type", "schedule", "timezone", "actions", "notification_destination"}
-        allowed = required | {"ai_instruction"}
+        allowed = required | {"ai_instruction", "model_routing"}
         if set(value) - allowed or required - set(value):
             raise TaskCandidateError("candidate fields are incomplete or unsupported")
         label = value["label"]
@@ -365,6 +369,17 @@ class TaskCandidate:
             try:
                 ai_instruction = validate_ai_instruction(ai_instruction)
             except ValueError as exc:
+                raise TaskCandidateError(str(exc)) from exc
+        model_routing: dict[str, Any] | None = None
+        if "model_routing" in value:
+            from backend.ai.task_model_routing import (
+                TaskModelRoutingError,
+                normalize_routing,
+            )
+
+            try:
+                model_routing = normalize_routing(value["model_routing"])
+            except TaskModelRoutingError as exc:
                 raise TaskCandidateError(str(exc)) from exc
         if not isinstance(label, str) or not label.strip() or len(label) > MAX_LABEL_CHARS:
             raise TaskCandidateError("label is invalid")
@@ -441,7 +456,7 @@ class TaskCandidate:
                 raise TaskCandidateError(f"{flag_key} must be a boolean")
         return cls(
             label.strip(), value["schedule_type"], dict(schedule), timezone.strip(),
-            canonical, dict(destination), ai_instruction,
+            canonical, dict(destination), ai_instruction, model_routing,
         )
 
     def as_creation_candidate(self) -> dict[str, Any]:
@@ -455,6 +470,8 @@ class TaskCandidate:
         }
         if self.ai_instruction is not None:
             candidate["ai_instruction"] = self.ai_instruction
+        if self.model_routing is not None:
+            candidate["model_routing"] = dict(self.model_routing)
         return candidate
 
 
