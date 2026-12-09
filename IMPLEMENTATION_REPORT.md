@@ -202,7 +202,7 @@ Existing suites:
 
 | Check | Result |
 |---|---|
-| 17 task suites (chains, waits, delete, answers, questions, conditions, recovery, repository, scheduler, creation, candidate, wizard, Taskloom UI/editor/input, reliability, execution) | **518 passed, 1 failed** — the pre-existing `test_recovered_interrupted_occurrence_is_picked_up_by_run_once` |
+| 17 task suites (chains, waits, delete, answers, questions, conditions, recovery, repository, scheduler, creation, candidate, wizard, Taskloom UI/editor/input, reliability, execution) | **517 passed, 1 failed** — the pre-existing `test_recovered_interrupted_occurrence_is_picked_up_by_run_once` |
 | `tests/test_task_trigger_events.py` + `test_task_send_execution.py` + the new file | **63 passed** |
 | Full suite | **8,291 passed, 27 skipped, 6 failed** in 203.33 s |
 | `python -m compileall -q backend` | exit 0 |
