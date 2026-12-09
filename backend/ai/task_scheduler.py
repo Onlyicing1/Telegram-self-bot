@@ -254,7 +254,8 @@ class TaskScheduler:
         ):
             occurrence_trace("claim_attempt", prior_status=occurrence.status)
             claimed = await self.repository.claim_occurrence(
-                self.owner_id, occurrence.task_id, occurrence.occurrence_key
+                self.owner_id, occurrence.task_id, occurrence.occurrence_key,
+                occurrence=occurrence,
             )
             if claimed is None:
                 occurrence_trace("claim_result", outcome="conflict")
@@ -352,7 +353,7 @@ class TaskScheduler:
                 occurrence = await self.repository.create_occurrence(self.owner_id, {
                     "task_id": task.id, "occurrence_key": key, "definition_version": task.version,
                     "action_snapshot": task.actions, "scheduled_for": scheduled,
-                })
+                }, task=task)
                 occurrence_trace(
                     "occurrence_create_result",
                     outcome="returned" if occurrence is not None else "none",
@@ -507,6 +508,12 @@ class TaskScheduler:
             return
         if (boundary - reference).total_seconds() > PREPARE_AHEAD_HORIZON_SECONDS:
             return
+        # The durable preparation column holds exactly ONE PreparedAction, so a
+        # multi-action AI task can never consume an ahead-of-time provider round:
+        # it would be paid for and thrown away, then paid again at the boundary.
+        # Those tasks keep their existing occurrence-time preparation only.
+        if len(getattr(task, "actions", None) or []) != 1:
+            return
         try:
             occurrence = await self.repository.create_occurrence(self.owner_id, {
                 "task_id": task.id,
@@ -514,7 +521,7 @@ class TaskScheduler:
                 "definition_version": task.version,
                 "action_snapshot": task.actions,
                 "scheduled_for": boundary,
-            })
+            }, task=task)
         except (ValueError, TypeError):
             return
         if occurrence is None or occurrence.status != "claimed":

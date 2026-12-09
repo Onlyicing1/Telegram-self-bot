@@ -8,7 +8,7 @@ directions: the required work still happens, and the redundant work is gone.
 | Telegram ``get_reply_message`` per reply-triggered AI request | 2 | **1** |
 | ``ai_config`` read per AI request (trigger resolve + config restore) | 2 | **1** |
 | ``ai_config`` read when the trigger cache already served the request | 1 | 1 (unchanged) |
-| ``ai_tasks`` event-task query per incoming Telegram message | 1 | 1 (required — see the report) |
+| ``ai_tasks`` event-task query per incoming Telegram message | 1 | **1 per negative-cache window** (0 inside the 30s empty window; a non-empty answer is never cached) |
 """
 from __future__ import annotations
 
@@ -274,7 +274,8 @@ def test_no_snapshot_is_cached_across_requests(config_reads, monkeypatch):
     assert reads == [1, 1], "each request re-reads the row (nothing cached)"
 
 
-# ── the per-event task query is bounded (documented, unchanged) ────────────
+# ── the dispatcher asks once per event; the repository may answer from its
+#    owner-scoped negative cache (see test_task_event_negative_cache.py) ─────
 
 
 class _CountingRepo:
@@ -296,7 +297,7 @@ class _CountingRepo:
         return None
 
 
-def test_event_dispatch_queries_once_per_event_and_never_per_task():
+def test_event_dispatch_asks_the_repository_once_per_event_never_per_task():
     from backend.ai.task_event_dispatcher import TaskEventDispatcher
 
     class _Task:
@@ -312,4 +313,6 @@ def test_event_dispatch_queries_once_per_event_and_never_per_task():
 
     assert _run(dispatcher.handle_event(context)) == 0
     assert _run(dispatcher.handle_event(context)) == 0
-    assert repo.event_queries == 2, "one authoritative query per event, never more"
+    # The dispatcher's contract is one repository call per event (the cache
+    # lives in the repository, so this stub still sees every call).
+    assert repo.event_queries == 2, "one repository call per event, never per task"

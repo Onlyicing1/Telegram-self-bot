@@ -34,6 +34,7 @@ from postgrest.constants import DEFAULT_POSTGREST_CLIENT_TIMEOUT
 from supabase import Client as SupabaseClient
 from supabase import ClientOptions
 
+from backend.db import restriction
 from backend.observability import egress_attribution as egress
 
 logger = logging.getLogger(__name__)
@@ -62,6 +63,21 @@ class HTTP1Session(httpx.Client):
 
     def aclose(self) -> None:
         self.close()
+
+    def send(self, request, **kwargs):
+        """Pass every PostgREST request through the project-restriction breaker.
+
+        This session is the ONE transport every Supabase caller shares (the
+        bounded dispatch, and callers that still use ``asyncio.to_thread``),
+        so a confirmed project-wide restriction is refused here without
+        opening a socket, and a response that proves the project is serving
+        again clears the state. Only the admission/observation hooks are added;
+        the request and the response are unchanged.
+        """
+        with restriction.request_scope():
+            response = super().send(request, **kwargs)
+            restriction.observe_response(response)
+            return response
 
 
 class HTTP1PostgrestClient(SyncPostgrestClient):

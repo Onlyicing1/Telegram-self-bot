@@ -7,11 +7,6 @@ handlers' real home-view text (asserted against them here).
 from __future__ import annotations
 
 import asyncio
-import io
-import os
-import struct
-import tempfile
-import zlib
 
 import pytest
 
@@ -36,11 +31,9 @@ def _fresh_settings(monkeypatch):
     settings_service._cache = dict(settings_service._DEFAULTS)
     settings_service._cache["appearance_page_overrides"] = {}
     settings_service._loaded = True
-    appearance_service.reset_delivery_state()
     for name in (
         "PUBLIC_BASE_URL",
         "RENDER_EXTERNAL_URL",
-        "APPEARANCE_MEDIA_BUCKET",
         "ARCHIVE_MEDIA_BUCKET",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -61,101 +54,6 @@ def persisted(monkeypatch):
         panel_settings_repository, "load", lambda: dict(row) if row else None
     )
     return row
-
-
-class _Bucket:
-    def __init__(self, objects, calls):
-        self.objects = objects
-        self.calls = calls
-        self.list_error: Exception | None = None
-
-    def upload(self, path, file, options=None):
-        self.objects[path] = bytes(file)
-        self.calls.append(("upload", path, options))
-
-    def remove(self, paths):
-        for path in paths:
-            self.objects.pop(path, None)
-        self.calls.append(("remove", tuple(paths)))
-
-    def download(self, path):
-        return self.objects[path]
-
-    def list(self, path=None, options=None):
-        self.calls.append(("list", path, options))
-        if self.list_error is not None:
-            raise self.list_error
-        prefix = f"{path.rstrip('/')}/" if path else ""
-        entries = []
-        for key in sorted(self.objects):
-            if not key.startswith(prefix):
-                continue
-            name = key[len(prefix):]
-            if "/" in name:
-                continue
-            entries.append({
-                "name": name,
-                "id": f"id-{name}",
-                "created_at": "2026-01-01T00:00:00Z",
-                "metadata": {"size": len(self.objects[key])},
-            })
-        return entries
-
-
-class _Storage:
-    def __init__(self, objects, calls):
-        self.objects = objects
-        self.calls = calls
-
-    def from_(self, bucket):
-        self.calls.append(("bucket", bucket))
-        return _Bucket(self.objects, self.calls)
-
-
-class _DB:
-    def __init__(self, objects, calls):
-        self.storage = _Storage(objects, calls)
-
-
-@pytest.fixture
-def storage(monkeypatch):
-    from backend.db import client as db_client
-
-    objects: dict = {}
-    calls: list = []
-    monkeypatch.setattr(db_client, "get_db", lambda: _DB(objects, calls))
-    monkeypatch.setenv("APPEARANCE_MEDIA_BUCKET", "appearance-assets")
-    return objects, calls
-
-
-# ── image builders ──────────────────────────────────────────────────────────
-
-def png_bytes(width: int, height: int) -> bytes:
-    def chunk(tag: bytes, data: bytes) -> bytes:
-        return (
-            struct.pack(">I", len(data))
-            + tag
-            + data
-            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-        )
-
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    raw = b"".join(b"\x00" + b"\x00\x00\x00" * width for _ in range(height))
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", ihdr)
-        + chunk(b"IDAT", zlib.compress(raw))
-        + chunk(b"IEND", b"")
-    )
-
-
-def jpeg_bytes(width: int, height: int) -> bytes:
-    """A JPEG the installed decoder can actually open (upload is verified)."""
-    from PIL import Image
-
-    buffer = io.BytesIO()
-    Image.new("RGB", (width, height), (5, 6, 7)).save(buffer, "JPEG")
-    return buffer.getvalue()
 
 
 def _buttons_of(row):
@@ -221,19 +119,28 @@ def test_appearance_sections_are_registered_sub_panels():
 
     assert get_panel_def("appearance").parent_panel == "menu"
     assert get_panel_def("appearance").title == "Appearance"
-    for panel_id in ("appearance_header", "appearance_pages", "appearance_preview"):
+    for panel_id in ("appearance_header", "appearance_pages"):
         assert get_panel_def(panel_id).parent_panel == "appearance"
+    assert get_panel_def("appearance_preview") is None
     assert get_panel_def("appearance_page").parent_panel == "appearance_pages"
 
 
-def test_appearance_home_offers_three_sections():
+def test_no_appearance_image_routes_are_registered():
+    from backend.web.app import app
+
+    paths = {getattr(route, "path", "") for route in app.routes}
+    assert not any(str(path).startswith("/appearance/") for path in paths)
+
+
+def test_appearance_home_offers_two_text_sections():
     title, body, buttons = asyncio.run(appearance._home(None, ""))
     data = _data(buttons)
     assert title == "Appearance"
     assert "panel:appearance_header" in data
     assert "panel:appearance_pages" in data
-    assert "panel:appearance_preview" in data
-    assert "Header" in body and "Pages" in body and "Preview" in body
+    assert "panel:appearance_preview" not in data
+    assert "Header" in body and "Pages" in body
+    assert "Preview" not in body and "image" not in body.lower()
 
 
 def test_appearance_labels_use_registry_symbols_only():
@@ -242,7 +149,6 @@ def test_appearance_labels_use_registry_symbols_only():
         asyncio.run(appearance._home(None, "")),
         appearance._header_view(),
         appearance._pages_view(),
-        appearance._preview_view(),
     ]
     for _title, _body, buttons in views:
         for label in _labels(buttons):
@@ -577,258 +483,24 @@ def test_no_database_uses_the_documented_memory_fallback():
     assert settings_service.appearance_header_title() == "Memory"
 
 
-# ── image validation and storage ────────────────────────────────────────────
-
-def test_sniff_image_reads_real_headers():
-    assert appearance_service.sniff_image(png_bytes(4, 3))[1:] == (4, 3)
-    assert appearance_service.sniff_image(jpeg_bytes(7, 9))[1:] == (7, 9)
-    assert appearance_service.sniff_image(b"plain text, not an image") is None
-    assert appearance_service.sniff_image(b"\x89PNG\r\n\x1a\n" + b"\x00" * 40) is None
-
-
-def test_validate_image_enforces_size_and_dimensions():
-    appearance_service.validate_image(png_bytes(10, 10))
-    with pytest.raises(appearance_service.ImageRejected):
-        appearance_service.validate_image(
-            b"x" * (appearance_service.MAX_IMAGE_BYTES + 1)
-        )
-    with pytest.raises(appearance_service.ImageRejected):
-        appearance_service.validate_image(png_bytes(appearance_service.MAX_IMAGE_SIDE + 1, 2))
-    with pytest.raises(appearance_service.ImageRejected):
-        appearance_service.validate_image(b"not an image")
-
-
-@pytest.mark.asyncio
-async def test_storage_unavailable_is_honest(persisted):
-    ok, notice = await appearance_service.install_image(png_bytes(2, 2))
-    assert ok is False and "not configured" in notice
-    assert settings_service.appearance_preview_image_key() == ""
-
-
-@pytest.mark.asyncio
-async def test_upload_stores_object_and_only_a_key(persisted, storage):
-    objects, calls = storage
-    ok, notice = await appearance_service.install_image(png_bytes(3, 2))
-    assert ok is True and "stored" in notice
-
-    key = settings_service.appearance_preview_image_key()
-    assert key.startswith("appearance/preview/") and key.endswith(".png")
-    assert not key.startswith("http")
-    assert key in objects
-    assert ("upload", key, {"content-type": "image/png", "upsert": "false"}) in calls
-
-
-@pytest.mark.asyncio
-async def test_upload_retains_every_previous_image(persisted, storage):
-    objects, _calls = storage
-    await appearance_service.install_image(png_bytes(2, 2))
-    first = settings_service.appearance_preview_image_key()
-    await appearance_service.install_image(jpeg_bytes(5, 5))
-    second = settings_service.appearance_preview_image_key()
-
-    assert second != first
-    assert first in objects and second in objects
-    assert second.endswith(".jpg")
-    assert len(objects) == 2
-
-
-@pytest.mark.asyncio
-async def test_failed_upload_keeps_the_previous_image(persisted, storage):
-    objects, _calls = storage
-    await appearance_service.install_image(png_bytes(2, 2))
-    first = settings_service.appearance_preview_image_key()
-
-    ok, notice = await appearance_service.install_image(b"not an image")
-    assert ok is False and "not a readable" in notice
-    assert settings_service.appearance_preview_image_key() == first
-    assert first in objects
-
-
-@pytest.mark.asyncio
-async def test_deleting_the_selected_image_clears_reference_and_object(persisted, storage):
-    objects, _calls = storage
-    await appearance_service.install_image(png_bytes(2, 2))
-    key = settings_service.appearance_preview_image_key()
-
-    ok, _notice = await appearance_service.delete_image(
-        appearance_service.token_from_key(key)
-    )
-    assert ok is True
-    assert settings_service.appearance_preview_image_key() == ""
-    assert key not in objects
-
-
-@pytest.mark.asyncio
-async def test_disabling_preview_retains_the_stored_image(persisted, storage):
-    objects, _calls = storage
-    await appearance_service.install_image(png_bytes(2, 2))
-    key = settings_service.appearance_preview_image_key()
-    assert settings_service.set_appearance_preview_enabled(False) is True
-
-    assert settings_service.appearance_preview_image_key() == key
-    assert key in objects
-
-    assert settings_service.set_appearance_preview_enabled(True) is True
-    assert settings_service.appearance_preview_image_key() == key
-
-
-@pytest.mark.asyncio
-async def test_enabling_without_an_image_offers_upload(persisted):
-    assert settings_service.set_appearance_preview_enabled(True) is True
-    status = appearance_service.preview_status()
-    assert status["enabled"] is True and status["stored"] is False
-    assert status["active"] is False
-    _t, body, _b = appearance._preview_view()
-    assert "without a selected image" in body
-
-
-# ── preview URL and metadata ────────────────────────────────────────────────
-
-def _key(monkey: str = "a" * 32, ext: str = "png") -> str:
-    return f"appearance/preview/{monkey}.{ext}"
-
-
-def test_preview_url_is_versioned_and_https(persisted, monkeypatch):
-    monkeypatch.setenv("PUBLIC_BASE_URL", "https://lifeos.example")
-    settings_service.set_appearance_preview_image_key(_key())
-    settings_service.set_appearance_preview_enabled(True)
-
-    url = appearance_service.preview_url()
-    assert url == f"https://lifeos.example/appearance/preview/{'a' * 32}"
-    assert appearance_service.preview_active() is True
-
-    settings_service.set_appearance_preview_image_key(_key("b" * 32))
-    assert appearance_service.preview_url().endswith("b" * 32)
-
-
-def test_preview_disabled_produces_text_only(persisted, monkeypatch):
-    monkeypatch.setenv("PUBLIC_BASE_URL", "https://lifeos.example")
-    settings_service.set_appearance_preview_image_key(_key())
-    assert settings_service.appearance_preview_enabled() is False
-
-    title, body = appearance_service.with_preview("menu", "", "LifeOS", "Choose a category:")
-    assert title == "LifeOS" and body == "Choose a category:"
-    assert panels._appearance_link_preview("menu") is False
-
-
-def test_non_https_public_base_is_refused(persisted, monkeypatch):
-    monkeypatch.setenv("PUBLIC_BASE_URL", "http://insecure.example")
-    settings_service.set_appearance_preview_image_key(_key())
-    settings_service.set_appearance_preview_enabled(True)
-    assert appearance_service.public_base_url() == ""
-    assert appearance_service.preview_active() is False
-
-
-def test_preview_metadata_and_page(persisted, monkeypatch):
-    monkeypatch.setenv("PUBLIC_BASE_URL", "https://lifeos.example")
-    settings_service.set_appearance_preview_image_key(_key())
-    appearance_service.set_header("title", "Owner header")
-    appearance_service.set_header("body", "Owner description")
-
-    meta = appearance_service.preview_meta("a" * 32)
-    assert meta is not None
-    assert meta["title"] == "Owner header"
-    assert meta["description"] == "Owner description"
-    assert meta["image_url"] == f"https://lifeos.example/appearance/image/{'a' * 32}"
-    assert meta["url"] == "https://lifeos.example/guide/"
-
-    page = appearance_service.preview_html(meta)
-    for tag in ('property="og:title"', 'property="og:description"',
-                'property="og:image"', 'property="og:url"'):
-        assert tag in page
-    assert "/guide/" in page
-    assert appearance_service.preview_meta("b" * 32) is None
-
-
-@pytest.mark.asyncio
-async def test_preview_web_routes(persisted, storage, monkeypatch):
-    from fastapi.testclient import TestClient
-
-    from backend.web.app import app
-
-    monkeypatch.setenv("PUBLIC_BASE_URL", "https://lifeos.example")
-    objects, _calls = storage
-    await appearance_service.install_image(png_bytes(2, 2))
-    version = appearance_service.preview_version()
-    assert version
-
-    client = TestClient(app)
-    page = client.get(f"/appearance/preview/{version}")
-    assert page.status_code == 200
-    assert "og:image" in page.text and "/guide/" in page.text
-
-    image = client.get(f"/appearance/image/{version}")
-    assert image.status_code == 200
-    assert image.headers["content-type"].startswith("image/png")
-    assert image.content[:8] == b"\x89PNG\r\n\x1a\n"
-
-    assert client.get("/appearance/preview/unknown").status_code == 404
-    assert client.get("/appearance/image/unknown").status_code == 404
-
-
 # ── inline rendering ────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
 async def test_inline_result_is_text_only_by_default():
     from backend.helper.panel_render import render
 
+    from telethon.tl import types
+
     result = render("LifeOS", "Choose a category:", [])
     built = await appearance_service.apply_to_inline_results("menu", "", [result])
     assert built[0] is result
+    assert result.type == "article"
+    assert isinstance(result.send_message, types.InputBotInlineMessageText)
+    assert getattr(result, "content", None) is None
+    assert getattr(result, "thumb", None) is None
     assert result.send_message.no_webpage is True
     assert "appearance/preview" not in result.send_message.message
-
-
-@pytest.mark.asyncio
-async def test_inline_result_carries_the_photo_and_keeps_the_keyboard(
-    persisted, storage, monkeypatch
-):
-    from telethon.tl import types
-
-    from backend.helper.panel_render import render
-
-    monkeypatch.setenv("PUBLIC_BASE_URL", "https://lifeos.example")
-    _objects, _calls = storage
-    await appearance_service.install_image(png_bytes(2, 2))
-    assert settings_service.set_appearance_preview_enabled(True) is True
-    appearance_service.reset_delivery_state()
-
-    builder = panels.InlinePanelBuilder()
-    builder.add_row("Save", "panel:save")
-    result = render("LifeOS", "Choose a category:", builder.build())
-    before_rows = [len(_buttons_of(row)) for row in result.send_message.reply_markup.rows]
-    before_data = _data(result.send_message.reply_markup.rows)
-
-    built = await appearance_service.apply_to_inline_results("menu", "", [result])
-
-    photo = built[0]
-    assert isinstance(photo.send_message, types.InputBotInlineMessageMediaAuto)
-    assert photo.type == "photo"
-    assert isinstance(photo.content, types.InputWebDocument)
-    assert photo.content.mime_type == "image/jpeg"
-    version = appearance_service.preview_version()
-    assert photo.content.url == (
-        f"https://lifeos.example/appearance/image/{version}?fmt=jpeg"
-    )
-    # The intent is preserved as the CAPTION; no link is part of the message.
-    assert "Choose a category:" in photo.send_message.message
-    assert "https://" not in photo.send_message.message
-    assert "/appearance/" not in photo.send_message.message
-    assert [len(_buttons_of(row)) for row in photo.send_message.reply_markup.rows] == before_rows
-    assert _data(photo.send_message.reply_markup.rows) == before_data
-    assert "panel:save" in before_data
-    assert appearance_service.claim_built("menu") == ("media", version)
-
-
-@pytest.mark.asyncio
-async def test_inline_composition_respects_page_override(persisted):
-    from backend.helper.panel_render import render
-
-    appearance_service.set_page_text("menu", "title", "Owner home")
-    result = render("LifeOS", "Choose a category:", [])
-    built = await appearance_service.apply_to_inline_results("menu", "", [result])
-    assert built[0].send_message.message.startswith("**Owner home**")
-    assert "Choose a category:" in built[0].send_message.message
+    assert "https://" not in result.send_message.message
 
 
 # ── Helper-Bot-only editing ────────────────────────────────────────────────
@@ -879,88 +551,6 @@ async def test_unavailable_helper_reports_and_never_falls_back(monkeypatch, pers
 
     assert ok is False
     assert calls and calls[0].get("self_client") is None
-
-
-# ── image input path ────────────────────────────────────────────────────────
-
-class _File:
-    def __init__(self, size):
-        self.size = size
-
-
-class _Downloader:
-    def __init__(self, data, chunk=7):
-        self._data = data
-        self._chunk = chunk
-
-    async def __aiter__(self):
-        for start in range(0, len(self._data), self._chunk):
-            yield self._data[start:start + self._chunk]
-
-    async def aclose(self):
-        return None
-
-
-class _Event:
-    def __init__(self, data=b"", media=True, size=None, mime="image/png"):
-        self.media = object() if media else None
-        self.file = _File(size if size is not None else len(data))
-        self.message = type("M", (), {
-            "id": 1,
-            "media": self.media,
-            "photo": None,
-            "document": type("D", (), {"mime_type": mime})() if media else None,
-        })()
-        self.client = type("C", (), {
-            "iter_download": lambda _self, media, chunk_size=None: _Downloader(data),
-        })()
-        self._data = data
-        self._mime = mime
-
-
-@pytest.mark.asyncio
-async def test_image_input_stores_original_bytes_without_a_temp_file(
-    persisted, storage, monkeypatch
-):
-    monkeypatch.setattr("backend.helper.client.get_client", lambda: object())
-    objects, _calls = storage
-    painted: list = []
-
-    async def _paint(inline_id, view):
-        painted.append(view)
-        return True
-
-    monkeypatch.setattr(appearance, "_paint_input", _paint)
-    # An upload must never need a temporary file (the old download_media +
-    # read_bytes path); creating one here would fail the test.
-    monkeypatch.setattr(
-        tempfile, "mkdtemp", lambda **kwargs: (_ for _ in ()).throw(AssertionError("no temp dir"))
-    )
-
-    original = png_bytes(2, 2)
-    await appearance._image_input(
-        "", CHAT, 1, CHAT, PANEL_MSG, event=_Event(original),
-    )
-
-    key = settings_service.appearance_preview_image_key()
-    assert key in objects and objects[key] == original
-    assert painted and "uploaded" in painted[-1][1]
-
-
-@pytest.mark.asyncio
-async def test_image_input_rejects_non_media_and_missing_helper(persisted, monkeypatch):
-    painted: list = []
-
-    async def _paint(inline_id, view):
-        painted.append(view)
-        return True
-
-    monkeypatch.setattr(appearance, "_paint_input", _paint)
-    await appearance._image_input("", CHAT, 1, CHAT, PANEL_MSG, event=_Event(media=False))
-    assert painted and "Send a PNG, JPEG or WebP" in painted[-1][1]
-
-    await appearance._image_input("", CHAT, 1, CHAT, PANEL_MSG, event=None)
-    assert "Send a PNG" in painted[-1][1]
 
 
 @pytest.mark.asyncio

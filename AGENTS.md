@@ -255,24 +255,16 @@ layer — an execution interface, never just a text response.
   Anti-Edit / Anti-Delete keeps its existing private-chat capture scope.
 - **Settings / General**, **Context Panel**, **Health Dashboard**.
 - **Appearance** — the owner's personalization, kept out of Settings: a
-  shared static header, per-main-page title/body overrides for exactly the
-  top-level pages, and an optional preview image with its own switch. Values
-  are five `panel_settings` columns owned by `settings_service`
-  (`appearance_*`) and composed centrally by
+  shared static header and per-main-page title/body overrides for exactly the
+  top-level pages. Values are three `panel_settings` columns owned by
+  `settings_service` (`appearance_*`) and composed centrally by
   `backend/services/appearance_service.py` at the panel render boundary, so
-  dynamic results, pickers and confirmations are never rewritten. The preview
-  is delivered as the panel message's OWN PHOTO with the page text as its
-  caption: the initial inline result is rebuilt as a photo result
-  (`InputBotInlineResult` type `photo`, `InputWebDocument` content) whose URL is
-  the versioned `/appearance/image/<version>?fmt=jpeg` rendition of the selected
-  object, so no URL ever appears in the message and Telegram renders no web-page
-  card. Only a durable Storage object key is stored, never bytes or a signed
-  URL. A panel message is either media-with-caption or text; because Telegram
-  cannot convert one into the other (or exchange a photo without uploading it),
-  enabling, disabling or switching the selected image REPLACES the panel message
-  through `PanelLifecycleManager.replace_panel` (create first, delete the old
-  message after). The Helper Bot is the only editor of this panel. See §31.3
-  part 15 of `DATABASE_ARCHITECTURE.md` and `IMPLEMENTATION_REPORT.md`.
+  dynamic results, pickers and confirmations are never rewritten. Panels are
+  text-and-buttons only: no image, photo result, uploaded media, Storage
+  object, URL or web-page card is ever part of a panel, and there is no
+  image endpoint or preview route. The Helper Bot is the only editor of this
+  panel. See §31.3 part 15 of `DATABASE_ARCHITECTURE.md` and
+  `IMPLEMENTATION_REPORT.md`.
 
 Actions (`action:*`), panels (`panel:*`), and inputs (`input:*`) are registered
 through `backend/helper` registries and dispatched by `panels._callback_router`.
@@ -528,6 +520,14 @@ error.
   `S####` format.
 - Heavy Supabase calls run via `asyncio.to_thread` with a bounded timeout so
   they cannot block the event loop.
+- A confirmed provider restriction (`exceed_egress_quota`) is handled by ONE
+  process-wide breaker (`backend/db/restriction.py`) at the shared PostgREST
+  transport and at `run_sync_db`: requests fail fast with `SupabaseRestricted`
+  inside a bounded window (60 s, doubling to a 900 s cap) with exactly ONE
+  recovery probe when it expires. A verified response clears it; a straggler
+  success never does. Repositories keep their existing fallback, and
+  `FALLBACK_REASON_RESTRICTED` keeps a quota refusal distinct from an outage in
+  the task surfaces.
 
 ---
 
@@ -624,7 +624,17 @@ error.
   waiting action left `pending` and no attempt consumed; the single scheduler
   claims it when due and the chain resumes at that action. A restart leaves a
   parked wait untouched (it is excluded from recovery), and a running
-  occurrence keeps its `restart_side_effect_uncertain` contract.
+  occurrence keeps its `restart_side_effect_uncertain` contract. The SAME
+  action may instead carry `not_before_seconds` (1–86400) for a RELATIVE wait:
+  the absolute instant is resolved once when the chain reaches it — after the
+  preceding action completed, never from the occurrence's start time — and
+  stored on that action's run record (`wait_until`), so a restart serves the
+  remainder of the SAME wait instead of starting a new one. **Uncertain side effects**: a
+  `send_message` or `ask_owner` action is non-idempotent; a Telegram
+  timeout, an interrupted `running` action, or a lost progress write for such
+  an action is recorded `uncertain` and the occurrence fails as
+  `action_side_effect_uncertain` — it is NEVER retried, so a message cannot be
+  delivered twice. A proven refusal keeps the ordinary terminal-failure path.
   **Bounded conditional branching**: at most ONE action of a chain may be a
   condition — `{"condition": {"source": {"action": <earlier action>,
   "field": <a field that action's tool declares chainable>}, "operator":
@@ -737,7 +747,7 @@ treated as a disconnect or trigger recovery.
 | `YDC_API_KEY` | `""` | You.com Web Search API key; empty → search capability unregistered |
 | `RENDER_API_KEY` | `""` | Workspace-scoped, read-only Render API key for this service outbound-bandwidth metrics; empty → Render metrics unavailable |
 | `SAVE_TRACE` | `""` | `1/true/yes/on` enables bounded `[SAVE_TRACE]` instrumentation of one Save attempt; empty → tracing fully off |
-| `RENDER_EGRESS_ATTRIBUTION` | `""` | Exactly `1` enables bounded `[RENDER_EGRESS]` outbound payload attribution (process-local counters, a summary at most every 5 minutes); any other value → measurement fully off |
+| `RENDER_EGRESS_ATTRIBUTION` | `""` | Exactly `1` enables bounded `[RENDER_EGRESS]` payload attribution (process-local counters, a summary at most every 5 minutes) plus fixed-vocabulary Supabase call-site labels, HTTP method counts and Telegram new-message/update-constructor counts; any other value → measurement fully off |
 
 RENDER_SERVICE_ID is injected automatically by Render at runtime. Do not hardcode it or copy it between accounts.
 
@@ -760,6 +770,20 @@ React app; the dashboard reads through the backend API).
 | GET | `/{path}` / `/assets/*` | SPA fallback + static assets |
 
 Docs (`/docs`, `/redoc`) are disabled.
+
+**Optional-traffic controls** (`backend/services/optional_traffic_service.py`)
+gate optional outbound work and default to OFF: the panel's Render metric read,
+the Render bandwidth-sources diagnostic (also needs
+`RENDER_BANDWIDTH_SOURCES_DIAGNOSTIC=1`), dashboard data reads (`/api/saves`,
+`/api/bio`, `/api/logs` then return a bounded `disabled` payload without a
+DB read) and provider catalog requests (`/api/ai/models*`,
+`/api/ai/test-models` then return 503). State is one durable `bot_settings`
+JSON document (`optional_traffic_controls`), loaded at startup and written
+through on toggle; a missing/unreadable document fails closed to OFF. Essential
+traffic is never gated: Telegram sessions, keepalive, heartbeat, failsafe,
+RuntimeSupervisor, the dispatcher, the governor ledger/hard limits, the
+`egress_emergency` admission layer and the governor's own Render policy read
+(gating it would fail admission closed and block every governed upload).
 
 ---
 

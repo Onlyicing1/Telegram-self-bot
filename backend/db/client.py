@@ -185,15 +185,27 @@ def seconds_since_transport_teardown() -> float | None:
     return elapsed if elapsed >= 0 else 0.0
 
 
-def _timed_db_call(fn, args, kwargs):
+def _timed_db_call(fn, args, kwargs, label: str = ""):
     """Run one synchronous Supabase call and tag its in-flight duration.
 
     Measured INSIDE the worker so executor queueing is excluded: the value is
-    the time the transport itself spent before failing.
+    the time the transport itself spent before failing.  ``label`` is the
+    bounded call-site name (never a URL or query) attributed to the request
+    through the same thread.
     """
     started = time.monotonic()
     try:
-        return fn(*args, **kwargs)
+        from contextlib import nullcontext
+
+        from backend.db import restriction
+        from backend.observability import egress_attribution as egress
+
+        # A worker that was queued before a restriction was confirmed must not
+        # issue its request either. This is the last point before the socket.
+        restriction.raise_if_restricted()
+        scope = egress.operation_label(label) if label else nullcontext()
+        with scope:
+            return fn(*args, **kwargs)
     except BaseException as exc:
         try:
             setattr(exc, _DB_INFLIGHT_ATTR, time.monotonic() - started)
@@ -201,6 +213,14 @@ def _timed_db_call(fn, args, kwargs):
             pass
         try:
             _note_transport_teardown(exc)
+        except Exception:
+            pass
+        try:
+            # Record the restriction HERE, in the worker, before the exception
+            # travels back to the event loop: an item already queued in the
+            # pool must see the breaker open when it starts, instead of running
+            # its own doomed request while the caller is still being woken.
+            restriction.observe_exception(exc)
         except Exception:
             pass
         raise
@@ -220,7 +240,7 @@ def db_inflight_seconds(exc) -> float | None:
     return None
 
 
-async def run_sync_db(fn, *args, timeout=_DB_TIMEOUT, **kwargs):
+async def run_sync_db(fn, *args, timeout=_DB_TIMEOUT, egress_label="", **kwargs):
     """The ONE bounded dispatch for synchronous Supabase HTTP work.
 
     ``asyncio.to_thread`` draws a fresh worker from the event loop's shared
@@ -231,16 +251,33 @@ async def run_sync_db(fn, *args, timeout=_DB_TIMEOUT, **kwargs):
     reusable pool instead. Uses the centralized operation watchdog so a stuck
     operation emits structured OP_TIMEOUT diagnostics instead of dying silently.
     """
+    from backend.db import restriction
     from backend.runtime.operation_watchdog import guarded_await
+
+    # While the project is known to be restricted no request is dispatched at
+    # all — not even into the worker pool. The repository's existing degraded
+    # path still runs; only the doomed round trip is skipped.
+    restriction.raise_if_restricted()
 
     op_name = getattr(fn, "__name__", "db_unknown")
     loop = asyncio.get_running_loop()
     coro = loop.run_in_executor(
-        _get_db_executor(), _timed_db_call, fn, args, kwargs
+        _get_db_executor(), _timed_db_call, fn, args, kwargs, egress_label
     )
     started = time.monotonic()
     try:
-        return await guarded_await(coro, name=f"db:{op_name}", timeout=timeout)
+        result = await guarded_await(coro, name=f"db:{op_name}", timeout=timeout)
+    except asyncio.CancelledError:
+        raise
+    except BaseException as exc:
+        # Classify a provider restriction from the failure itself. The
+        # exception is re-raised unchanged, so every caller keeps its
+        # existing error/fallback behaviour.
+        restriction.observe_exception(exc)
+        raise
+    else:
+        restriction.note_success()
+        return result
     finally:
         # Attribute the round trip to the callback click currently being served,
         # when there is one. A no-op for every other caller (startup, tasks, AI
@@ -3030,6 +3067,21 @@ def reset_aed_store_mode() -> None:
     _aed_store_mode = None
 
 
+def store_reads_blocked() -> bool:
+    """True while a confirmed provider restriction makes every store read fail.
+
+    A restriction is not a transient outage: no read can succeed until the
+    breaker's own recovery probe clears it, so a caller that retries a failed
+    configuration read on a short timer only spends store calls and log volume
+    on attempts that cannot succeed. This is the shared predicate for
+    those retry decisions — the normal path resumes as soon as the window
+    closes.
+    """
+    from backend.db import restriction
+
+    return restriction.is_restricted()
+
+
 def _aed_probe_store_sync() -> tuple[str, bool]:
     """Decide the ONE AED store for this process: the dedicated tables when they
     are readable, the legacy ``bot_settings`` shards otherwise.
@@ -3067,6 +3119,13 @@ async def aed_store_mode() -> str:
     global _aed_store_mode
     if _aed_store_mode is not None:
         return _aed_store_mode
+    if store_reads_blocked():
+        # The probe cannot succeed while the project is restricted. Returning
+        # the same "legacy" decision its failure produced keeps every caller's
+        # behaviour identical, without one suppressed store call and one log
+        # line per attempt. It is deliberately NOT cached, so the real probe
+        # runs again the moment the recovery window closes.
+        return "legacy"
     try:
         mode, definitive = await _run_sync(_aed_probe_store_sync)
     except Exception as exc:

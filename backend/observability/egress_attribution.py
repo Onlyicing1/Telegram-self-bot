@@ -58,14 +58,27 @@ Reported semantics:
 
 This is NOT Render bandwidth.  Render's NAT metric stays authoritative, and
 the sum of these counters is not expected to equal it.
+
+Two bounded, privacy-safe event counters sit beside the byte counters so an
+idle-traffic investigation can correlate work instead of guessing from body
+bytes alone: ``record_telegram_message`` (new-message direction + private /
+group / channel, never a chat id or content) and ``record_telegram_update``
+(the sanitized raw update constructor, never the update payload).  A
+Supabase call site can tag its request with ``operation_label`` so the
+five-minute summary groups requests by repository operation instead of the
+single ``postgrest`` label.  An HTTP method counter separates body-less GETs
+from writes.  All of these share the existing five-minute flush; no extra
+timer, task or client is created, and every key is fixed vocabulary.
 """
 from __future__ import annotations
 
 import inspect
 import logging
 import os
+import re
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional
 
@@ -126,6 +139,9 @@ _LABELS = frozenset({
     "openai", "gemini", "openrouter", "groq", "cerebras", "mistral", "zai",
     "sambanova", "nvidia", "cohere", "siliconflow", "fireworks", "nararouter",
     "cloudflare", "you", "speechmatics", "grok", "dummy", "openai_compat",
+    # Supabase call-site labels (fixed call names, never a URL or query).
+    "task_event_query", "scheduler_wake", "scheduler_recovery",
+    "task_repository", "dashboard_reads",
 })
 
 _FIELDS = (
@@ -144,6 +160,27 @@ _FIELDS = (
 #: ``FLUSH_INTERVAL_SECONDS``; this only prevents an idle process from being
 #: indistinguishable from a disabled one.
 STATUS_INTERVAL_SECONDS = 3600.0
+
+#: Per-thread operation label for the one shared Supabase client.  It is set
+#: around a synchronous call in the worker that performs the request, so the
+#: HTTP hooks can attribute it without a second client and without a URL.
+_OPERATION_LABEL = threading.local()
+_LABEL_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+
+#: Bounded event/method counters.  Keys are fixed vocabulary (a sanitized
+#: Telegram update constructor, a new-message direction/chat class, or an HTTP
+#: method); no key or value ever contains message content, ids or a URL.
+MAX_UPDATE_KEYS = 24
+_UPDATE_KINDS = frozenset({
+    "new_message_in_private", "new_message_in_group", "new_message_in_channel",
+    "new_message_in_other", "new_message_out_private", "new_message_out_group",
+    "new_message_out_channel", "new_message_out_other",
+})
+_updates: Dict[str, int] = {}
+_update_month: Dict[str, int] = {}
+_methods: Dict[str, int] = {}
+_method_month: Dict[str, int] = {}
+_METHOD_KINDS = frozenset({"GET", "POST", "PATCH", "PUT", "DELETE", "HEAD", "OTHER"})
 
 _LOCK = threading.Lock()
 _counts: Dict[str, Dict[str, Dict[str, int]]] = {}
@@ -191,6 +228,95 @@ def _safe_label(value: Any) -> str:
     return label if label in _LABELS else "other"
 
 
+@contextmanager
+def operation_label(name: str):
+    """Attribute the next synchronous request in THIS thread to ``name``.
+
+    The label is a fixed call name (``task_event_query``, ``scheduler_wake``),
+    never a URL or query.  Any other value becomes ``other``.  Measurement is
+    a no-op when the flag is off.
+    """
+    if not enabled():
+        yield
+        return
+    previous = getattr(_OPERATION_LABEL, "value", None)
+    _OPERATION_LABEL.value = _safe_label(name)
+    try:
+        yield
+    finally:
+        if previous is None:
+            try:
+                delattr(_OPERATION_LABEL, "value")
+            except AttributeError:
+                pass
+        else:
+            _OPERATION_LABEL.value = previous
+
+
+def record_telegram_message(
+    *, out: bool = False, is_private: bool = False, is_group: bool = False,
+    is_channel: bool = False,
+) -> None:
+    """Count one Telegram NewMessage by direction and chat class (no ids)."""
+    if not enabled():
+        return
+    direction = "out" if out is True else "in"
+    if is_private is True:
+        kind = "private"
+    elif is_group is True:
+        kind = "group"
+    elif is_channel is True:
+        kind = "channel"
+    else:
+        kind = "other"
+    _bump_update(f"new_message_{direction}_{kind}")
+
+
+def record_telegram_update(constructor: Any) -> None:
+    """Count one raw Telegram update by its sanitized constructor name."""
+    if not enabled():
+        return
+    name = constructor if isinstance(constructor, str) else ""
+    if not name.startswith(("Update", "Updates")) or not re.fullmatch(
+        r"[A-Za-z]{1,64}", name
+    ):
+        name = "other"
+    _bump_update(name)
+
+
+def _bump_update(kind: str) -> None:
+    try:
+        with _LOCK:
+            moment = datetime.now(timezone.utc)
+            _roll_month_locked(moment)
+            for target in (_updates, _update_month):
+                if kind in target or len(target) < MAX_UPDATE_KEYS:
+                    target[kind] = target.get(kind, 0) + 1
+                else:
+                    target["other"] = target.get("other", 0) + 1
+            _maybe_flush_locked()
+    except Exception:  # noqa: BLE001 — measurement never breaks a message
+        return
+
+
+def record_http_method(method: Any) -> None:
+    """Count one measured HTTP request by method (no URL, headers or body)."""
+    if not enabled():
+        return
+    name = method.strip().upper() if isinstance(method, str) else "OTHER"
+    if name not in _METHOD_KINDS:
+        name = "OTHER"
+    try:
+        with _LOCK:
+            moment = datetime.now(timezone.utc)
+            _roll_month_locked(moment)
+            _methods[name] = _methods.get(name, 0) + 1
+            _method_month[name] = _method_month.get(name, 0) + 1
+            _maybe_flush_locked()
+    except Exception:  # noqa: BLE001
+        return
+
+
 def _iso(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -208,12 +334,14 @@ def record_measurement_failure() -> None:
 
 
 def _roll_month_locked(moment: datetime) -> None:
-    global _month_period, _month_counts, _transport_month
+    global _month_period, _month_counts, _transport_month, _update_month, _method_month
     period = moment.strftime("%Y-%m")
     if period != _month_period:
         _month_period = period
         _month_counts = {}
         _transport_month = {}
+        _update_month = {}
+        _method_month = {}
 
 
 def _add(
@@ -472,6 +600,16 @@ def _emit_locked(window: str, policy: Any = None) -> None:
             )
             for field in _FIELDS:
                 totals[field] += bucket[field]
+    for kind in sorted(_updates):
+        logger.info(
+            "[RENDER_EGRESS] window=%s update=%s count=%d scope=process",
+            window, kind, _updates[kind],
+        )
+    for method in sorted(_methods):
+        logger.info(
+            "[RENDER_EGRESS] window=%s method=%s count=%d scope=process",
+            window, method, _methods[method],
+        )
     month = _sum_categories(_month_counts)
     render = _policy_number(policy, "render_monthly_bytes")
     measured_month = int(month["exact_payload_bytes"])
@@ -485,6 +623,8 @@ def _emit_locked(window: str, policy: Any = None) -> None:
         "unmeasured_operations=%d unmeasured_inbound_operations=%d "
         "incomplete_inbound_streams=%d month=%s "
         "month_exact_payload_bytes=%d month_exact_inbound_bytes=%d "
+        "update_count=%d http_requests=%d "
+        "month_update_count=%d month_http_requests=%d "
         "render_monthly_bytes=%s governor_monthly_bytes=%s policy_floor_bytes=%s "
         "policy_tier=%s policy_trusted=%s render_partial=%s "
         "unattributed_difference_bytes=%s "
@@ -502,6 +642,10 @@ def _emit_locked(window: str, policy: Any = None) -> None:
         _month_period,
         measured_month,
         month["exact_inbound_bytes"],
+        sum(_updates.values()),
+        sum(_methods.values()),
+        sum(_update_month.values()),
+        sum(_method_month.values()),
         render,
         _policy_number(policy, "governor_monthly_bytes"),
         _policy_number(policy, "policy_floor_bytes"),
@@ -590,11 +734,17 @@ def _emit_status_locked(moment: datetime, policy: Any = None) -> None:
 
 
 def _reset_window_locked(moment: datetime, mono: Optional[float] = None) -> None:
-    global _counts, _transport, _window_started, _last_flush
+    global _counts, _transport, _updates, _methods, _window_started, _last_flush
     _counts = {}
     _transport = {}
+    _updates = {}
+    _methods = {}
     _window_started = moment
     _last_flush = time.monotonic() if mono is None else mono
+
+
+def _has_activity_locked() -> bool:
+    return bool(_counts or _transport or _updates or _methods)
 
 
 def _maybe_flush_locked() -> bool:
@@ -603,7 +753,7 @@ def _maybe_flush_locked() -> bool:
     if mono - _last_flush < FLUSH_INTERVAL_SECONDS:
         return False
     moment = datetime.now(timezone.utc)
-    if _counts or _transport:
+    if _has_activity_locked():
         _emit_locked(f"{_iso(_window_started)}..{_iso(moment)}")
     _reset_window_locked(moment, mono)
     return True
@@ -622,7 +772,7 @@ def flush(policy: Any = None) -> bool:
         with _LOCK:
             moment = datetime.now(timezone.utc)
             _roll_month_locked(moment)
-            if _counts or _transport:
+            if _has_activity_locked():
                 _emit_locked(f"{_iso(_window_started)}..{_iso(moment)}", policy)
             _reset_window_locked(moment)
             return True
@@ -637,9 +787,9 @@ def flush_due() -> bool:
         return False
     try:
         mono = time.monotonic()
-        if (_counts or _transport) and mono - _last_flush >= FLUSH_INTERVAL_SECONDS:
+        if _has_activity_locked() and mono - _last_flush >= FLUSH_INTERVAL_SECONDS:
             return True
-        return not (_counts or _transport) and mono - _last_status >= STATUS_INTERVAL_SECONDS
+        return not _has_activity_locked() and mono - _last_status >= STATUS_INTERVAL_SECONDS
     except Exception:  # noqa: BLE001
         return False
 
@@ -658,11 +808,11 @@ def heartbeat_tick(policy: Any = None) -> bool:
             mono = time.monotonic()
             moment = datetime.now(timezone.utc)
             _roll_month_locked(moment)
-            if (_counts or _transport) and mono - _last_flush >= FLUSH_INTERVAL_SECONDS:
+            if _has_activity_locked() and mono - _last_flush >= FLUSH_INTERVAL_SECONDS:
                 _emit_locked(f"{_iso(_window_started)}..{_iso(moment)}", policy)
                 _reset_window_locked(moment, mono)
                 return True
-            if not (_counts or _transport) and mono - _last_status >= STATUS_INTERVAL_SECONDS:
+            if not _has_activity_locked() and mono - _last_status >= STATUS_INTERVAL_SECONDS:
                 _emit_status_locked(moment, policy)
                 _last_status = mono
                 _reset_window_locked(moment, mono)
@@ -754,6 +904,10 @@ def snapshot() -> Dict[str, Any]:
             "totals": _blank(),
             "month_categories": {},
             "month_totals": _blank(),
+            "updates": {},
+            "month_updates": {},
+            "http_methods": {},
+            "month_http_methods": {},
             "measurement_failures": 0,
         }
     return {
@@ -769,6 +923,10 @@ def snapshot() -> Dict[str, Any]:
         "totals": _sum_categories(categories),
         "month_categories": month_categories,
         "month_totals": _sum_categories(month_categories),
+        "updates": dict(_updates),
+        "month_updates": dict(_update_month),
+        "http_methods": dict(_methods),
+        "month_http_methods": dict(_method_month),
         "transport": {category: dict(bucket) for category, bucket in _transport.items()},
         "transport_month": {
             category: dict(bucket) for category, bucket in _transport_month.items()
@@ -782,6 +940,7 @@ def snapshot() -> Dict[str, Any]:
 def reset() -> None:
     """Drop every counter and restart the window (tests / operator reset)."""
     global _month_period, _month_counts, _transport_month, _failures, _last_status
+    global _update_month, _method_month
     try:
         with _LOCK:
             moment = datetime.now(timezone.utc)
@@ -789,6 +948,8 @@ def reset() -> None:
             _month_period = moment.strftime("%Y-%m")
             _month_counts = {}
             _transport_month = {}
+            _update_month = {}
+            _method_month = {}
             _failures = 0
             _last_status = time.monotonic()
     except Exception:  # noqa: BLE001
@@ -954,12 +1115,16 @@ def _target(request: Any, default_category: str, default_label: str) -> tuple[st
     if isinstance(override, dict):
         category = override.get("category") or default_category
         label = override.get("label") or default_label
-        return category, label
+        return _safe_category(category), _safe_label(label)
+    local = getattr(_OPERATION_LABEL, "value", None)
+    if isinstance(local, str) and local:
+        return default_category, _safe_label(local)
     return default_category, default_label
 
 
 def _on_request(request: Any, category: str, label: str) -> None:
     try:
+        record_http_method(getattr(request, "method", ""))
         resolved_category, resolved_label = _target(request, category, label)
         size = _body_size(request)
         if size is None:

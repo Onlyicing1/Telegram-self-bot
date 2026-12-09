@@ -41,6 +41,24 @@ QUESTION_ID = 500
 BOUNDARY = datetime(2026, 11, 29, 10, 4, tzinfo=timezone.utc)
 
 
+async def test_the_event_task_query_carries_its_call_site_label(monkeypatch):
+    """The per-message query is attributable without trusting payload bytes."""
+    import backend.db.client as db_client
+
+    labels: list[str] = []
+
+    async def _fake_run_sync(fn, *args, timeout=None, egress_label="", **kwargs):
+        labels.append(egress_label)
+        return fn()
+
+    monkeypatch.setattr(db_client, "run_sync_db", _fake_run_sync)
+    client = _Client(rows=[])
+    repo = SupabaseTaskRepository(client)
+
+    assert await repo.list_event_tasks(OWNER, 20) == []
+    assert labels == ["task_event_query"]
+
+
 # ── R1: TaskAnswerResolver ─────────────────────────────────────────────────
 
 
@@ -306,7 +324,7 @@ class _ClaimRepo:
     def __init__(self):
         self.claimed = []
 
-    async def claim_occurrence(self, owner_id, task_id, occurrence_key):
+    async def claim_occurrence(self, owner_id, task_id, occurrence_key, *, occurrence=None):
         self.claimed.append((owner_id, task_id, occurrence_key))
         return SimpleNamespace(
             status="running", task_id=task_id, occurrence_key=occurrence_key,

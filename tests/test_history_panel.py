@@ -28,7 +28,6 @@ from telethon.tl import types
 
 from backend.bot.handlers import history
 from backend.helper import lifecycle as lifecycle_module
-from backend.services import appearance_service
 from backend.helper.panel_edit import supersede_panel_operation
 from backend.helper.panels import get_action, get_input, get_panel
 from backend.helper.panel_registry import get_panel_parent, get_panel_title
@@ -78,11 +77,9 @@ def _fresh_state(monkeypatch):
     monkeypatch.setattr(history.utils, "get_peer_id", lambda entity: int(entity.id))
     _helper.edits.clear()
     _helper.error = None
-    appearance_service.reset_delivery_state()
     yield
     _helper.edits.clear()
     _helper.error = None
-    appearance_service.reset_delivery_state()
 
 
 class _Client:
@@ -993,7 +990,7 @@ def _patch_lifecycle(monkeypatch, lifecycle):
     monkeypatch.setattr(lifecycle_module, "get_lifecycle", lambda: lifecycle)
 
 
-def _wire_delivery(monkeypatch, summary, *, media=True):
+def _wire_delivery(monkeypatch, summary):
     client = _Client([_user(1234, "Alice")])
     _client.value = client
     monkeypatch.setattr(history, "get_self_client", lambda: client)
@@ -1011,8 +1008,6 @@ def _wire_delivery(monkeypatch, summary, *, media=True):
     monkeypatch.setattr(history.history_ai_service, "summarize_history", _summarize)
     history._STATE.chat_id = 1234
     history._STATE.chat_name = "Alice"
-    if media:
-        appearance_service.note_delivered(PANEL_CHAT, PANEL_MSG, ("media", "v1"))
     return client
 
 
@@ -1029,7 +1024,7 @@ def _summary_run(client, *, inline_id=INLINE_ID):
 
 
 def test_the_result_edits_the_original_panel_through_the_helper_bot(monkeypatch):
-    client = _wire_delivery(monkeypatch, "A short summary.", media=False)
+    client = _wire_delivery(monkeypatch, "A short summary.")
     lifecycle = _Lifecycle()
     _patch_lifecycle(monkeypatch, lifecycle)
 
@@ -1046,16 +1041,16 @@ def test_the_result_edits_the_original_panel_through_the_helper_bot(monkeypatch)
 
 
 def test_the_helper_bot_is_the_only_client_that_edits_the_panel(monkeypatch):
-    client = _wire_delivery(monkeypatch, "short", media=False)
+    client = _wire_delivery(monkeypatch, "short")
     _summary_run(client)
 
     assert _helper.edits, "the Helper Bot must perform the edits"
     assert client.edits == []
 
 
-def test_a_long_media_summary_is_split_into_navigable_pages(monkeypatch):
-    summary = "Summary " + "word " * 300
-    client = _wire_delivery(monkeypatch, summary, media=True)
+def test_a_long_summary_is_split_into_navigable_pages(monkeypatch):
+    summary = "Summary " + "word " * 1400
+    client = _wire_delivery(monkeypatch, summary)
     lifecycle = _Lifecycle()
     _patch_lifecycle(monkeypatch, lifecycle)
 
@@ -1064,7 +1059,7 @@ def test_a_long_media_summary_is_split_into_navigable_pages(monkeypatch):
     text = _helper.last_text
     assert "Page 1/" in text
     assert "bounded to this panel's Telegram limit" not in text
-    assert _text_units(text) <= appearance_service.MAX_CAPTION_CHARS
+    assert _text_units(text) <= history.MAX_RESULT_TEXT_CHARS
     assert _helper.edits[-1][0] is INLINE_ID
     assert client.edits == []
     assert lifecycle.calls == []
@@ -1078,7 +1073,7 @@ def test_a_long_media_summary_is_split_into_navigable_pages(monkeypatch):
 
 def test_a_long_text_panel_summary_keeps_the_full_text(monkeypatch):
     summary = "Summary " + "y" * 1500
-    client = _wire_delivery(monkeypatch, summary, media=False)
+    client = _wire_delivery(monkeypatch, summary)
     lifecycle = _Lifecycle()
     _patch_lifecycle(monkeypatch, lifecycle)
 
@@ -1094,7 +1089,7 @@ def test_a_long_text_panel_summary_keeps_the_full_text(monkeypatch):
 def test_a_permission_refusal_is_classified_and_never_a_success(
     monkeypatch, caplog,
 ):
-    client = _wire_delivery(monkeypatch, "short summary", media=False)
+    client = _wire_delivery(monkeypatch, "short summary")
     lifecycle = _Lifecycle()
     _patch_lifecycle(monkeypatch, lifecycle)
     _helper.error = type("ChatAdminRequiredError", (Exception,), {})("no rights")
@@ -1114,7 +1109,7 @@ def test_a_permission_refusal_is_classified_and_never_a_success(
 def test_an_invalid_or_deleted_panel_never_creates_a_replacement(
     monkeypatch, caplog,
 ):
-    client = _wire_delivery(monkeypatch, "short summary", media=False)
+    client = _wire_delivery(monkeypatch, "short summary")
     lifecycle = _Lifecycle()
     _patch_lifecycle(monkeypatch, lifecycle)
     _helper.error = type("MessageIdInvalidError", (Exception,), {})("gone")
@@ -1131,7 +1126,7 @@ def test_an_invalid_or_deleted_panel_never_creates_a_replacement(
 def test_no_inline_handle_fails_honestly_without_any_fallback(
     monkeypatch, caplog,
 ):
-    client = _wire_delivery(monkeypatch, "short summary", media=False)
+    client = _wire_delivery(monkeypatch, "short summary")
     lifecycle = _Lifecycle()
     _patch_lifecycle(monkeypatch, lifecycle)
 
@@ -1146,7 +1141,7 @@ def test_no_inline_handle_fails_honestly_without_any_fallback(
 
 
 def test_the_complete_generated_summary_is_retained_beyond_the_old_display_cap(monkeypatch):
-    summary = "Summary " + "word " * 650
+    summary = "Summary " + "word " * 3400
     _client, token, _datas = _paginated(monkeypatch, summary=summary)
     state = history._PAGE_STATES[token]
 
@@ -1157,10 +1152,7 @@ def test_the_complete_generated_summary_is_retained_beyond_the_old_display_cap(m
 
 
 def test_every_page_respects_its_panels_exact_telegram_limit():
-    for limit, words in (
-        (appearance_service.MAX_CAPTION_CHARS, 800),
-        (history.MAX_RESULT_TEXT_CHARS, 1500),
-    ):
+    for limit, words in ((history.MAX_RESULT_TEXT_CHARS, 1500),):
         body = "Paragraph " + "word " * words
         pages = history._paginate(body, limit)
         assert len(pages) >= 2
@@ -1181,8 +1173,8 @@ def test_pages_respect_the_rendered_limit_under_a_styled_font(monkeypatch):
     from backend.services import settings_service
 
     monkeypatch.setattr(settings_service, "dashboard_font", lambda: "sans_bold")
-    limit = appearance_service.MAX_CAPTION_CHARS
-    body = "Paragraph " + "word " * 400
+    limit = history.MAX_RESULT_TEXT_CHARS
+    body = "Paragraph " + "word " * 800
 
     pages = history._paginate(body, limit)
 
@@ -1195,16 +1187,16 @@ def test_pages_respect_the_rendered_limit_under_a_styled_font(monkeypatch):
 
 def test_a_short_result_is_one_page_without_paging_controls():
     body = "A short summary."
-    pages = history._paginate(body, appearance_service.MAX_CAPTION_CHARS)
+    pages = history._paginate(body, history.MAX_RESULT_TEXT_CHARS)
     assert pages == [body]
     assert "Page 1/" not in history._page_text(pages[0], 0, 1)
 
 
 def test_splitting_prefers_paragraphs_and_keeps_markdown_pairs_intact():
     body = "\n\n".join(
-        f"**Section {i}**\n" + ("content words " * 20) for i in range(12)
+        f"**Section {i}**\n" + ("content words " * 40) for i in range(12)
     )
-    pages = history._paginate(body, appearance_service.MAX_CAPTION_CHARS)
+    pages = history._paginate(body, history.MAX_RESULT_TEXT_CHARS)
     assert len(pages) >= 2
     for page in pages:
         assert page.count("**") % 2 == 0
@@ -1214,12 +1206,11 @@ def test_splitting_prefers_paragraphs_and_keeps_markdown_pairs_intact():
 
 
 def _paginated(
-    monkeypatch, *, summary="Summary " + "word " * 400,
+    monkeypatch, *, summary="Summary " + "word " * 2500,
     chat=PANEL_CHAT, msg=PANEL_MSG,
 ):
-    """Deliver a paginated media-panel result and return its token + buttons."""
-    client = _wire_delivery(monkeypatch, summary, media=False)
-    appearance_service.note_delivered(chat, msg, ("media", "v1"))
+    """Deliver a paginated panel result and return its token + buttons."""
+    client = _wire_delivery(monkeypatch, summary)
     generation = history.begin_panel_operation(chat, msg)
     _run(
         history._run_summary(
@@ -1246,7 +1237,7 @@ def test_pagination_navigation_walks_every_page_in_place(monkeypatch):
     assert any(data.endswith(":1") for data in first_datas)
     assert not any(data.endswith(":-1") for data in first_datas)
     assert "Page 1/" in _helper.last_text
-    assert _text_units(_helper.last_text) <= appearance_service.MAX_CAPTION_CHARS
+    assert _text_units(_helper.last_text) <= history.MAX_RESULT_TEXT_CHARS
     assert _helper.edits[-1][0] is INLINE_ID
 
     _navigate(token, 1)
@@ -1261,7 +1252,7 @@ def test_pagination_navigation_walks_every_page_in_place(monkeypatch):
     assert any(data.endswith(f":{total - 2}") for data in last_datas)
     assert not any(data.endswith(f":{total}") for data in last_datas)
     assert state.index == total - 1
-    assert _text_units(_helper.last_text) <= appearance_service.MAX_CAPTION_CHARS
+    assert _text_units(_helper.last_text) <= history.MAX_RESULT_TEXT_CHARS
     assert _helper.edits[-1][0] is INLINE_ID
 
     joined = _norm("\n\n".join(state.pages))
@@ -1357,8 +1348,7 @@ def test_a_new_run_invalidates_the_previous_pages(monkeypatch):
     _client, token, _datas = _paginated(monkeypatch)
     assert history._page_state(token) is not None
 
-    _wire_delivery(monkeypatch, "short summary", media=False)
-    appearance_service.note_delivered(PANEL_CHAT, PANEL_MSG, ("media", "v1"))
+    _wire_delivery(monkeypatch, "short summary")
     _helper.error = type("ChatAdminRequiredError", (Exception,), {}) ("no rights")
     generation = history.begin_panel_operation(PANEL_CHAT, PANEL_MSG)
     _run(
@@ -1380,7 +1370,7 @@ def test_a_result_beyond_the_retained_bound_fails_honestly_without_state(
 ):
     history._PAGE_STATES.clear()
     monkeypatch.setattr(history, "MAX_RESULT_PAGES", 2)
-    client = _wire_delivery(monkeypatch, "Summary " + "word " * 400, media=True)
+    client = _wire_delivery(monkeypatch, "Summary " + "word " * 2000)
 
     with caplog.at_level(logging.WARNING):
         _summary_run(client)
@@ -1428,7 +1418,6 @@ def test_a_focused_long_summary_uses_the_corrected_delivery(monkeypatch):
     summary = "Focused " + "word " * 280
     client, calls = _wire_focus(monkeypatch, summary)
     history._STATE.focus = "decisions only"
-    appearance_service.note_delivered(PANEL_CHAT, PANEL_MSG, ("media", "v1"))
     lifecycle = _Lifecycle()
     _patch_lifecycle(monkeypatch, lifecycle)
     tasks = _capture_task(monkeypatch)
@@ -1438,7 +1427,7 @@ def test_a_focused_long_summary_uses_the_corrected_delivery(monkeypatch):
 
     assert calls[0]["instruction"] == "decisions only"
     assert summary[:80] in _helper.last_text
-    assert len(_helper.last_text) <= appearance_service.MAX_CAPTION_CHARS
+    assert len(_helper.last_text) <= history.MAX_RESULT_TEXT_CHARS
     assert client.edits == []
     assert lifecycle.calls == []
 
@@ -1471,7 +1460,6 @@ def test_a_long_link_summary_uses_the_corrected_delivery(monkeypatch):
 
     monkeypatch.setattr(history.save_service, "_fetch_linked_message", _fetch)
     monkeypatch.setattr(history.history_ai_service, "summarize_history", _summary)
-    appearance_service.note_delivered(PANEL_CHAT, PANEL_MSG, ("media", "v1"))
     lifecycle = _Lifecycle()
     _patch_lifecycle(monkeypatch, lifecycle)
     tasks = _capture_task(monkeypatch)
@@ -1487,7 +1475,7 @@ def test_a_long_link_summary_uses_the_corrected_delivery(monkeypatch):
     assert calls[0]["current_message_id"] == linked + 1
     assert summary[:80] in _helper.last_text
     assert "Ending at: #500" in _helper.last_text
-    assert len(_helper.last_text) <= appearance_service.MAX_CAPTION_CHARS
+    assert len(_helper.last_text) <= history.MAX_RESULT_TEXT_CHARS
     assert client.edits == []
     assert lifecycle.calls == []
 

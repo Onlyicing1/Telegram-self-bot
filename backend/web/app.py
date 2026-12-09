@@ -8,7 +8,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse
 
 from backend.db import client as db_client
 from backend.health import snapshot as health_snapshot
@@ -29,6 +29,23 @@ _owner_id: int = 0
 def set_owner_id(owner_id: int) -> None:
     global _owner_id
     _owner_id = owner_id
+
+
+def _optional_off(key: str) -> bool:
+    """Whether an optional traffic control is OFF (unreadable means OFF)."""
+    from backend.services import optional_traffic_service
+
+    try:
+        return not optional_traffic_service.is_enabled(key)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _off_payload(key: str) -> dict:
+    return {
+        "disabled": True,
+        "reason": f"optional traffic control '{key}' is OFF",
+    }
 
 
 @app.get("/health")
@@ -81,6 +98,8 @@ async def api_maintenance_report():
 
 @app.get("/api/saves")
 async def list_saves(limit: int = 50, offset: int = 0):
+    if _optional_off("dashboard_reads"):
+        return {**_off_payload("dashboard_reads"), "items": [], "total": 0}
     try:
         items, total = await db_client.list_saves(_owner_id, limit=limit, offset=offset)
         return {"items": items, "total": total}
@@ -105,6 +124,8 @@ async def get_save(save_code: str):
 
 @app.get("/api/bio")
 async def get_bio():
+    if _optional_off("dashboard_reads"):
+        return _off_payload("dashboard_reads")
     try:
         state = await db_client.get_bio_state(_owner_id)
         return state or {}
@@ -138,6 +159,8 @@ async def update_setting(body: dict):
 
 @app.get("/api/logs")
 async def get_logs(limit: int = 100):
+    if _optional_off("dashboard_reads"):
+        return {**_off_payload("dashboard_reads"), "logs": []}
     try:
         logs = await db_client.list_logs(_owner_id, limit=limit)
         return {"logs": logs}
@@ -156,6 +179,8 @@ async def api_ai_providers():
 @app.get("/api/ai/models")
 async def api_ai_models_all():
     """Discovered models for every configured (has-key) provider, concurrently."""
+    if _optional_off("provider_catalog_requests"):
+        raise HTTPException(status_code=503, detail=_off_payload("provider_catalog_requests"))
     from backend.ai.discovery import discover_providers
     from backend.ai.model_discovery import fetch_models, get_api_key_for_provider, get_base_url_for_provider
 
@@ -187,6 +212,8 @@ async def api_ai_models_all():
 
 @app.get("/api/ai/models/{provider_name}")
 async def api_ai_models(provider_name: str):
+    if _optional_off("provider_catalog_requests"):
+        raise HTTPException(status_code=503, detail=_off_payload("provider_catalog_requests"))
     from backend.ai.discovery import get_provider_info
     from backend.ai.model_discovery import fetch_models, get_api_key_for_provider, get_base_url_for_provider, get_last_fetch_source
     info = get_provider_info(provider_name)
@@ -285,6 +312,8 @@ async def api_ai_update_triggers(body: dict):
 
 @app.post("/api/ai/test-models")
 async def api_ai_test_models():
+    if _optional_off("provider_catalog_requests"):
+        raise HTTPException(status_code=503, detail=_off_payload("provider_catalog_requests"))
     from backend.ai.model_tester import test_all_models
     try:
         results = await test_all_models(owner_id=_owner_id)
@@ -307,60 +336,6 @@ def _apply_runtime_selection(provider: str, model: str) -> None:
         apply_runtime_selection(provider, model)
     except Exception as exc:
         logger.warning("api/ai: runtime selection apply failed: %s", exc)
-
-
-# ── Appearance preview ───────────────────────────────────────────────────────
-#
-# These two routes are registered BEFORE the SPA fallback (added in
-# mount_static below), so they are never shadowed by it and the existing
-# /guide mount is untouched.
-#
-#   /appearance/preview/<version> — the public page Telegram fetches for its
-#     web-page preview: Open Graph tags + an immediate continue to /guide/.
-#   /appearance/image/<version>   — the stored image itself, versioned per
-#     upload so a replacement is never served from Telegram's preview cache.
-
-@app.get("/appearance/preview/{version}")
-async def appearance_preview(version: str):
-    from backend.services import appearance_service
-
-    meta = appearance_service.preview_meta(version)
-    if meta is None:
-        raise HTTPException(status_code=404, detail="Not found")
-    return HTMLResponse(appearance_service.preview_html(meta))
-
-
-@app.get("/appearance/image/{version}")
-async def appearance_image(version: str, fmt: str = "", thumb: int = 0):
-    from backend.services import appearance_service
-
-    # Telegram fetches an inline photo as a JPEG web document, so the panel's
-    # media points here with ``?fmt=jpeg``, and its required THUMBNAIL document
-    # points here with ``?fmt=jpeg&thumb=1``. The stored object is untouched:
-    # both renditions are encoded on demand from the same bytes.
-    if (fmt or "").strip().lower() in ("jpeg", "jpg"):
-        encoded = await (
-            appearance_service.telegram_thumb(version)
-            if thumb
-            else appearance_service.telegram_photo(version)
-        )
-        if encoded is None:
-            raise HTTPException(status_code=404, detail="Not found")
-        return Response(
-            content=encoded,
-            media_type="image/jpeg",
-            headers={"Cache-Control": "public, max-age=31536000, immutable"},
-        )
-
-    payload = await appearance_service.image_payload(version)
-    if payload is None:
-        raise HTTPException(status_code=404, detail="Not found")
-    data, media_type = payload
-    return Response(
-        content=data,
-        media_type=media_type,
-        headers={"Cache-Control": "public, max-age=31536000, immutable"},
-    )
 
 
 def mount_static():

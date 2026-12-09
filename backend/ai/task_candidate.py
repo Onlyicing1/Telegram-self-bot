@@ -12,13 +12,11 @@ from backend.ai.task_contract import (
     BRANCH_KEY,
     BRANCH_VALUES,
     CONDITION_KEY,
+    MAX_WAIT_SECONDS,
     QUESTION_TOOL,
-    MAX_WAIT_AFTER_SECONDS,
-    MIN_WAIT_AFTER_SECONDS,
-    WAIT_AFTER_KEY,
     WAIT_KEY,
+    WAIT_SECONDS_KEY,
     TaskContractError,
-    resolve_relative_waits,
     validate_ai_instruction,
     validate_condition,
     validate_question_text,
@@ -233,32 +231,35 @@ _SEND_TEXT_ALIASES = frozenset({"text", "content", "message", "body"})
 def _reserved_contract_fields(action: dict[str, Any]) -> dict[str, Any]:
     """The bounded reserved fields an action may carry besides its tool call.
 
-    Three: the optional absolute wait boundary, the optional RELATIVE wait and
-    the optional branch label that ties the action to the chain's ONE condition.
-    Only their SHAPES are checked here — the creation boundary resolves and
-    bounds the absolute instant against the task's timezone and proves the
-    branch structure over the whole action list. Dropping any silently would
-    turn a requested wait into an immediate execution, or a branch action into
-    an unconditional one, so all are preserved verbatim. Relative-wait ordering
-    is proved over the whole canonical list in ``from_untrusted``.
+    Three: the optional ABSOLUTE wait boundary of that action, its optional
+    RELATIVE wait, and the optional branch label that ties it to the chain's
+    ONE condition. Only their SHAPES are checked here — the creation boundary
+    resolves and bounds the instant against the task's timezone and proves the
+    branch structure over the whole action list. Dropping any of them silently
+    would turn a requested wait into an immediate execution, or a branch action
+    into an unconditional one, so all are preserved verbatim.
     """
     reserved: dict[str, Any] = {}
+    if WAIT_KEY in action and WAIT_SECONDS_KEY in action:
+        raise TaskCandidateError(
+            "an action wait must be absolute or relative, not both"
+        )
     if WAIT_KEY in action:
         boundary = action[WAIT_KEY]
         if not isinstance(boundary, str) or not boundary.strip():
             raise TaskCandidateError("an action wait boundary must be a nonblank timestamp string")
         reserved[WAIT_KEY] = boundary
-    if WAIT_AFTER_KEY in action:
-        seconds = action[WAIT_AFTER_KEY]
-        if isinstance(seconds, bool) or not isinstance(seconds, int):
+    if WAIT_SECONDS_KEY in action:
+        seconds = action[WAIT_SECONDS_KEY]
+        if (
+            isinstance(seconds, bool)
+            or not isinstance(seconds, int)
+            or not 1 <= seconds <= MAX_WAIT_SECONDS
+        ):
             raise TaskCandidateError(
-                "an action relative wait must be a whole number of seconds"
+                f"a relative action wait must be 1–{MAX_WAIT_SECONDS} seconds"
             )
-        if not MIN_WAIT_AFTER_SECONDS <= seconds <= MAX_WAIT_AFTER_SECONDS:
-            raise TaskCandidateError(
-                "an action relative wait is outside its bounded range"
-            )
-        reserved[WAIT_AFTER_KEY] = seconds
+        reserved[WAIT_SECONDS_KEY] = seconds
     if BRANCH_KEY in action:
         branch = action[BRANCH_KEY]
         if not isinstance(branch, str) or branch.strip() not in BRANCH_VALUES:
@@ -400,14 +401,6 @@ class TaskCandidate:
             if not isinstance(args, dict):
                 raise TaskCandidateError("action arguments must be objects")
             canonical.append(_canonicalize_action(action))
-        # Relative waits have no timestamp to resolve here, but their ORDER is
-        # already fully decidable: a wait needs an earlier action, cannot
-        # contradict an absolute boundary on the same action, and cannot follow
-        # a condition. Reject that at the untrusted boundary instead of storing
-        # a chain whose only failure would be a later execution.
-        _, relative_error = resolve_relative_waits(canonical)
-        if relative_error:
-            raise TaskCandidateError(relative_error)
         if len(str(value).encode()) > MAX_PAYLOAD_BYTES:
             raise TaskCandidateError("candidate exceeds bounded payload size")
         if value["schedule_type"] == "interval":

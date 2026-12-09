@@ -644,6 +644,9 @@ async def test_entry_point_runs_the_diagnostic_once_before_the_supervisor(monkey
         async def stop(self):
             events.append("supervisor-stop")
 
+    from backend.services import optional_traffic_service
+
+    monkeypatch.setattr(optional_traffic_service, "is_enabled", lambda key: True)
     monkeypatch.setattr(entry.cfg_module, "load", lambda: {})
     monkeypatch.setattr(entry, "RuntimeSupervisor", _FakeSupervisor)
     monkeypatch.setattr(entry, "install_crash_diagnostics", lambda: None)
@@ -678,7 +681,10 @@ def test_a_31_day_month_window_is_clamped_to_thirty_days():
 
 @pytest.mark.asyncio
 async def test_maybe_run_is_bounded_to_six_hours(monkeypatch):
+    from backend.services import optional_traffic_service
+
     monkeypatch.setenv(diag.ENABLE_ENV, "1")
+    monkeypatch.setattr(optional_traffic_service, "is_enabled", lambda key: True)
     calls = []
 
     async def _fake(now=None):

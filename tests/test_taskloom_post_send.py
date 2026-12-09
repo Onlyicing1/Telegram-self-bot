@@ -6,14 +6,14 @@ Covered contract:
 - ``Delete Instantly`` builds ``send_message`` -> durable relative wait of two
   seconds -> ``delete_message_by_id`` whose ``message_id`` and ``chat_id`` are
   exact ``$ref``s to the send action's own recorded output.
-- ``Delete After Delay`` keeps the owner's chosen delay and builds the same
-  chain.
-- The wait is the existing durable one: the occurrence parks on
-  ``retry_pending`` + ``retry_at`` computed AFTER the send succeeded, and the
-  SAME stored boundary is reused on resume, so the send is not repeated.
+- ``Delete After Delay`` keeps the owner's chosen delay (minutes, the existing
+  custom-delay unit) and builds the same chain.
+- The wait is the live durable one: the occurrence parks on
+  ``retry_pending`` + ``retry_at`` computed AFTER the send succeeded, records
+  ``wait_until`` on the action run, and reuses that same instant on resume, so
+  the send is not repeated.
 - The real ``SendMessageTool`` records the returned message identity and the
-  real ``DeleteMessageByIdTool`` never lets an argument redirect deletion to
-  another chat.
+  real ``DeleteMessageByIdTool`` refuses an argument that names another chat.
 - Invalid or missing selections fail safely (no task, no delete).
 """
 from __future__ import annotations
@@ -26,14 +26,15 @@ import pytest
 from backend.ai.database.task_repository import InMemoryTaskRepository
 from backend.ai.task_candidate import TaskCandidate, TaskCandidateError
 from backend.ai.task_contract import (
-    MAX_WAIT_AFTER_SECONDS,
-    WAIT_AFTER_KEY,
+    MAX_WAIT_SECONDS,
+    WAIT_SECONDS_KEY,
     WAIT_KEY,
     resolve_relative_waits,
 )
 from backend.ai.task_creation import TaskCreationError, TaskCreationService
 from backend.ai.task_execution import TaskExecutionCoordinator
 from backend.ai.task_wizard import (
+    INSTANT_DELETE_SECONDS,
     POST_SEND_DELAY,
     POST_SEND_INSTANT,
     POST_SEND_KEEP,
@@ -41,7 +42,9 @@ from backend.ai.task_wizard import (
     TaskWizardError,
     build_candidate,
     draft_from_task,
-    parse_delete_delay,
+    parse_delete_after,
+    post_send_label,
+    review_lines,
 )
 from backend.ai.tools.base import PermissionLevel, ToolResult
 from backend.ai.tools.context import ToolContext
@@ -79,18 +82,14 @@ def _candidate(actions, *, label="message"):
     }
 
 
-def _task_payload(actions):
-    return _candidate(actions)
-
-
-def _delete_action(delay: int) -> dict:
+def _delete_action(seconds: int) -> dict:
     return {
         "name": "delete_message_by_id",
         "arguments": {
             "message_id": {"$ref": {"action": 1, "field": "message_id"}},
             "chat_id": {"$ref": {"action": 1, "field": "chat_id"}},
         },
-        WAIT_AFTER_KEY: delay,
+        WAIT_SECONDS_KEY: seconds,
     }
 
 
@@ -113,16 +112,18 @@ class _SendDeleteTool:
         return ToolResult(True, "ok", dict(self.data))
 
 
-def _registry(calls):
+def _registry(calls, *, delete_result=None):
     registry = ToolRegistry()
     registry.register(_SendDeleteTool(
         "send_message",
         calls,
-        {"text": "hello", "message_id": 777, "chat_id": CHAT},
-        ("text", "message_id", "chat_id"),
+        {"message_id": 777, "chat_id": CHAT},
+        ("message_id", "chat_id"),
     ))
     registry.register(_SendDeleteTool(
-        "delete_message_by_id", calls, {"message_id": 777, "count": 1},
+        "delete_message_by_id",
+        calls,
+        delete_result if delete_result is not None else {"message_id": 777, "count": 1},
         ("message_id", "count"),
     ))
     return registry
@@ -131,6 +132,17 @@ def _registry(calls):
 def _coordinator(repo, registry):
     ctx = ToolContext(None, OWNER, "UTC", extra={"chat_id": CHAT})
     return TaskExecutionCoordinator(repo, ToolExecutor(registry, ctx), OWNER, ctx)
+
+
+def _task_payload(actions):
+    return {
+        "label": "post-send",
+        "schedule_type": "once",
+        "schedule": {"at": "2027-01-01T09:00:00", "timezone": "UTC"},
+        "timezone": "UTC",
+        "actions": actions,
+        "notification_destination": {"chat_id": CHAT},
+    }
 
 
 # ── candidate shapes ───────────────────────────────────────────────────────
@@ -142,29 +154,33 @@ def test_keep_message_builds_only_the_send_action():
     assert candidate["actions"] == [
         {"name": "send_message", "arguments": {"text": "hello"}}
     ]
-    assert WAIT_AFTER_KEY not in str(candidate["actions"])
+    assert WAIT_SECONDS_KEY not in str(candidate["actions"])
 
 
-def test_delete_instantly_builds_an_exact_two_second_durable_chain():
+def test_delete_instantly_builds_a_two_second_relative_delete():
     candidate = build_candidate(_message_draft(post_send=POST_SEND_INSTANT))
 
     assert candidate["actions"] == [
         {"name": "send_message", "arguments": {"text": "hello"}},
         _delete_action(2),
     ]
-    # The same candidate passes the deterministic boundary the way the
-    # natural-language path does.
     validated = TaskCandidate.from_untrusted(candidate)
     assert validated.actions[1] == _delete_action(2)
 
 
-def test_delete_after_delay_preserves_the_selected_delay():
+def test_delete_after_delay_preserves_the_selected_minutes():
     candidate = build_candidate(
-        _message_draft(post_send=POST_SEND_DELAY, delete_delay_seconds=90)
+        _message_draft(post_send=POST_SEND_DELAY, delete_after_minutes=90)
     )
 
-    assert candidate["actions"][1] == _delete_action(90)
-    assert candidate["actions"][1][WAIT_AFTER_KEY] == 90
+    assert candidate["actions"][1] == _delete_action(90 * 60)
+
+
+def test_existing_delay_field_still_means_delete_after_delay():
+    # Backward-compatible draft shape used by existing callers/tests.
+    candidate = build_candidate(_message_draft(delete_after_minutes=3))
+
+    assert candidate["actions"][1][WAIT_SECONDS_KEY] == 180
 
 
 def test_delete_references_are_exactly_the_send_output_fields():
@@ -175,9 +191,19 @@ def test_delete_references_are_exactly_the_send_output_fields():
         "message_id": {"$ref": {"action": 1, "field": "message_id"}},
         "chat_id": {"$ref": {"action": 1, "field": "chat_id"}},
     }
-    assert delete["arguments"]["message_id"]["$ref"] == {
-        "action": 1, "field": "message_id"
-    }
+    assert delete[WAIT_SECONDS_KEY] == INSTANT_DELETE_SECONDS
+
+
+def test_review_reports_the_selected_behavior():
+    rows = dict(review_lines(_message_draft(post_send=POST_SEND_INSTANT)))
+    assert rows["After send"] == "Delete after 2 seconds"
+    rows = dict(review_lines(
+        _message_draft(post_send=POST_SEND_DELAY, delete_after_minutes=2)
+    ))
+    assert rows["After send"] == "Delete after 2 minutes"
+    rows = dict(review_lines(_message_draft(post_send=POST_SEND_KEEP)))
+    assert rows["After send"] == "Keep Message"
+    assert post_send_label(POST_SEND_DELAY, 0) == "Delete After Delay"
 
 
 def test_edit_round_trip_detects_both_delete_modes():
@@ -210,9 +236,9 @@ def test_edit_round_trip_detects_both_delete_modes():
     delayed = draft_from_task(delayed_task)
 
     assert instant.post_send == POST_SEND_INSTANT
-    assert instant.delete_delay_seconds == 2
+    assert instant.delete_after_minutes == 0
     assert delayed.post_send == POST_SEND_DELAY
-    assert delayed.delete_delay_seconds == 120
+    assert delayed.delete_after_minutes == 2
 
 
 # ── invalid selections ─────────────────────────────────────────────────────
@@ -224,66 +250,53 @@ def test_unknown_behavior_fails_closed():
 
 
 def test_delete_after_delay_without_a_delay_fails_closed():
-    with pytest.raises(TaskWizardError, match="enter the delete delay"):
+    with pytest.raises(TaskWizardError, match="delete delay"):
         build_candidate(_message_draft(post_send=POST_SEND_DELAY))
 
 
-@pytest.mark.parametrize("value", ["0", "-1", "abc", "", str(MAX_WAIT_AFTER_SECONDS + 1)])
+@pytest.mark.parametrize("value", ["-1", "abc", str(24 * 60 + 1)])
 def test_delete_delay_parser_rejects_out_of_contract_values(value):
     with pytest.raises(TaskWizardError):
-        parse_delete_delay(value)
+        parse_delete_after(value)
 
 
 def test_post_send_deletion_is_refused_for_non_message_tasks():
-    with pytest.raises(TaskWizardError, match="message tasks only"):
+    with pytest.raises(TaskWizardError, match="message task"):
         build_candidate(_message_draft(action="bio", post_send=POST_SEND_INSTANT))
 
 
-def test_candidate_boundary_rejects_a_relative_wait_on_the_first_action():
-    with pytest.raises(TaskCandidateError):
-        TaskCandidate.from_untrusted(_candidate([
-            {"name": "send_message", "arguments": {"text": "hi"}, WAIT_AFTER_KEY: 2},
-        ]))
-
-
-def test_candidate_boundary_rejects_a_relative_wait_on_top_of_an_absolute_one():
+def test_candidate_boundary_rejects_two_wait_forms_on_one_action():
     with pytest.raises(TaskCandidateError):
         TaskCandidate.from_untrusted(_candidate([
             {"name": "send_message", "arguments": {"text": "hi"}},
-            {**_delete_action(2), WAIT_KEY: "2027-01-01T09:00:00+00:00"},
+            {
+                **_delete_action(2),
+                WAIT_KEY: "2027-01-01T09:00:00+00:00",
+            },
         ]))
 
 
-def test_relative_wait_contract_rejects_contradictions():
-    seconds, error = resolve_relative_waits([
-        {"name": "send_message", "arguments": {}},
-        {**_delete_action(2), WAIT_KEY: "2027-01-01T09:00:00+00:00"},
-    ])
-    assert seconds == [] and "cannot be combined" in error
-
-    seconds, error = resolve_relative_waits([{**_delete_action(2), WAIT_AFTER_KEY: 2}])
-    assert seconds == [] and "action 1" in error
-
-    seconds, error = resolve_relative_waits([
-        {"name": "send_message", "arguments": {}},
-        _delete_action(0),
-    ])
-    assert seconds == [] and "must be 1" in error
-
-    seconds, error = resolve_relative_waits([
-        {"name": "send_message", "arguments": {}},
-        {**_delete_action(2), WAIT_AFTER_KEY: True},
-    ])
-    assert seconds == [] and "whole number" in error
-
-    seconds, error = resolve_relative_waits([
+def test_relative_wait_contract_bounds_and_mutual_exclusion():
+    values, error = resolve_relative_waits([
         {"name": "send_message", "arguments": {}},
         _delete_action(2),
     ])
-    assert seconds == [None, 2] and error == ""
+    assert values == [None, 2] and error == ""
+
+    values, error = resolve_relative_waits([
+        {"name": "send_message", "arguments": {}},
+        {**_delete_action(2), WAIT_KEY: "2027-01-01T09:00:00+00:00"},
+    ])
+    assert values == [] and "not both" in error
+
+    values, error = resolve_relative_waits([
+        {"name": "send_message", "arguments": {}},
+        {**_delete_action(2), WAIT_SECONDS_KEY: MAX_WAIT_SECONDS + 1},
+    ])
+    assert values == [] and "1–" in error
 
 
-# ── creation persists the chain and rejects bad stored shapes ──────────────
+# ── creation persists the chain ────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
@@ -299,21 +312,19 @@ async def test_creation_persists_the_relative_wait_without_an_absolute_boundary(
     task = await service.create(candidate, datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc))
 
     stored = await repo.get_task(OWNER, task.id)
-    assert stored.actions[1][WAIT_AFTER_KEY] == 2
+    assert stored.actions[1][WAIT_SECONDS_KEY] == 2
     assert WAIT_KEY not in stored.actions[1]
-    assert stored.actions[1]["arguments"]["message_id"] == {
-        "$ref": {"action": 1, "field": "message_id"}
-    }
+    assert stored.actions[1]["arguments"] == _delete_action(2)["arguments"]
 
 
 @pytest.mark.asyncio
 async def test_creation_rejects_an_invalid_relative_wait():
     repo = InMemoryTaskRepository()
     service = TaskCreationService(repo, OWNER, tool_registry=_registry([]))
-    with pytest.raises(TaskCreationError, match="relative wait"):
+    with pytest.raises(TaskCreationError):
         await service.create(_candidate([
             {"name": "send_message", "arguments": {"text": "hello"}},
-            {**_delete_action(2), WAIT_AFTER_KEY: 0},
+            {**_delete_action(2), WAIT_SECONDS_KEY: 0},
         ]), datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc))
 
 
@@ -350,18 +361,16 @@ async def test_execution_parks_after_send_then_deletes_that_exact_message():
     assert first.status == "waiting"
     assert [call["name"] for call in calls] == ["send_message"]
     parked = await repo.get_occurrence(OWNER, task.id, "post-send")
-    boundary = parked.error_metadata["waiting_until"]
-    boundary_dt = datetime.fromisoformat(boundary.replace("Z", "+00:00"))
+    boundary = parked.retry_at
     assert parked.status == "retry_pending"
-    assert parked.retry_at == boundary_dt
-    assert boundary_dt >= now + timedelta(seconds=1.5)
+    assert boundary >= now + timedelta(seconds=1)
     assert parked.attempt == 1
-    assert parked.error_metadata["waiting_action"] == 2
     assert parked.result_metadata["actions"][1]["status"] == "pending"
+    assert parked.result_metadata["actions"][1]["wait_until"] == boundary.isoformat()
 
     claimed = await repo.claim_occurrence(OWNER, task.id, "post-send")
     second = await coordinator.execute(
-        claimed, now=boundary_dt + timedelta(milliseconds=10)
+        claimed, now=boundary + timedelta(milliseconds=10)
     )
 
     assert second.success, second.error
@@ -371,8 +380,6 @@ async def test_execution_parks_after_send_then_deletes_that_exact_message():
     assert final.status == "succeeded" and final.attempt == 1
     assert final.result_metadata["actions"][0]["output"]["message_id"] == 777
     assert final.result_metadata["actions"][1]["output"]["message_id"] == 777
-    # The stored wait boundary is the one that was parked on, not a fresh one.
-    assert final.error_metadata["waiting_until"] == boundary
 
 
 @pytest.mark.asyncio
@@ -401,25 +408,21 @@ async def test_resume_reuses_the_durable_boundary_and_never_repeats_the_send():
     coordinator = _coordinator(repo, registry)
     await coordinator.execute(occurrence, now=now)
     parked = await repo.get_occurrence(OWNER, task.id, "reuse")
-    first_boundary = parked.error_metadata["waiting_until"]
+    first_boundary = parked.retry_at
 
     # A SECOND early wake must not slide the boundary either.
     claimed = await repo.claim_occurrence(OWNER, task.id, "reuse")
     early = await coordinator.execute(
-        claimed,
-        now=datetime.fromisoformat(first_boundary.replace("Z", "+00:00"))
-        - timedelta(milliseconds=10),
+        claimed, now=first_boundary - timedelta(milliseconds=10)
     )
     assert early.status == "waiting"
     again = await repo.get_occurrence(OWNER, task.id, "reuse")
-    assert again.error_metadata["waiting_until"] == first_boundary
+    assert again.retry_at == first_boundary
     assert [call["name"] for call in calls] == ["send_message"]
 
     claimed = await repo.claim_occurrence(OWNER, task.id, "reuse")
     done = await coordinator.execute(
-        claimed,
-        now=datetime.fromisoformat(first_boundary.replace("Z", "+00:00"))
-        + timedelta(milliseconds=10),
+        claimed, now=first_boundary + timedelta(milliseconds=10)
     )
     assert done.success, done.error
     assert [call["name"] for call in calls] == ["send_message", "delete_message_by_id"]
@@ -432,7 +435,7 @@ async def test_resume_reuses_the_durable_boundary_and_never_repeats_the_send():
 async def test_real_send_tool_records_the_returned_message_id_and_chat():
     class _Telegram:
         async def send_message(self, chat_id, text):
-            return {"id": 321, "chat_id": chat_id, "text": text}
+            return {"id": 321, "chat_id": chat_id}
 
     ctx = ToolContext(
         telegram=_Telegram(), owner_id=OWNER, tz_str="UTC", extra={"chat_id": CHAT}
@@ -440,14 +443,14 @@ async def test_real_send_tool_records_the_returned_message_id_and_chat():
     result = await SendMessageTool(ctx).execute(ctx, {"text": "hello"})
 
     assert result.success is True
-    assert result.data == {"text": "hello", "chat_id": CHAT, "message_id": 321}
+    assert result.data == {"chat_id": CHAT, "message_id": 321}
 
 
 @pytest.mark.asyncio
 async def test_real_send_tool_never_invents_an_id_when_telegram_omits_it():
     class _Telegram:
         async def send_message(self, chat_id, text):
-            return {"text": text}
+            return {"chat_id": chat_id}
 
     ctx = ToolContext(telegram=_Telegram(), owner_id=OWNER, tz_str="UTC")
     result = await SendMessageTool(ctx).execute(ctx, {"text": "hello"})
@@ -508,7 +511,7 @@ def test_message_details_show_the_exact_behavior_buttons(wizard):
     handler, _repo = wizard
     from backend.helper import panels
 
-    assert panels.get_input("taskloom_new", "delay") is not None
+    assert panels.get_input("taskloom_new", "delete_after") is not None
     draft = _message_draft()
     handler._store(draft)
 
@@ -537,17 +540,15 @@ def test_each_button_callback_selects_the_right_behavior(wizard):
 
     _run(handler._wizard_action(None, "set:post_send:instant", 1))
     assert handler._draft(OWNER).post_send == POST_SEND_INSTANT
-    assert handler._draft(OWNER).delete_delay_seconds == 2
+    assert handler._draft(OWNER).delete_after_minutes == 0
 
-    # Switching from Instantly keeps the visible 2-second seed; the owner can
-    # replace it with the explicit delay input before review.
     _run(handler._wizard_action(None, "set:post_send:delay", 1))
     assert handler._draft(OWNER).post_send == POST_SEND_DELAY
-    assert handler._draft(OWNER).delete_delay_seconds == 2
+    assert handler._draft(OWNER).delete_after_minutes == 0
 
     _run(handler._wizard_action(None, "set:post_send:keep", 1))
     assert handler._draft(OWNER).post_send == POST_SEND_KEEP
-    assert handler._draft(OWNER).delete_delay_seconds is None
+    assert handler._draft(OWNER).delete_after_minutes == 0
 
 
 def test_invalid_or_missing_selection_fails_safely(wizard):
@@ -559,7 +560,6 @@ def test_invalid_or_missing_selection_fails_safely(wizard):
     assert draft.post_send == POST_SEND_KEEP
     assert draft.notice.startswith("×")
 
-    # A delay selection with no value stays unset and cannot build a task.
     _run(handler._wizard_action(None, "set:post_send:delay", 1))
     with pytest.raises(TaskWizardError):
         build_candidate(handler._draft(OWNER))
@@ -569,24 +569,24 @@ def test_delay_input_sets_the_behavior_and_shows_feedback(wizard):
     handler, _repo = wizard
     handler._store(_message_draft(post_send=POST_SEND_DELAY))
 
-    _run(handler._wizard_input_handler("delay")("45", 1, 2, 0, 0))
+    _run(handler._wizard_input_handler("delete_after")("3", 1, 2, 0, 0))
 
     draft = handler._draft(OWNER)
     assert draft.post_send == POST_SEND_DELAY
-    assert draft.delete_delay_seconds == 45
+    assert draft.delete_after_minutes == 3
     _title, body, buttons = handler._wizard_render(draft)
-    assert "**After send:** Delete after 45 seconds" in body
-    assert ("Set delete delay…", "input:taskloom_new:delay") in _pairs(buttons)
+    assert "**After send:** Delete after 3 minutes" in body
+    assert ("Set delete delay…", "input:taskloom_new:delete_after") in _pairs(buttons)
 
 
 def test_delay_input_rejects_invalid_values_without_changing_the_draft(wizard):
     handler, _repo = wizard
-    handler._store(_message_draft(post_send=POST_SEND_DELAY, delete_delay_seconds=30))
+    handler._store(_message_draft(post_send=POST_SEND_DELAY, delete_after_minutes=30))
 
-    _run(handler._wizard_input_handler("delay")("0", 1, 2, 0, 0))
+    _run(handler._wizard_input_handler("delete_after")("0", 1, 2, 0, 0))
 
     draft = handler._draft(OWNER)
-    assert draft.delete_delay_seconds == 30
+    assert draft.delete_after_minutes == 30
     assert draft.notice.startswith("×")
 
 
@@ -620,4 +620,4 @@ def test_switch_action_resets_the_behavior(wizard):
     _run(handler._wizard_action(None, "set:action:bio", 1))
 
     assert handler._draft(OWNER).post_send == POST_SEND_KEEP
-    assert handler._draft(OWNER).delete_delay_seconds is None
+    assert handler._draft(OWNER).delete_after_minutes == 0

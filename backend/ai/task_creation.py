@@ -35,7 +35,6 @@ from backend.ai.task_contract import (
     question_chain_error,
     resolve_action_waits,
     resolve_conditions,
-    resolve_relative_waits,
     validate_ai_instruction,
 )
 from backend.ai.task_trace import (
@@ -513,10 +512,11 @@ class TaskCreationService:
                 _creation_trace("action_ineligible", reason=question_error)
                 raise _invalid(question_error)
             # Per-action wait boundaries are part of the durable definition:
-            # each one is resolved against the task's own timezone and stored
-            # as an absolute instant, so the persisted chain never depends on
-            # the timezone again and the execution boundary re-proves exactly
-            # what was stored.
+            # an absolute one is resolved against the task's own timezone and
+            # stored as an absolute instant, so the persisted chain never
+            # depends on the timezone again; a relative one is bounded here and
+            # resolved once by the execution boundary. Either way the
+            # execution boundary re-proves exactly what was stored.
             _, normalized_actions, wait_error = resolve_action_waits(
                 actions,
                 timezone_name=candidate.get("timezone"),
@@ -525,10 +525,6 @@ class TaskCreationService:
             if wait_error:
                 _creation_trace("action_ineligible", reason=wait_error)
                 raise _invalid(wait_error)
-            _, relative_error = resolve_relative_waits(actions)
-            if relative_error:
-                _creation_trace("action_ineligible", reason=relative_error)
-                raise _invalid(relative_error)
         if (
             candidate.get("timezone") != candidate["schedule"].get("timezone")
             and candidate["schedule_type"] not in ("interval", "event", TODO_SCHEDULE_TYPE)
