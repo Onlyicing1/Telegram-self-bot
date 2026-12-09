@@ -1,3 +1,224 @@
+# Implementation Report — Complete model catalogs and non-repeating fallback candidates
+
+**Date:** 2026-12-09
+
+**Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS), `main`
+
+**Starting HEAD:** `06cb713df188d414ef87102d0b524bb48d7ad362`
+
+**Fix commit:** `f66dc101c88f7d93a42b378ee2bfeddb8431a182`
+(`fix: complete model catalogs and stop repeating fallback candidates`)
+
+**Upstream merged:** `1f9c31428140661189690eb40db95bdf0bd4ba43`
+(`45d5451` per-task model routing + its delivery docs)
+
+**Delivered merge HEAD:** `7af3fd365a37f38bfe5e658e433b77d6e7997446`
+(`merge: reconcile model routing with upstream per-task routing`)
+
+**Status:** implemented and validated offline. **No live provider calls were
+made**, so live Gemini/OpenAI availability and pagination are not claimed as
+verified. No SQL was executed, no Supabase data was modified, and no Render
+configuration, environment variable or deployment was changed.
+
+---
+
+## 1. Root cause — incomplete provider model catalogs
+
+Two independent truncations existed on the catalog path:
+
+1. **A fixed display slice in the catalog endpoints.** `backend/web/app.py`
+   built each provider's model list as `models[:30]`. Gemini model ids are
+   sorted alphabetically, so `gemini-2.5-*` ids filled the slice and every
+   `gemini-3-*` id after the thirtieth was silently dropped. The selector
+   therefore showed only the 2/2.5 generation even when discovery had returned
+   the full list. This was a display cap, not a provider limitation.
+2. **A partial paginated catalog could be published as complete.** Gemini
+   discovery follows `nextPageToken`, but pages read before a later-page
+   failure were treated like a complete catalog (source `api`), so callers
+   could not distinguish a truncated page set from the provider's full list.
+   The Model Tester and the Taskloom/per-task selector consume the same
+   discovery catalog, so the truncation reached every selector.
+
+The same authoritative catalog feeds both paths: Model Tester publishes its
+proven candidates through `ProviderManager.set_model_candidates`, and per-task
+routing validates against `catalog_models()` (cached discovery, else the
+curated offline catalog). No second catalog exists.
+
+## 2. Implementation — complete catalogs
+
+`backend/ai/model_discovery.py`:
+
+- Added structured fetch outcomes: `ok`, `empty`, `error`, `incomplete`
+  (`_DISCOVERY_*`), readable through `get_last_fetch_status()`.
+- Gemini pagination follows `nextPageToken` until it is absent, bounded to
+  `_MAX_DISCOVERY_PAGES = 10`. A failed later page returns `incomplete`; a
+  token still present after ten pages also returns `incomplete`.
+- A partial page set is discarded, never cached or published as the live
+  catalog. The curated offline list is served instead, and the status records
+  which state produced it.
+- The cache stores the status (`_remember_cached` re-states it), and
+  `clear_cache` / `reset_fetch_source` clear the status with the source.
+- Existing chat-capability filtering is unchanged: embeddings, image and
+  other non-chat families (`supportedGenerationMethods`, model-id rules) stay
+  out of the selector. Retired/unsupported ids are not invented or substituted.
+
+`backend/web/app.py`:
+
+- Removed the `models[:30]` cap from `/api/ai/models` and
+  `/api/ai/models/{provider}`; both return the complete discovered list.
+- Both responses now carry `source` (`api` / `fallback`) and
+  `discovery_status` (`ok` / `empty` / `error` / `incomplete` / `unknown`),
+  so a live, empty, failed and partial discovery are distinguishable.
+- Existing provider/model validation and the response shape otherwise stay
+  the same.
+
+Taskloom model selection and per-task routing read the same catalog and keep
+their existing validation: a model is offered only when it is a real,
+chat-capable catalog pair, and an unavailable pair fails honestly rather than
+silently switching to a different model.
+
+## 3. Root cause — repeated fallback candidates
+
+`TaskExecutionCoordinator._prepare_calls` allows up to
+`MAX_PREPARATION_ATTEMPTS` (3) regeneration rounds. Every round called
+`ProviderManager.chat()` from scratch. The manager rebuilt its candidate pool
+each time and had no knowledge of the pairs earlier rounds had used, so the
+configured primary was selected again after it had already failed. With one
+fallback, the same primary could be asked in all three rounds of one
+occurrence.
+
+## 4. Implementation — execution-scoped fallback progression
+
+`ProviderManager` remains the only routing/fallback authority.
+
+- `chat()` accepts an optional execution-scoped `attempted_candidates` log
+  (attempt dicts or `(provider, model)` pairs). `_normalize_exclusions()`
+  reduces it to exact pairs; malformed entries and model-less entries are
+  ignored.
+- Excluded pairs are skipped in the auto pool with the recorded reason
+  `attempted_in_this_execution`, and `_routing_eligible()` applies the same
+  exclusion under per-task manual routing while preserving the configured
+  order and same-provider/cross-provider scope.
+- Metadata records `attempted_candidates` (provider, model, outcome,
+  category), `configured_primary_provider/model`, `candidates_attempted` and
+  `provider_matrix`. Exhaustion goes through the existing `_fallback()` path
+  with the attempt details and the configured primary pair.
+- Exclusion is per invocation chain only. It never blacklists a model
+  globally; a new occurrence starts with an empty log and may use the
+  configured primary again, subject to the existing health/cooldown rules.
+- Fallback-off behavior is unchanged: the configured primary is the only
+  candidate. Existing retry/cooldown/health and candidate limits are unchanged
+  (`MAX_FALLBACKS = 4` for per-task routing; one immediate retry of the same
+  model remains a retry, not a fallback).
+
+`backend/ai/task_execution.py`:
+
+- The occurrence owns one attempt log, shared across its bounded rounds and
+  passed to every preparation call. `TaskPreparationError` carries
+  `provider_attempts`; rejected content marks the serving pair
+  (`empty_response`, `invalid_json`, `content_policy_rejected`) instead of
+  leaving it recorded as a plain success.
+- Success metadata persists `provider_attempts`; failure diagnostics include
+  the same record, so attempt order and failure categories survive the
+  terminal outcome.
+- The upstream per-task routing contract is kept intact: `_prepare_calls`
+  accepts both `attempted_candidates` and `routing`, returns
+  `(prepared, routing_evidence)`, and the execution record persists both
+  `model_routing` (configured/actual pair, fallback reason, attempts) and
+  `provider_attempts`. Auto tasks send no routing at all; manual selection and
+  persisted fallback configuration are unchanged.
+- A stored routing that no longer validates still fails with
+  `invalid_model_routing`; nothing is silently substituted.
+
+No provider is constructed in task code, no second router/fallback loop was
+added, and no scheduler, executor or unrelated AI architecture was changed.
+
+## 5. Tests
+
+New `tests/test_task_model_routing.py` — **15 tests**:
+
+- Gemini pagination across three pages; every eligible model is present.
+- Non-chat/image models are excluded; empty, error and incomplete discovery
+  are reported as such and never presented as a live complete catalog.
+- The web catalog returns all 40 discovered models (no display slice), and
+  the Taskloom candidate pool receives the complete proven catalog.
+- Through the real `ProviderManager` + `TaskExecutionCoordinator._prepare_calls`
+  seam: primary failure → next untried candidate; consecutive failures advance
+  through distinct pairs; exhaustion reports the exact order; fallback off
+  tries only the primary; cross-provider order; new occurrence may reuse the
+  primary; cooldown rules still apply; attempted-pair exclusion is reported.
+- The merged per-task routing path: a failed configured primary is not asked
+  again in the next regeneration round; the configured fallback succeeds and
+  the routing evidence records configured vs actual and the attempt order.
+
+Results (Python 3.12 virtualenv, repository requirements installed):
+
+```
+pytest tests/test_task_model_routing.py
+    -> 15 passed
+pytest tests/test_task_model_routing.py \
+       tests/test_taskloom_model_routing.py \
+       tests/test_taskloom_edit_round_trip.py
+    -> 39 passed
+pytest -q   # full suite on the merged tree
+    -> 8,373 passed, 27 skipped, 5 failed (175.28 s)
+python -m compileall -q backend
+    -> exit 0
+git diff --check
+    -> clean
+```
+
+The five full-suite failures are the same failures recorded by the previous
+delivery and are outside the model-discovery/routing paths:
+`test_database_architecture_doc` (migration inventory vs the audit document),
+`test_database_setup_order`, `test_private_message_db_security` (documented
+counts), `test_outbound_bandwidth_policy` (month-rollover fixture) and
+`test_render_bandwidth_sources_diagnostic` (six-hour bound).
+`DATABASE_ARCHITECTURE.md` was deliberately not modified by this task.
+
+New tests use a fake HTTP boundary for discovery and scripted real
+`BaseProvider` instances for routing; no live provider was called.
+
+## 6. Delivery and remote verification
+
+- Fix commit: `f66dc101c88f7d93a42b378ee2bfeddb8431a182`.
+- Upstream merged: `1f9c31428140661189690eb40db95bdf0bd4ba43`.
+- Merge commit / code HEAD: `7af3fd365a37f38bfe5e658e433b77d6e7997446`.
+- Push: `1f9c314..7af3fd3  HEAD -> main` (via the connected repository;
+  no force push, no rebase, no history rewrite).
+- `git ls-remote origin refs/heads/main` returned `7af3fd3...`; local
+  `origin/main` after fetch was the same SHA.
+- `git merge-base --is-ancestor origin/main HEAD` exited 0.
+- `git status --porcelain` was empty after the code push; unrelated local
+  work and stashes were left untouched.
+
+This documentation commit only records the delivery; a commit cannot contain
+its own SHA. It changes no code.
+
+## 7. Remaining limitations
+
+- **No live verification.** Catalog completeness, Gemini pagination and live
+  model availability were not tested against the real provider APIs. The
+  automated tests establish the code paths with a fake HTTP boundary.
+- When discovery is unavailable, empty or incomplete, the curated offline
+  catalog is served (with `source=fallback` and the matching
+  `discovery_status`). That list is an honest degradation path, not proof of
+  live availability, and it was not expanded with unverified ids.
+- Per-task manual routing still requires the upstream migration
+  `supabase/migrations/20261209000000_add_task_model_routing.sql`; it was not
+  executed. Auto tasks, catalog discovery and fallback progression do not
+  depend on it.
+- Taskloom's inline model page reads the same cached/curated catalog; the
+  network-level status is exposed by the catalog endpoints, not as a separate
+  line on that page.
+
+---
+
+# Appendix A — Previous delivery report (as delivered at `1f9c314`)
+
+> Kept for history. Its SHAs, scope and verification describe the per-task
+> model routing delivery; this task's changes are described above.
+
 # Implementation Report — Editable post-send behavior and per-task model routing
 
 **Date:** 2026-12-09
