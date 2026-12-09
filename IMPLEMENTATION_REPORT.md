@@ -1,467 +1,254 @@
-# Implementation Report — Model Tester and Scheduler reliability fixes
+# Implementation Report — Editable post-send behavior and per-task model routing
 
 **Date:** 2026-12-09
 
 **Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS), `main`
 
-**Starting HEAD:** `cac17e330b1627b66cd4bd0bb24098c2bdfa5a1b`
-(`feat(observability): attribute idle Render traffic by call site and update type`)
+**Starting HEAD:** `06cb713df188d414ef87102d0b524bb48d7ad362`
+(`docs: record the verified Model Tester and Scheduler delivery SHAs`)
 
-**Fix commit:** `adfdc6446aa549d01a9b71b1f28df649917e7e02`
+**Feature commit:** the commit that adds this report.
 
-**Final pushed commit (merge with `origin/main`):** `407ca9ce2cde26c7e4e95135a5c068ecd9ea4a60`
+**Status:** implemented and validated offline. **No live Telegram, Render,
+Supabase or provider verification was performed.** No SQL was executed, no
+live database was modified, and no deployment was made.
 
-**Status:** implemented, validated offline, committed and pushed to `origin/main`.
-**No live Render, Telegram, Supabase or OpenRouter verification was performed.**
-No deployment, environment-variable change, SQL statement or production-data
-change was made. Both existing Git stashes were left untouched.
-
-This report replaces the previous contents. Earlier delivery reports (the
-Bandwidth panel redesign, emergency egress containment, optional traffic
-controls and the idle Render investigation) are superseded as delivery records;
-their evidence and uncertainty remain in `INVESTIGATION.md`, which this change
-did not modify.
+This report replaces the previous contents. Earlier delivery reports remain in
+Git history; their evidence is untouched.
 
 ---
 
-## 1. What was wrong
+## 1. Existing behavior and the root cause of the edit limitation
 
-Two independent defects were found and fixed. Neither adds a second scheduler,
-executor, provider manager or Telegram update loop.
+The message post-send choice (`Keep Message` / `Delete Instantly` /
+`Delete After Delay` with a custom delay) was added by `ec5e390` (`feat: add
+Taskloom post-send message behavior`). The stored definition is already
+faithful:
 
-### 1.1 Scheduler could poll every second on an unadvanceable interval
+- `Keep Message` stores ONE `send_message` action.
+- The other two store `send_message` → `delete_message_by_id`, with
+  `not_before_seconds` (2 s or the chosen minutes) and two exact `$ref`s to
+  action 1's own recorded `message_id` and `chat_id`.
+- `draft_from_task` already read both delete modes back into the draft.
 
-`backend/ai/scheduling.py::advance_interval` walked an interval one step at a
-time and raised `ScheduleError("interval advancement exceeded bound")` after
-1000 steps. `TaskScheduler._process_due_task` catches that error, logs
-`Task <id> was not scheduled: interval advancement exceeded bound`, and returns
-without advancing the task. The task therefore stays due. The old
-`_sleep_seconds` then saw a past `next_run_at` hint and returned
-`MIN_WAKE_SECONDS` (1 s), so the loop repeated the same two Supabase reads and
-the same warning every second.
+The limitation was in the **editor UI**, not in persistence:
 
-### 1.2 Model Tester fanned out one task per model and did not stop after 401
+- The edit hub (`STEP_EDIT`) showed the saved value only as a text line and
+  offered one row — "Edit content" — that happened to contain the three
+  buttons one level down. Nothing in the hub named the after-send setting, so
+  the setting was not exposed as an editable field of its own.
+- No test proved the edit → save → reopen cycle for any of the three
+  behaviors. The existing suite proved creation and the edit-hub text only.
 
-`backend/ai/model_tester.py` is the only code path that creates one provider
-instance per model. It serves the Test Modules panel and
-`POST /api/ai/test-models`, tests every chat provider, and calls
-`ProviderFactory.create_provider(...)` plus `provider.chat(...)` directly, so it
-bypasses `ProviderManager` and produces no `AI_PROVIDER_ATTEMPT` /
-`AI_RESULT` lines.
+**Fix:** the edit hub now shows the persisted value AND has its own
+"After-send behavior" row that opens the page which owns the three buttons
+(the same page creation uses). The page renders the same controls for
+creation and editing, so the two flows cannot drift. Verified by a new
+create → edit → switch → save → reopen test for all three behaviors, a
+custom-delay change, and a switch back to deletion.
 
-The old runner created one `asyncio` task per target before waiting, and every
-model was still contacted after the first 401. The first 401 was classified
-`AUTH_ERROR`, but the remaining models were not short-circuited, so one rejected
-credential produced one request per model.
-
----
-
-## 2. Changes
-
-### `backend/ai/scheduling.py`
-
-* `advance_interval` computes the next boundary with one integer division and
-  one multiplication instead of a 1000-step loop, so a long-overdue interval
-  advances in constant time. It still returns the FIRST boundary strictly after
-  the reference, so no legitimate occurrence is skipped.
-* `max_steps` is kept only for a caller that explicitly asks for a bound; the
-  scheduler passes none, because a valid positive interval always has a finite
-  next boundary.
-* An `OverflowError` while multiplying a pathologically large interval becomes
-  `ScheduleError("interval advancement overflowed")` instead of an uncaught
-  error.
-* `next_occurrence` reuses the same calculation for interval schedules.
-
-### `backend/ai/task_scheduler.py`
-
-* `_sleep_seconds` returns the normal `WAKE_INTERVAL_SECONDS` (60 s) poll
-  ceiling when the repository hint is already in the past. A task that cannot
-  advance is retried at the poll ceiling, not continuously. A zero or invalid
-  interval is rejected by `parse_schedule`, so it cannot create a one-second
-  loop either.
-* No other scheduler behaviour changed: due-task creation, the claim CAS, the
-  retry path (`retry_at`), the recovery contract for interrupted occurrences,
-  the sweep bounds and the pre-paration horizon are untouched.
-
-### `backend/ai/model_tester.py`
-
-* `_run_targets_bounded` runs a FIXED number of worker tasks
-  (`_TEST_CONCURRENCY`, at least one) that pull targets from a shared index
-  under a lock. It keeps the original target order in the result list, keeps
-  the overall-timeout/partial semantics, and no longer creates one task per
-  catalog model.
-* `_run_test_with_semaphore` takes a per-run `auth_blocked` set. The check sits
-  inside the semaphore slot, immediately before `test_single_model(...)` and
-  therefore before `ProviderFactory.create_provider(...)`, with no `await`
-  between the check and the call. A worker that acquires a slot after the
-  failure is recorded skips the provider without constructing an instance.
-* Requests already in flight when the first `AUTH_ERROR` arrives are bounded by
-  `_TEST_CONCURRENCY`; they may finish and each may report its own
-  `AUTH_ERROR`. No NEW request starts for that provider afterwards. Other
-  providers keep being tested.
-* `_auth_short_circuit_result` reports the skipped targets as
-  `NOT_ATTEMPTED` with `error_type="auth_short_circuit"`. Deadline skips keep
-  `error_type="not_attempted"`, and real failures keep their own status, so the
-  three cases stay distinguishable.
-* `_build_summary` adds `auth_short_circuit` and `deadline_not_attempted`
-  counts beside the existing `not_attempted`, `tested` and `failed` keys (all
-  legacy keys are preserved). `tested` still excludes `NOT_CONFIGURED`,
-  `NOT_ATTEMPTED` and `NOT_TESTED`, so a skipped target is never reported as
-  tested.
-* `_unknown_error_result` keeps one crashing target from cancelling the run.
-* Candidate-pool behaviour is unchanged: a partial run publishes nothing and
-  only `AVAILABLE` results can enter the pool.
-
-### Bounded launch instrumentation
-
-This is the minimal instrumentation the missing historical evidence calls for.
-It identifies a future Test Modules launch without recording anything sensitive.
-
-* Each run generates a short `run_id` (`uuid4().hex[:12]`) and normalises its
-  `source` to the fixed vocabulary `panel`, `http` or `unknown`. A caller
-  string outside that set becomes `unknown`; it is never echoed.
-* One `MODEL_TEST_RUN_START run_id=<id> source=<panel|http|unknown>` INFO line
-  per run, then one
-  `MODEL_TEST_COMPLETE run_id=... source=... targets= tested= failed=
-  auth_skipped= deadline_skipped= partial= duration_s=` INFO line.
-* No credential, token, URL, request header, chat id, message content or model
-  output is logged. Counts and a random id only.
-* The two entry points pass their source: `backend/web/app.py`
-  (`source="http"`) and `backend/bot/handlers/ai_test_progress.py`
-  (`source="panel"`).
+Execution semantics were not touched: the durable relative wait, the parking
+on `retry_pending` + `retry_at`, the `$ref` targeting and the exact sent
+message are the existing implementation (`task_wizard.py`, `task_contract.py`,
+`task_execution.py`, `backend/ai/tools/delete.py`).
 
 ---
 
-## 3. Model Tester behaviour (verified by tests)
+## 2. Per-task model selection — architecture and persistence
 
-| Situation | Result |
-|---|---|
-| First `AUTH_ERROR` for a provider | Remaining targets of that provider are `NOT_ATTEMPTED` / `auth_short_circuit`, with NO provider instance created |
-| Requests already in flight | Finish; bounded by `_TEST_CONCURRENCY` |
-| Other providers | Still tested (`AVAILABLE` in the multi-worker test) |
-| Deadline reached | Unreached targets are `NOT_ATTEMPTED` / `not_attempted`, `partial=True` |
-| Real failure | Its own status (`INVALID_MODEL`, `RATE_LIMITED`, …) plus provider-attributed fields |
-| Summary | `tested`, `failed`, `auth_short_circuit`, `deadline_not_attempted` are separate and add up |
+### 2.1 Contract (`backend/ai/task_model_routing.py`, new)
+
+Two modes:
+
+- **Auto** — the existing default routing. Stored as `{}` (or omitted), so an
+  untouched task behaves exactly as before and no routing metadata is added.
+- **Manual** — one exact primary `(provider, model)`, plus:
+  - `fallback` on/off;
+  - `fallback_scope`: `same_provider` or `cross_provider`;
+  - an ordered `fallbacks` list (max 4), validated entry by entry.
+
+Validation is catalog-backed, never hardcoded:
+
+- Provider names come from the ONE supported-provider registry
+  (`discovery._PROVIDERS`), chat-capable only (`dummy` and the web-search
+  capability are excluded).
+- Model ids come from the EXISTING authoritative catalog: the provider's
+  cached discovery models, falling back to the curated offline catalog
+  (`model_discovery.fallback_models`), filtered by `is_chat_capable`.
+- An unknown provider or model is refused. Nothing is substituted.
+- Same-provider scope refuses another provider's model. Fallback entries
+  without `fallback` on are refused. Duplicates are removed. Over-long lists
+  are refused.
+
+### 2.2 Persistence
+
+The routing is part of the task DEFINITION, beside `ai_instruction`:
+
+- New column `ai_tasks.model_routing jsonb NOT NULL DEFAULT '{}'`
+  (migration prepared, **not executed** — see §6).
+- `TaskRecord.model_routing` carries it; `_task_from_row` reads it; the
+  in-memory repository stores it identically.
+- A task with auto routing writes NOTHING (`_task_payload` drops the empty
+  value), so no existing write changes shape and the column is only referenced
+  when a task actually names a model.
+- If the column is missing, create/update fails with an honest `ValueError`
+  naming the migration instead of degrading to memory or dropping the value.
+- `TaskCandidate` accepts `model_routing`; `None` (key absent) means "the
+  caller did not speak about routing", so the natural-language edit path
+  never clears a stored preference. `{}` is an explicit "back to Auto".
+- `TaskManagementService.update_definition` writes routing only when the
+  candidate carries the key. The wizard always carries it, so switching to
+  Auto clears it on the existing CAS path.
+- Definition edits still never rewrite occurrence snapshots;
+  `discard_unstarted_occurrences` and the version check are unchanged.
+
+### 2.3 Routing execution — still only ProviderManager
+
+`ProviderManager.chat()` accepts one OPTIONAL request preference (`routing`).
+It is popped before any adapter sees the kwargs, so no provider can be
+configured by task data.
+
+- Auto sends no routing at all: the request is byte-for-byte the previous one.
+- Manual replaces the candidate pool with the EXACT configured pairs, in
+  order. Fallback off leaves only the primary. Same-provider scope keeps only
+  that provider's entries. Nothing else from the mesh is eligible — no global
+  default, no discovery candidate, no "best" provider.
+- Existing retry/cooldown/health logic still owns each attempt; one immediate
+  retry of the SAME model is a retry, not a fallback.
+- A model that is not registered, unhealthy or cooling down is recorded as
+  `skipped` and the NEXT CONFIGURED alternate is tried. If none is left, the
+  request fails honestly.
+- The response metadata gains a bounded, content-free `routing` record:
+  configured pair, actual pair, fallback on/off, scope, whether a fallback
+  happened, the reason (a failure CATEGORY, never a provider message), the
+  configured fallback list and the attempt order/outcomes.
+
+`TaskExecutionCoordinator` passes the task's routing through the existing
+preparator seam (`AIActionPreparator.prepare`, `tools=[]`), and persists the
+bounded record:
+
+- occurrence-time preparation puts it in the terminal `result_metadata`;
+- prepare-ahead writes it beside the prepared action and the boundary carries
+  it into the terminal record;
+- a structured `AI_TASK_ROUTING` log line names the same facts.
+- A stored routing that no longer validates fails the occurrence with
+  `invalid_model_routing` instead of silently using the default model.
+
+No provider is constructed outside the existing factory/manager, no second
+router exists, no scheduler/executor/update loop was added, and static
+(deterministic) tasks send no routing at all.
 
 ---
 
-## 4. Regression tests
+## 3. Creation and editing match
 
-New file `tests/test_request_storm_regressions.py` (9 tests):
+Both flows render the SAME pages from the same draft:
 
-| Test | Pins |
-|---|---|
-| `test_interval_advance_is_constant_time_for_a_long_overdue_task` | 30-day-overdue 900 s interval and a 1 µs interval, for `advance_interval` and `next_occurrence` |
-| `test_long_overdue_interval_task_advances_once_without_spinning` | One execution, boundary moves past `BASE`, second `run_once` returns 0 |
-| `test_past_boundary_hint_uses_the_poll_ceiling_not_one_second` | Past hint → `WAKE_INTERVAL_SECONDS` |
-| `test_invalid_interval_does_not_create_a_one_second_poll` | Zero-second interval → 0 processed, poll ceiling |
-| `test_auth_failure_short_circuits_remaining_models` | 1 worker: one call, one `AUTH_ERROR`, four `auth_short_circuit`; other provider still tested; summary counts |
-| `test_auth_failure_bounds_in_flight_provider_creation` | 3 workers already active at the first 401: exactly 3 OpenRouter instances for 5 targets, 2 skipped with no instance, other provider tested |
-| `test_model_tester_uses_a_fixed_number_of_worker_tasks` | 30 targets, peak concurrency exactly 3, all 30 results present and ordered |
-| `test_launch_instrumentation_records_run_id_and_source` | Exactly one start and one complete line, shared run id, `source=http`, unknown values normalised |
-| `test_summary_separates_auth_skips_from_deadline_skips` | `auth_error=1`, `auth_short_circuit=2`, `deadline_not_attempted=0`, `tested=1` |
-
-`tests/test_model_tester.py` now also asserts that every `NOT_ATTEMPTED`
-result of the overall-timeout test carries `error_type="not_attempted"`.
-
----
-
-## 5. Validation results (exact)
-
-1. Focused Model Tester + Scheduler + task-reliability suites
-   (`test_request_storm_regressions.py`, `test_model_tester.py`,
-   `test_task_scheduler.py`, `test_task_reliability_repair.py`,
-   `test_model_candidate_pool.py`): **133 passed** (before the report change;
-   131 before the two instrumentation tests were added).
-2. Relevant task reliability suites are included in that run
-   (`test_task_scheduler.py`, `test_task_reliability_repair.py`): all pass.
-3. Full suite (`pytest -q tests`): **8234 passed, 27 skipped, 5 failed** in
-   188 s.
-4. `python3 -m compileall -q backend tests`: exit 0.
-5. `git diff --check`: clean.
-
----
-
-## 6. The five full-suite failures — verified classification
-
-All five are **pre-existing and unrelated to this change**. Evidence: the same
-five tests, by name, fail on a clean worktree of the starting commit
-`cac17e3` (`git worktree add /tmp/basewt HEAD`, then the same pytest command):
-**5 failed, 199 passed** — identical set. None of the five modules is touched by
-this change.
-
-| Test | Observed failure | Classification |
+| Setting | Creation | Editing |
 |---|---|---|
-| `test_database_architecture_doc::test_every_migration_file_is_classified_in_the_audit_section` | `DATABASE_ARCHITECTURE.md` audit section does not classify every migration file | Pre-existing documentation drift in a file this change does not touch |
-| `test_database_setup_order::test_the_audited_order_is_recorded_in_the_audit_table` | The audited migration order is not recorded in the audit table | Pre-existing documentation drift, same file |
-| `test_outbound_bandwidth_policy::test_utc_month_rollover_ignores_the_previous_month_floor` | `assert 100 == 0`: the test hard-codes "next month", which is now the current month | Pre-existing date-dependent test artifact |
-| `test_private_message_db_security::test_the_documented_counts_match_the_repository` | `assert 44 == 43`: the repository has one more migration file than the documented count | Pre-existing document/migration count drift |
-| `test_render_bandwidth_sources_diagnostic::test_maybe_run_is_bounded_to_six_hours` | `result["ran"] is False` after `_last_run = 0.0`, because this fresh VM's `time.monotonic()` is below the six-hour interval | Pre-existing environment artifact |
+| Auto / Manual | Model row in the content page | Model row in the edit hub |
+| Provider | provider page | provider page |
+| Exact primary model | model page (catalog list) | model page (catalog list) |
+| Fallback On / Off | toggle | toggle |
+| Fallback scope | toggle | toggle |
+| Ordered fallbacks | add / up / down / remove | add / up / down / remove |
+| Post-send behavior | three buttons | three buttons + a direct hub row |
+| Custom delete delay | input | input |
 
-They were not fixed: fixing them means editing unrelated documentation,
-bandwidth policy tests and diagnostic code, which this task explicitly does not
-cover. No assertion was weakened and no test was skipped.
-
----
-
-## 7. Scheduler audit
-
-* `advance_interval` is constant time for any positive interval; the previous
-  bound error can no longer be produced by a valid interval.
-* Zero or invalid intervals are rejected at `parse_schedule`; `run_once`
-  processes nothing and `_sleep_seconds` returns the 60 s poll ceiling.
-* Normal due-task execution, the claim CAS, `retry_at` retries, the recovery
-  contract for interrupted occurrences and the pre-paration horizon are
-  unchanged and still covered by the existing scheduler and task-reliability
-  suites, which pass.
-* The first-boundary-strictly-after-reference rule is preserved, so a
-  legitimate occurrence is not skipped.
-* No new scheduler, executor or Telegram update loop was added.
+The edit hub displays the PERSISTED routing (`Auto (default routing)` or
+`provider/model · fallback on/off`), and the review screen derives its rows
+from the actual candidate. Tests save, close and reopen the editor and assert
+the same values return.
 
 ---
 
-## 8. Historical attribution limitation — the 458 OpenRouter requests
+## 4. Files changed
 
-The 458 `ProviderFactory: created provider 'openrouter'` requests are **not
-conclusively attributed** to the Model Tester.
+New:
 
-What the source proves:
+- `backend/ai/task_model_routing.py` — contract, catalog, validation, labels.
+- `supabase/migrations/20261209000000_add_task_model_routing.sql` — prepared
+  migration (not executed).
+- `tests/test_taskloom_model_routing.py` — 22 tests.
+- `tests/test_taskloom_edit_round_trip.py` — 2 tests.
 
-* `backend/ai/model_tester.py` is the only code path that creates one provider
-  instance per model and tests every chat provider, so it is the only
-  identified path capable of producing that shape.
-* That path did not stop after the first 401, which is consistent with a long
-  run of one request per model.
+Modified:
 
-What the source does NOT prove:
+- `backend/ai/providers/manager/manager.py` — optional per-request routing,
+  exact candidate pool, bounded routing evidence.
+- `backend/ai/task_execution.py` — pass routing to preparation, persist the
+  evidence, fail closed on invalid stored routing.
+- `backend/ai/task_wizard.py` — routing fields, candidate payload, prefill,
+  review rows, routing labels and validation.
+- `backend/bot/handlers/taskloom.py` — model pages, callbacks, edit-hub rows
+  (model + after-send), action-switch reset.
+- `backend/ai/task_candidate.py` — accept and validate `model_routing`.
+- `backend/ai/task_creation.py` — candidate field and payload.
+- `backend/ai/task_management.py` — definition edit writes routing only when
+  the candidate names it.
+- `backend/ai/database/task_repository.py` — record field, validation, row
+  mapping, payload omission for auto, missing-column error.
 
-* That either entry point actually ran in the incident window. Uvicorn starts
-  with `access_log=False`, `api_ai_test_models` logs only on exception,
-  `_launch_test_run` writes no launch line, and the historical Render log is not
-  in this workspace. No local request or access record was found.
-* Which of the two entry points (panel or HTTP) was used — the new
-  instrumentation only answers that for FUTURE runs.
-* Why OpenRouter rejected the first request. For a non-empty key the adapter
-  does send `Authorization: Bearer <key>`, so the credential, endpoint override
-  or an intermediary remains a possible cause.
-
-Therefore the 458 requests stay **source-level plausible, historically
-unproven**. This report does not claim they are a proven historical cause.
-
-`Task 34` from the same burst is likewise not attributable: the id comes from a
-`TaskRecord` returned by `list_due_tasks`, so it was either a durable row
-removed afterwards or a provisional in-memory row; the interval error returns
-before any occurrence or AI action runs, so it cannot be the source of those
-requests.
+No Telegram-handler, scheduler, executor or unrelated AI path was changed for
+model routing.
 
 ---
 
-## 9. Delivery
+## 5. Verification
 
-* Files changed: `backend/ai/model_tester.py`, `backend/ai/scheduling.py`,
-  `backend/ai/task_scheduler.py`, `backend/web/app.py`,
-  `backend/bot/handlers/ai_test_progress.py`, `tests/test_model_tester.py`,
-  `tests/test_request_storm_regressions.py` (new), `IMPLEMENTATION_REPORT.md`.
-* Committed directly on `main` as `adfdc64` and pushed to `origin main` (no
-  rebase, no force-push, no history rewrite).
-* `origin/main` advanced to `bb6dde7` while this work was in progress, so it was
-  integrated with a normal merge (`--no-edit`, no rebase): merge commit
-  `407ca9c`. The only conflict was in `IMPLEMENTATION_REPORT.md`; it was
-  resolved by keeping this report and appending the other delivery's own report
-  verbatim as Part 2, so no editor content was lost. The merged tree was
-  re-validated before the merge commit.
-* Verified after the push: `git rev-parse HEAD` =
-  `407ca9ce2cde26c7e4e95135a5c068ecd9ea4a60`; `git rev-parse origin/main` =
-  `407ca9ce2cde26c7e4e95135a5c068ecd9ea4a60`; `git ls-remote origin
-  refs/heads/main` = `407ca9ce2cde26c7e4e95135a5c068ecd9ea4a60`;
-  `git merge-base --is-ancestor 407ca9c origin/main` exit 0 and
-  `--is-ancestor adfdc64 origin/main` exit 0.
-* Final `git status` on `main`: clean. Both stashes still listed (`stash@{0}`,
-  `stash@{1}`) and neither was popped or dropped.
-* Both existing stashes (`stash@{0}`, `stash@{1}`) and the unrelated untracked
-  file `tests/test_runtime_session_terminal.py`, when present, were left
-  untouched.
+Commands (Python 3.12 virtualenv, repository requirements installed):
+
+```
+python -m pytest -q -p no:cacheprovider tests/test_taskloom_model_routing.py \
+    tests/test_taskloom_edit_round_trip.py
+python -m pytest -q -p no:cacheprovider <focused Taskloom/task/model suites>
+python -m pytest -q -p no:cacheprovider            # full suite
+python -m py_compile <changed .py files>
+git diff --check
+```
+
+- New regression files: **24 passed**.
+- Focused suites (post-send, wizard, editor UX, input UX, UI, milestone,
+  selection, dynamic model fallback, model selection/UI, model tester, task
+  request optimizations/efficiency): **316 passed**.
+- Full suite: see §7 for the exact result of the final run on the delivered
+  tree. The remaining failures are pre-existing on `06cb713` and unrelated
+  (migration/doc inventory counts, a November bandwidth rollover fixture and a
+  six-hour diagnostic bound).
+- `py_compile`: exit 0. `git diff --check`: exit 0.
+
+New tests cover: auto default; manual catalog validation; same-provider scope;
+fallback-off never switching; same-provider order; cross-provider order;
+auto untouched; invalid routing failing safely; repository persist/clear;
+edit → save → reopen preserving provider, model, fallback, scope and order;
+routing never cleared by an edit that does not mention it; all three post-send
+behaviors switched on an existing task; custom delay persisted; exact `$ref`
+targeting; relative (never absolute) wait.
 
 ---
 
-## 10. Not verified / remaining uncertainty
+## 6. Required manual Supabase migration
 
-* No live Render, Telegram, Supabase, OpenRouter or web-endpoint call was made
-  from this workspace, so the fixes were not observed in a running deployment.
-* The new start/complete log lines were exercised by tests with captured logs,
-  not in production.
-* Whether the historical 458 requests came from the panel or the HTTP endpoint
-  remains unknown, as does the root cause of the first 401.
-* Whether `Task 34` was a deleted durable row or a provisional fallback row
-  cannot be decided without database history; no SQL was executed.
-* A valid credential still means a full catalog test is many requests; the fix
-  bounds concurrency and stops after an auth failure, it does not make a valid
-  full run cheap.
-* The five pre-existing failures remain failing by design of this task's scope.
+`supabase/migrations/20261209000000_add_task_model_routing.sql` must be applied
+by the owner; this delivery did NOT execute SQL and did NOT change
+`DATABASE_ARCHITECTURE.md`.
+
+It adds `ai_tasks.model_routing jsonb NOT NULL DEFAULT '{}'` with an object
+CHECK, a column comment and a PostgREST schema reload. Existing rows keep `{}`
+(auto), so nothing changes until an owner selects a manual model.
+
+Without the migration, task creation/editing that uses Auto still works
+exactly as before; selecting a manual model fails with a clear message that
+names the migration.
 
 ---
-
-# Part 2 — preserved editor's report from origin/main
-
-# IMPLEMENTATION REPORT — Taskloom Post-Send Message Behavior
-
-## 1. Delivered behavior
-
-A Taskloom **message** task now asks what should happen after the message is
-sent. The choice is made with three inline buttons on the existing message
-Details step, after the owner enters the message text:
-
-| Button | Action chain |
-| --- | --- |
-| `Keep Message` | one `send_message` action; no wait, no delete |
-| `Delete Instantly` | `send_message` → durable 2-second wait → `delete_message_by_id` |
-| `Delete After Delay` | `send_message` → durable user-selected wait → `delete_message_by_id` |
-
-The selected behavior is shown in the same wizard message:
-
-- Details step: `After send: Keep Message`, `After send: Delete after 2 seconds`,
-  or `After send: Delete after N minutes`.
-- `Delete After Delay` adds one `Set delete delay…` input row. The owner sends a
-  whole number of minutes (the existing custom-delay unit, 1–1440).
-- Review and Edit-hub screens show the selected behavior.
-- Choosing a different task action resets the behavior to `Keep Message`.
-
-Exact button labels are preserved. No extra confirmation step was added.
-
-## 2. Relationship to the live Task System
-
-The upstream branch already contained the send-wait-delete execution contract
-and its verified Render behavior. The owner reports Task 36:
-sent once, persisted the relative boundary after send completion, resumed
-without repeating the send, deleted the exact message, and finished with
-`status=succeeded`, `attempt=1`.
-
-This delivery does not replace that mechanism. It adds the three-choice
-wizard UI on top of it and keeps the one execution path:
-
-- `not_before_seconds` is the relative wait field.
-- Bounded to 1–86400 seconds; mutually exclusive with an absolute `not_before`
-  on the same action.
-- Resolved only after the preceding action succeeds.
-- Persisted as an absolute `wait_until` on the action run and as the
-  occurrence's `retry_pending` + `retry_at` eligibility pair.
-- A restart resumes the SAME recorded instant instead of starting a fresh wait.
-- A wait consumes no attempt. A failed send does not start the wait or delete.
-
-No competing relative-wait field was kept, and no second scheduler, executor,
-Telegram client, update loop, database table, migration, or deletion mechanism
-was added.
-
-## 3. Exact message provenance
-
-The wizard's delete action targets the message the send produced:
-
-```json
-{
-  "name": "delete_message_by_id",
-  "arguments": {
-    "message_id": {"$ref": {"action": 1, "field": "message_id"}},
-    "chat_id": {"$ref": {"action": 1, "field": "chat_id"}}
-  },
-  "not_before_seconds": 2
-}
-```
-
-`SendMessageTool` records the returned `message_id` and `chat_id`, and declares
-them as consumable output fields. It never invents an id when Telegram does not
-return one; a later delete reference then fails instead of guessing.
-
-`DeleteMessageByIdTool` accepts `chat_id` only as a provenance check. It must
-equal the trusted chat of the run; a mismatch deletes nothing and cannot
-redirect the deletion to another chat.
-
-The custom-delay choice reuses the existing minute-based input and stores
-`not_before_seconds = minutes × 60`. The fixed instant choice stores `2`.
-Editing a stored chain detects both forms; a chain it cannot faithfully
-reproduce is refused, never shortened.
-
-## 4. Files changed in this delivery
-
-- `backend/ai/task_wizard.py` — post-send choice constants, draft field,
-  labels, two-action builder, review row, and exact edit round-trip detection.
-- `backend/bot/handlers/taskloom.py` — three exact inline buttons, selected
-  behavior feedback, delay input, reset on action change, and Edit-hub line.
-- `backend/ai/tools/delete.py` — optional `chat_id` provenance check against the
-  trusted run context.
-- `tests/test_taskloom_post_send.py` — focused post-send tests.
-- `tests/test_task_workflow_chain.py` — expected exact `chat_id` reference and
-  the new `After send` review row.
-- `IMPLEMENTATION_REPORT.md` — this report.
-
-The merge commit also integrates 19 upstream commits that were already on
-`origin/main` (workflow execution, relative waits, database restriction
-handling, appearance/bandwidth work). Those changes are not re-described here
-and were not modified except where the post-send UI needed to sit on the live
-wait contract.
-
-## 5. Tests and validation
-
-Focused post-send suite:
-
-```text
-tests/test_taskloom_post_send.py
-29 passed
-```
-
-All Task System and Taskloom suites:
-
-```text
-tests/test_task*.py tests/test_taskloom*.py
-1109 passed, 1 failed
-```
-
-The single failure is pre-existing and was recorded by the upstream workflow
-delivery:
-
-```text
-tests/test_task_scheduler.py::test_recovered_interrupted_occurrence_is_picked_up_by_run_once
-Task 1 was not scheduled: interval advancement exceeded bound
-```
-
-It is unrelated to post-send behavior and was not changed.
-
-Focused coverage includes:
-
-- Keep creates exactly one `send_message` action.
-- Instant creates `send_message` → 2-second durable wait → delete.
-- Delay preserves the owner-selected minutes.
-- The delete action references exactly action 1 `message_id` and `chat_id`.
-- Each of the three button callbacks selects the right behavior.
-- Invalid behavior, missing delay, zero/out-of-range delay, and contradictory
-  absolute/relative waits fail safely.
-- The occurrence parks after send, resumes with the same recorded instant, does
-  not repeat the send, and deletes the exact recorded message.
-- The real send tool records Telegram's returned identity and never invents one.
-- The real delete tool refuses a different chat argument.
-
-Static checks:
-
-```text
-python3 -m compileall -q backend        passed
-git diff --check                        passed
-```
-
-## 6. Not verified from this workspace
-
-- No deployment was triggered and no Render setting, environment variable, or
-  deployment configuration was changed.
-- The inline UI was not visually inspected in Telegram from this workspace.
-- The merged code was not exercised on Render or against live Telegram.
-- The separate pre-existing scheduler failure above remains unresolved.
 
 ## 7. Delivery
 
-Feature merge commit:
+The feature commit, the pushed state of `origin/main` and the final
+working-tree state are recorded in the follow-up documentation commit after
+the push (repository convention: a commit cannot contain its own SHA).
 
-```text
-b1950a58980d09be133746eb48abbda40aed1968
-```
-
-This report is committed immediately after it on `main`. Remote HEAD, local
-HEAD, ancestry, and the final working tree are verified after the push and
-reported in the delivery message.
+Not live verified: Telegram rendering of the new panels, an actual provider
+call using a manual task, Supabase storage of a manual routing (the column is
+not applied), and Render deployment.

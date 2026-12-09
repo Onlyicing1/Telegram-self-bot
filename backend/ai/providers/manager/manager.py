@@ -151,6 +151,18 @@ class ProviderManager:
         quarantined, or disabled on failure so a dead provider is never
         retried forever.
         """
+        # Per-task routing is a REQUEST preference, never a provider argument:
+        # it is read here and removed before any adapter sees the kwargs, so a
+        # provider can never receive (or be configured by) task data.
+        routing = kwargs.pop("routing", None)
+        routing, routing_error = self._task_routing(routing)
+        if routing_error:
+            return ProviderResponse(
+                text=routing_error,
+                provider_name="",
+                success=False,
+                metadata={"reason": "invalid_task_routing"},
+            )
         needs_tools = bool(kwargs.get("tools"))
         needs_json = bool(kwargs.get("response_format"))
         # Dummy is never a production candidate — filter it out of the
@@ -166,12 +178,15 @@ class ProviderManager:
         # production answer.
         if not provider_candidates:
             logger.warning("ProviderManager: no real provider configured")
-            return ProviderResponse(
+            response = ProviderResponse(
                 text="AI is not configured. Set an API key for a supported provider to enable AI.",
                 provider_name="",
                 success=False,
                 metadata={"reason": "no_provider_configured"},
             )
+            if routing is not None:
+                response = self._with_routing_evidence(response, routing, [])
+            return response
 
         first = provider_candidates[0][0] if provider_candidates else ""
         matrix: list[dict[str, Any]] = []
@@ -217,6 +232,34 @@ class ProviderManager:
                 -item[0],
             )
         )
+
+        if routing is not None:
+            # A task that named its model accepts EXACTLY the configured pairs,
+            # in the configured order. Nothing else from the mesh is eligible —
+            # no "best" provider, no discovery candidate, no global default.
+            eligible, matrix = self._routing_eligible(
+                routing, needs_tools, needs_json, matrix
+            )
+            first = routing["provider"]
+            if not eligible:
+                logger.warning(
+                    "TASK_MODEL_ROUTING_UNAVAILABLE provider=%s model=%s",
+                    routing["provider"], routing["model"],
+                )
+                response = ProviderResponse(
+                    text=(
+                        "The task's configured model is unavailable; no fallback "
+                        "was allowed or none was available."
+                    ),
+                    provider_name="",
+                    success=False,
+                    metadata={
+                        "reason": "task_model_unavailable",
+                        "fallback_exhausted": True,
+                        "provider_matrix": matrix,
+                    },
+                )
+                return self._with_routing_evidence(response, routing, matrix)
 
         total = len(eligible)
         # An ambiguous 429 may spend ONE sibling probe per provider for THIS
@@ -385,7 +428,12 @@ class ProviderManager:
                 if total_retries:
                     meta["ai_retry_count"] = int(meta.get("ai_retry_count", 0) or 0) + total_retries
                 meta["provider_matrix"] = matrix
-                return replace(response, metadata=meta)
+                response = replace(response, metadata=meta)
+                if routing is not None:
+                    response = self._with_routing_evidence(
+                        response, routing, matrix, used=(name, model or "")
+                    )
+                return response
             total_retries += int((response.metadata or {}).get("ai_retry_count", 0) or 0)
             failed_category = self._failure_type(response)
             # The matrix entry carries the normalized category so a consumer
@@ -417,9 +465,12 @@ class ProviderManager:
                 reason=bound_text(response.text, 160), attempt=idx + 1, pool_size=total,
             )
 
-        return await self._fallback(
+        response = await self._fallback(
             messages, failures=failures, matrix=matrix, retries=total_retries, **kwargs
         )
+        if routing is not None:
+            response = self._with_routing_evidence(response, routing, matrix)
+        return response
 
     def vision(self, messages: list[dict[str, Any]], images: list[bytes], **kwargs: Any) -> ProviderResponse:
         """Send a vision request. Never raises."""
@@ -973,6 +1024,134 @@ class ProviderManager:
             return list(fallback_catalog().get(name, []))
         except Exception:  # noqa: BLE001 — a missing catalog never breaks routing
             return []
+
+    # ── Per-task routing preferences (no second router) ──
+
+    @staticmethod
+    def _task_routing(value: Any) -> tuple[dict[str, Any] | None, str]:
+        """Validate a request's routing preference: ``(routing, error)``.
+
+        An ABSENT preference is the existing routing (``None``, no error). A
+        malformed one is an honest failure — never a silent fall back to the
+        owner-wide default the owner explicitly overrode.
+        """
+        if not value:
+            return None, ""
+        from backend.ai.task_model_routing import (
+            TaskModelRoutingError,
+            normalize_routing,
+        )
+
+        try:
+            normalized = normalize_routing(value)
+        except TaskModelRoutingError as exc:
+            return None, f"The task's model selection is invalid: {exc}"
+        return (normalized or None), ""
+
+    def _routing_eligible(
+        self,
+        routing: dict[str, Any],
+        needs_tools: bool,
+        needs_json: bool,
+        matrix: list[dict[str, Any]],
+    ) -> tuple[list[tuple[float, str, str, BaseProvider]], list[dict[str, Any]]]:
+        """The EXACT configured attempts, in order, for one task request.
+
+        Same-provider scope keeps only the primary provider's entries;
+        cross-provider scope keeps the configured order. Fallback off already
+        collapsed the list to the primary. A pair that is not registered or
+        not currently eligible is recorded as skipped and the NEXT configured
+        alternate is tried — never an unconfigured one.
+        """
+        from backend.ai.task_model_routing import (
+            FALLBACK_SCOPE_SAME_PROVIDER,
+            routing_pairs,
+        )
+
+        pairs = routing_pairs(routing)
+        if routing.get("fallback_scope") == FALLBACK_SCOPE_SAME_PROVIDER:
+            primary_provider = routing["provider"]
+            pairs = [(p, m) for p, m in pairs if p == primary_provider]
+        eligible: list[tuple[float, str, str, BaseProvider]] = []
+        for provider_name, model in pairs:
+            provider = self._registry.get(provider_name)
+            if provider is None:
+                matrix.append({
+                    "provider": provider_name, "model": model,
+                    "outcome": "skipped", "reason": "not_registered",
+                })
+                continue
+            skip = self._skip_reason(provider_name, provider, needs_tools, needs_json)
+            if skip:
+                matrix.append({
+                    "provider": provider_name, "model": model,
+                    "outcome": "skipped", "reason": skip,
+                })
+                logger.info(
+                    "PROVIDER_SKIPPED provider=%s model=%s reason=%s",
+                    provider_name, model, skip,
+                )
+                continue
+            eligible.append((0.0, provider_name, model, provider))
+        return eligible, matrix
+
+    @staticmethod
+    def _with_routing_evidence(
+        response: ProviderResponse,
+        routing: dict[str, Any],
+        matrix: list[dict[str, Any]],
+        used: tuple[str, str] | None = None,
+    ) -> ProviderResponse:
+        """Attach the bounded routing decision to the response metadata.
+
+        Only provider/model ids, outcomes and failure CATEGORIES appear — no
+        prompt, no content, no credential. This is the record execution
+        persists so the owner can see the configured choice, the model that
+        actually answered, whether a fallback happened and why.
+        """
+        meta = dict(response.metadata or {})
+        attempts: list[dict[str, Any]] = []
+        for entry in matrix:
+            if "model" not in entry:
+                continue
+            item: dict[str, Any] = {
+                "provider": entry.get("provider", ""),
+                "model": entry.get("model", ""),
+                "outcome": entry.get("outcome", ""),
+            }
+            if entry.get("category"):
+                item["category"] = str(entry["category"])[:64]
+            if entry.get("reason"):
+                item["reason"] = str(entry["reason"])[:120]
+            attempts.append(item)
+        used_provider, used_model = used if used else ("", "")
+        configured = (routing["provider"], routing["model"])
+        fallback_occurred = bool(used_provider) and (used_provider, used_model) != configured
+        fallback_reason = ""
+        if fallback_occurred:
+            for item in attempts:
+                if item["outcome"] in ("failed", "skipped", "empty_response", "malformed_json"):
+                    fallback_reason = (
+                        item.get("category") or item.get("reason") or item["outcome"]
+                    )
+                    break
+        meta["routing"] = {
+            "mode": "manual",
+            "configured_provider": routing["provider"],
+            "configured_model": routing["model"],
+            "fallback_enabled": bool(routing.get("fallback")),
+            "fallback_scope": routing.get("fallback_scope", ""),
+            "configured_fallbacks": [
+                f"{item['provider']}/{item['model']}"
+                for item in routing.get("fallbacks") or []
+            ],
+            "actual_provider": used_provider,
+            "actual_model": used_model,
+            "fallback_occurred": fallback_occurred,
+            "fallback_reason": fallback_reason,
+            "attempts": attempts,
+        }
+        return replace(response, metadata=meta)
 
     def set_model_candidates(self, provider_name: str, models: list[str]) -> None:
         """Feed discovery-derived candidate models for one provider.

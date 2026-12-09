@@ -40,6 +40,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from backend.ai import language as language_ai
+from backend.ai import task_model_routing
 from backend.ai.preparation_policy import derive_policy
 from backend.helper.symbols import (
     SCHEDULE_ONCE,
@@ -64,6 +65,13 @@ STEP_CONTENT = "content"
 STEP_DETAILS = "details"
 STEP_SCHEDULE = "schedule"
 STEP_REVIEW = "review"
+# Per-task model routing pages. Auto needs no page; manual walks provider ->
+# model, and the fallback list walks the same two pages per added entry.
+STEP_MODEL = "model"
+STEP_MODEL_PROVIDER = "model_provider"
+STEP_MODEL_NAME = "model_name"
+STEP_MODEL_FB_PROVIDER = "model_fb_provider"
+STEP_MODEL_FB_NAME = "model_fb_name"
 # EDIT-mode hub: the entry step of the editor, where each row jumps straight to
 # the field it names (never used by the creation flow).
 STEP_EDIT = "edit"
@@ -198,6 +206,19 @@ class TaskDraft:
     # two-step workflow, which uses only registered actions.
     post_send: str = POST_SEND_KEEP
     delete_after_minutes: int = 0
+    # Per-task AI model routing. ``auto`` keeps the existing default routing;
+    # ``manual`` names one provider/model and an optional ordered fallback.
+    # Every value is validated against the provider catalog before it can be
+    # stored — nothing is hardcoded here.
+    model_mode: str = task_model_routing.ROUTING_AUTO
+    model_provider: str = ""
+    model_name: str = ""
+    fallback_enabled: bool = False
+    fallback_scope: str = task_model_routing.FALLBACK_SCOPE_SAME_PROVIDER
+    fallback_entries: tuple[tuple[str, str], ...] = ()
+    #: Provider chosen on the "Add fallback" provider page, waiting for its
+    #: model page. UI state only — never persisted.
+    fallback_pick_provider: str = ""
     # Non-zero when this draft is EDITING an existing task: the same draft
     # contract and the same CAS update path, never a second task definition.
     editing_task_id: int = 0
@@ -296,6 +317,40 @@ def parse_delete_after(text: str) -> int:
             f"the delete delay must be 1–{MAX_DELETE_AFTER_MINUTES} minutes, or 0 to keep the message"
         )
     return value
+
+
+def draft_routing(draft: TaskDraft) -> dict[str, Any]:
+    """The routing payload this draft would store (``{}`` = auto/default).
+
+    A static task uses no model, so it never carries routing data.
+    """
+    if draft.content_mode != AI_MODE or draft.model_mode != task_model_routing.ROUTING_MANUAL:
+        return {}
+    return {
+        "mode": task_model_routing.ROUTING_MANUAL,
+        "provider": draft.model_provider,
+        "model": draft.model_name,
+        "fallback": bool(draft.fallback_enabled),
+        "fallback_scope": draft.fallback_scope,
+        "fallbacks": [
+            {"provider": provider, "model": model}
+            for provider, model in draft.fallback_entries
+        ],
+    }
+
+
+def routing_label(draft: TaskDraft) -> str:
+    """The selected routing in one owner-facing line (never a guess)."""
+    return task_model_routing.describe(draft_routing(draft))
+
+
+def routing_problem(draft: TaskDraft) -> str | None:
+    """Why the selected routing cannot be stored, or ``None``."""
+    try:
+        task_model_routing.normalize_routing(draft_routing(draft))
+    except task_model_routing.TaskModelRoutingError as exc:
+        return str(exc)
+    return None
 
 
 def parse_once_at(text: str) -> str:
@@ -535,6 +590,15 @@ def build_candidate(
         if problem:
             raise TaskWizardError(problem)
         candidate["ai_instruction"] = instruction
+        problem = routing_problem(draft)
+        if problem:
+            raise TaskWizardError(problem)
+        candidate["model_routing"] = draft_routing(draft)
+    else:
+        # A static task runs no model, so it never stores routing data. The
+        # key is still present on an EDIT so switching to a static task clears
+        # a previously stored preference instead of leaving it behind.
+        candidate["model_routing"] = {}
     return candidate
 
 
@@ -657,6 +721,16 @@ def draft_from_task(task: Any, *, step: str = STEP_SCHEDULE) -> TaskDraft:
         once_at = str(schedule.get("at") or "")
     from backend.helper.font_style import DEFAULT_FONT_KEY, normalize_font_key
 
+    stored_routing: dict[str, Any] = {}
+    raw_routing = getattr(task, "model_routing", None)
+    if raw_routing:
+        try:
+            stored_routing = task_model_routing.normalize_routing(raw_routing)
+        except task_model_routing.TaskModelRoutingError as exc:
+            raise TaskWizardError(
+                f"this task's stored model routing is invalid: {exc}"
+            ) from exc
+
     return TaskDraft(
         action=key,
         step=step,
@@ -676,6 +750,17 @@ def draft_from_task(task: Any, *, step: str = STEP_SCHEDULE) -> TaskDraft:
         weekday=weekday,
         once_at=once_at,
         timezone=str(getattr(task, "timezone", "") or "UTC"),
+        model_mode=stored_routing.get("mode", task_model_routing.ROUTING_AUTO),
+        model_provider=stored_routing.get("provider", ""),
+        model_name=stored_routing.get("model", ""),
+        fallback_enabled=bool(stored_routing.get("fallback")),
+        fallback_scope=stored_routing.get(
+            "fallback_scope", task_model_routing.FALLBACK_SCOPE_SAME_PROVIDER
+        ),
+        fallback_entries=tuple(
+            (item["provider"], item["model"])
+            for item in stored_routing.get("fallbacks") or []
+        ),
         editing_task_id=int(getattr(task, "id", 0) or 0),
         editing_version=int(getattr(task, "version", 1) or 1),
     )
@@ -747,6 +832,13 @@ def review_lines(
         ))
         if policy.source:
             lines.append(("Show source", "Yes" if policy.show_source else "No"))
+        lines.append(("Model", routing_label(draft)))
+        routing = draft_routing(draft)
+        if routing:
+            lines.append((
+                "Fallback",
+                "On" if routing["fallback"] else "Off",
+            ))
     else:
         lines.append(("Content", f'Static text: "{candidate["actions"][0]["arguments"]["text"]}"'))
         font = candidate["actions"][0]["arguments"].get("font")
