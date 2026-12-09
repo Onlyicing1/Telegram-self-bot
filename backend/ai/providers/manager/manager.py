@@ -131,7 +131,13 @@ class ProviderManager:
 
     # ── Public API ──
 
-    async def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> ProviderResponse:
+    async def chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        attempted_candidates: Any = None,
+        **kwargs: Any,
+    ) -> ProviderResponse:
         """Route a request through the provider mesh. Never raises.
 
         Eligible candidates (the active provider first, then the configured
@@ -150,9 +156,18 @@ class ProviderManager:
         immediate retry for transient errors and is marked cooling_down,
         quarantined, or disabled on failure so a dead provider is never
         retried forever.
+
+        ``attempted_candidates`` is the caller's execution-scoped attempt log
+        (``{provider, model, ...}`` entries, or ``(provider, model)`` pairs).
+        Those exact pairs are excluded from THIS invocation's pool, so a
+        caller that owns a multi-round execution (e.g. a Taskloom occurrence
+        regenerating invalid output) never asks a failed model again merely
+        because a new round started. The manager still owns selection: the
+        caller supplies history, never an order or a fallback policy.
         """
         needs_tools = bool(kwargs.get("tools"))
         needs_json = bool(kwargs.get("response_format"))
+        excluded = self._normalize_exclusions(attempted_candidates)
         # Dummy is never a production candidate — filter it out of the
         # enumeration before ANY routing decision (even when a test/registry
         # registers it or it is the active name).
@@ -193,6 +208,18 @@ class ProviderManager:
             score = self._score(name, provider)
             models = self._candidate_models(provider)
             for model in models:
+                if (name, model) in excluded:
+                    matrix.append({
+                        "provider": name, "model": model or "-",
+                        "outcome": "skipped",
+                        "reason": "attempted_in_this_execution",
+                    })
+                    logger.info(
+                        "PROVIDER_SKIPPED provider=%s model=%s "
+                        "reason=attempted_in_this_execution",
+                        name, model or "-",
+                    )
+                    continue
                 eligible.append((score, name, model, provider))
             logger.info(
                 "ROUTER_SCORE provider=%s models=%d score=%.3f",
@@ -224,6 +251,7 @@ class ProviderManager:
         # by whatever health state earlier calls established.
         probe = _AmbiguityProbe()
         attempted: list[tuple[str, str]] = []
+        attempted_detail: list[dict[str, Any]] = []
         for idx, (score, name, model, provider) in enumerate(eligible):
             # A candidate that stopped being eligible WHILE this request ran
             # (its provider was disabled/cooled down by an earlier candidate,
@@ -268,6 +296,15 @@ class ProviderManager:
                 provider, messages, kwargs, model,
                 probe=probe, sibling_ahead=sibling_ahead,
             )
+            # One entry per candidate ATTEMPT (not per same-model retry), in
+            # the order the router actually tried them. This is the record a
+            # multi-round caller feeds back into the next round.
+            attempted_detail.append({
+                "provider": name,
+                "model": model or "-",
+                "outcome": "success" if response.success else "failed",
+                "category": "" if response.success else self._failure_type(response),
+            })
             if response.success:
                 # A semantically-empty or all-malformed "success" is not a
                 # usable execution answer. When another eligible provider is
@@ -312,6 +349,7 @@ class ProviderManager:
                         "provider": name, "model": model or "-",
                         "outcome": category.lower(), "score": round(score, 3),
                     })
+                    attempted_detail[-1]["outcome"] = category.lower()
                     logger.info(
                         "AI_PROVIDER_FAILURE provider=%s model=%s category=%s failover=1",
                         name, model or "-", category,
@@ -382,6 +420,11 @@ class ProviderManager:
                 if model and not meta.get("model"):
                     meta["model"] = model
                 meta["candidates_attempted"] = len(attempted)
+                meta["attempted_candidates"] = list(attempted_detail)
+                meta["configured_primary_provider"] = first or None
+                meta["configured_primary_model"] = (
+                    self._effective_model(provider_candidates[0][1]) or None
+                )
                 if total_retries:
                     meta["ai_retry_count"] = int(meta.get("ai_retry_count", 0) or 0) + total_retries
                 meta["provider_matrix"] = matrix
@@ -418,7 +461,15 @@ class ProviderManager:
             )
 
         return await self._fallback(
-            messages, failures=failures, matrix=matrix, retries=total_retries, **kwargs
+            messages,
+            failures=failures,
+            matrix=matrix,
+            retries=total_retries,
+            attempted=attempted_detail,
+            configured_primary=(
+                first, self._effective_model(provider_candidates[0][1])
+            ),
+            **kwargs,
         )
 
     def vision(self, messages: list[dict[str, Any]], images: list[bytes], **kwargs: Any) -> ProviderResponse:
@@ -724,6 +775,36 @@ class ProviderManager:
                 if provider is not None:
                     candidates.append((name, provider))
         return candidates
+
+    @staticmethod
+    def _normalize_exclusions(value: Any) -> set[tuple[str, str]]:
+        """Normalize a caller's attempt log into exact (provider, model) pairs.
+
+        Accepts ``(provider, model)`` pairs or attempt dicts. Malformed or
+        model-less entries are ignored: an exclusion can only name a pair the
+        router itself could select, so it can never hide an unrelated model.
+        """
+        excluded: set[tuple[str, str]] = set()
+        if not value:
+            return excluded
+        try:
+            items = list(value)
+        except TypeError:
+            return excluded
+        for item in items:
+            if isinstance(item, dict):
+                provider = item.get("provider")
+                model = item.get("model")
+            else:
+                try:
+                    provider, model = item
+                except (TypeError, ValueError):
+                    continue
+            provider = str(provider or "").strip()
+            model = str(model or "").strip()
+            if provider and model and model != "-":
+                excluded.add((provider, model))
+        return excluded
 
     @staticmethod
     def _safe_provider_name(provider: BaseProvider) -> str:
@@ -1375,6 +1456,8 @@ class ProviderManager:
         failures: list[str] | None = None,
         matrix: list[dict[str, Any]] | None = None,
         retries: int = 0,
+        attempted: list[dict[str, Any]] | None = None,
+        configured_primary: tuple[str, str] | None = None,
         **kwargs: Any,
     ) -> ProviderResponse:
         """Terminal exhaustion — honest failure built by the manager.
@@ -1382,12 +1465,21 @@ class ProviderManager:
         NO provider (and never the Dummy provider) is invoked here: when
         every real eligible candidate failed, the manager returns its own
         ``success=False`` response with the preserved failure matrix,
-        per-candidate errors, and true retry count. Nothing is fabricated,
-        nothing is executed, nothing is persisted.
+        per-candidate errors, the exact attempt order, and true retry count.
+        Nothing is fabricated, nothing is executed, nothing is persisted.
         """
         errors = list(failures or [])
-        detail = "; ".join(errors) if errors else "no additional provider error information"
         matrix = list(matrix or [])
+        if errors:
+            detail = "; ".join(errors)
+        elif any(
+            entry.get("reason") == "attempted_in_this_execution" for entry in matrix
+        ):
+            # Every eligible pair was already tried by THIS execution: that is
+            # an exhausted pool, not an unexplained failure.
+            detail = "every eligible model was already attempted in this execution"
+        else:
+            detail = "no additional provider error information"
         logger.warning(
             "AI_CANDIDATES_EXHAUSTED failed=%d skipped=%d error_entries=%d category=all_providers_failed",
             sum(1 for entry in matrix if entry.get("outcome") == "failed"),
@@ -1410,6 +1502,13 @@ class ProviderManager:
                 "provider_matrix": list(matrix or []),
                 "fallback_chain_tried": list(self._fallback_chain),
                 "ai_retry_count": int(retries or 0),
+                "attempted_candidates": list(attempted or []),
+                "configured_primary_provider": (
+                    (configured_primary or ("", ""))[0] or None
+                ),
+                "configured_primary_model": (
+                    (configured_primary or ("", ""))[1] or None
+                ),
             },
         )
 

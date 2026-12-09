@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import time
@@ -115,6 +116,73 @@ def _bounded_provider_diagnostic(
     return token.strip("_")
 
 
+#: A persisted attempt record is bounded: the exact order the routing took,
+#: without risking the occurrence's metadata size limit. The in-memory log the
+#: coordinator uses for exclusion is not bounded here.
+_MAX_PERSISTED_PROVIDER_ATTEMPTS = 6
+
+
+def _attempt_text(value: Any, limit: int) -> str:
+    text = " ".join(str(value or "").split())
+    return text[:limit]
+
+
+def _normalize_attempt_entries(value: Any) -> list[dict[str, str]]:
+    """Normalize a provider attempt log into bounded, content-free entries."""
+    entries: list[dict[str, str]] = []
+    if not isinstance(value, list):
+        return entries
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        provider = _attempt_text(item.get("provider"), 48)
+        model = _attempt_text(item.get("model"), 96)
+        if not provider or not model or model == "-":
+            continue
+        entries.append({
+            "provider": provider,
+            "model": model,
+            "outcome": _attempt_text(item.get("outcome"), 32),
+            "category": _attempt_text(item.get("category"), 32),
+        })
+    return entries
+
+
+def _compact_provider_attempts(attempts: Any) -> list[dict[str, str]]:
+    """The LAST bounded attempt entries, in the order the router tried them."""
+    return _normalize_attempt_entries(attempts)[-_MAX_PERSISTED_PROVIDER_ATTEMPTS:]
+
+
+def _call_supports_keyword(func: Any, keyword: str) -> bool:
+    """True when `func` declares `keyword` explicitly (not only **kwargs)."""
+    try:
+        return keyword in inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _attempts_from_response(
+    response: Any, meta: dict[str, Any]
+) -> list[dict[str, str]]:
+    """The exact candidates one manager response attempted, in order."""
+    entries = _normalize_attempt_entries(meta.get("attempted_candidates"))
+    if entries:
+        return entries
+    # A manager that does not publish the detailed record still identifies
+    # the serving pair; recording it keeps a multi-round caller from asking
+    # that same pair again.
+    provider = _attempt_text(getattr(response, "provider_name", ""), 64)
+    model = _attempt_text(meta.get("model") or meta.get("requested_model"), 160)
+    if provider and model and model != "-":
+        return [{
+            "provider": provider,
+            "model": model,
+            "outcome": "success" if getattr(response, "success", False) else "failed",
+            "category": _attempt_text(meta.get("failure_type"), 32),
+        }]
+    return []
+
+
 class TaskPreparationError(ValueError):
     """Occurrence-time AI argument preparation failed; the action must not run.
 
@@ -124,6 +192,8 @@ class TaskPreparationError(ValueError):
     token truncation) — never its message and never any generated text.
     ``policy_violation`` is the deterministic rule that rejected the content
     (bounded vocabulary), or empty when this failure is not a policy one.
+    ``provider_attempts`` is the bounded provider/model attempt order for THIS
+    occurrence — the record that proves a failed pair was not retried.
     """
 
     DEFAULT_CATEGORY = "preparation_failed"
@@ -138,6 +208,7 @@ class TaskPreparationError(ValueError):
         provider_finish_reason: str = "",
         policy_violation: str = "",
         attempts: int = 1,
+        provider_attempts: Any = None,
     ) -> None:
         super().__init__(message)
         self.category = category if category in PREPARATION_FAILURE_CATEGORIES else self.DEFAULT_CATEGORY
@@ -152,6 +223,7 @@ class TaskPreparationError(ValueError):
             policy_violation if policy_violation in POLICY_VIOLATION_CODES else ""
         )
         self.attempts = max(1, int(attempts)) if isinstance(attempts, int) else 1
+        self.provider_attempts = _compact_provider_attempts(provider_attempts)
 
 
 def present_calls(calls: list[dict[str, Any]], instruction: str) -> list[dict[str, Any]]:
@@ -236,6 +308,7 @@ class AIActionPreparator:
         owner_id: int,
         tz_str: str,
         policy: PreparationPolicy | None = None,
+        attempted_candidates: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         from backend.ai.providers.base import ProviderResponse
 
@@ -270,9 +343,16 @@ class AIActionPreparator:
                 ),
             },
         ]
+        chat_kwargs: dict[str, Any] = {"tools": []}
+        # The attempt log is EXECUTION-scoped and owned by the caller, so the
+        # manager excludes exactly the pairs this occurrence already tried.
+        if attempted_candidates and _call_supports_keyword(
+            self._providers.chat, "attempted_candidates"
+        ):
+            chat_kwargs["attempted_candidates"] = list(attempted_candidates)
         try:
             response: ProviderResponse = await asyncio.wait_for(
-                self._providers.chat(messages, tools=[]),
+                self._providers.chat(messages, **chat_kwargs),
                 timeout=MAX_PREPARATION_SECONDS,
             )
         except asyncio.CancelledError:
@@ -288,6 +368,35 @@ class AIActionPreparator:
                 provider_origin=type(exc).__name__,
             ) from exc
         response_meta = response.metadata if isinstance(response.metadata, dict) else {}
+        attempts = _attempts_from_response(response, response_meta)
+        if attempted_candidates is not None and attempts:
+            known = {
+                (entry.get("provider"), entry.get("model"))
+                for entry in attempted_candidates
+            }
+            for entry in attempts:
+                pair = (entry["provider"], entry["model"])
+                if pair not in known:
+                    attempted_candidates.append(entry)
+                    known.add(pair)
+
+        def _reject(category: str) -> None:
+            """Mark the pair that SERVED this rejected output.
+
+            A transport success whose content violates the preparation
+            contract is a failure of that (provider, model) pair for THIS
+            occurrence, so the persisted attempt record must not label it a
+            plain success.
+            """
+            if not attempted_candidates or not attempts:
+                return
+            served = attempts[-1]
+            pair = (served["provider"], served["model"])
+            for entry in reversed(attempted_candidates):
+                if (entry.get("provider"), entry.get("model")) == pair:
+                    entry["outcome"] = category
+                    return
+
         if not response.success:
             raise TaskPreparationError(
                 f"task preparation provider failed: {response.provider_name or 'unknown'}",
@@ -303,6 +412,7 @@ class AIActionPreparator:
             # A transport success with no content is its own stage: the provider
             # answered, the model produced nothing (e.g. a blocked/truncated
             # candidate the adapter reports as an empty text).
+            _reject("empty_response")
             raise TaskPreparationError(
                 "task preparation returned no structured output",
                 category="empty_response",
@@ -314,6 +424,7 @@ class AIActionPreparator:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            _reject("invalid_json")
             raise TaskPreparationError(
                 "task preparation returned invalid JSON",
                 category="invalid_json",
@@ -378,6 +489,7 @@ class AIActionPreparator:
             try:
                 validate_prepared_arguments(arguments, policy)
             except PreparationPolicyError as exc:
+                _reject("content_policy_rejected")
                 raise TaskPreparationError(
                     f"prepared content violates the task policy: {exc}",
                     category="content_policy_rejected",
@@ -405,6 +517,7 @@ class AIActionPreparator:
         closed when exhausted.
         """
         policy = derive_policy(instruction)
+        attempted: list[dict[str, Any]] = []
         last_error: Exception | None = None
         for attempt in range(1, MAX_PREPARATION_ATTEMPTS + 1):
             try:
@@ -414,6 +527,7 @@ class AIActionPreparator:
                     owner_id=owner_id,
                     tz_str=tz_str,
                     policy=policy,
+                    attempted_candidates=attempted,
                 )
             except TaskPreparationError as exc:
                 last_error = exc
@@ -433,6 +547,7 @@ class AIActionPreparator:
             provider_finish_reason=getattr(last_error, "provider_finish_reason", ""),
             policy_violation=getattr(last_error, "policy_violation", ""),
             attempts=attempt,
+            provider_attempts=attempted,
         )
 
 
@@ -917,13 +1032,21 @@ class TaskExecutionCoordinator:
                     answered_position,
                 )
 
+        # Execution-scoped provider attempt order: shared across this
+        # occurrence's bounded preparation rounds and persisted with the
+        # terminal outcome. A NEW execution starts empty, so it may use the
+        # configured primary again (subject to the existing cooldowns).
+        attempted_candidates: list[dict[str, Any]] = []
         if generation_authorized:
             try:
                 prepared = self._prepared_from_metadata(occurrence, task)
                 if prepared is not None:
                     calls = prepared  # durably prepared ahead of time — no provider call at the boundary
                 else:
-                    prepared = await self._prepare_calls(calls, instruction, execution_context)
+                    prepared = await self._prepare_calls(
+                        calls, instruction, execution_context,
+                        attempted_candidates=attempted_candidates,
+                    )
                     self._validate_prepared_calls(calls, prepared)
                     calls = prepared
                 # Deterministic content policy is re-proven AT the boundary for
@@ -1012,12 +1135,14 @@ class TaskExecutionCoordinator:
 
         successful = outcome.succeeded
         duration_ms = round((time.perf_counter() - started) * 1000, 1)
+        routing_attempts = _compact_provider_attempts(attempted_candidates)
         metadata = _bounded_metadata({
             "action_count": len(calls),
             "successful_action_count": successful,
             "duration_ms": duration_ms,
             "terminal_status": "succeeded" if outcome.failed_position is None else "failed",
             "actions": outcome.runs,
+            **({"provider_attempts": routing_attempts} if routing_attempts else {}),
         })
         if outcome.failed_position is not None:
             return await self.handle_failure(
@@ -1913,6 +2038,8 @@ class TaskExecutionCoordinator:
         templates: list[dict[str, Any]],
         instruction: str,
         execution_context: ToolContext | None = None,
+        *,
+        attempted_candidates: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         """Bounded preparation loop owned by the coordinator.
 
@@ -1932,6 +2059,9 @@ class TaskExecutionCoordinator:
             raise TaskPreparationError("task preparation authority is unavailable")
         owner_id = self.owner_id
         tz_str = execution_context.tz_str if execution_context is not None else "UTC"
+        attempted = (
+            attempted_candidates if attempted_candidates is not None else []
+        )
         # Single-round seam preferred: the coordinator owns the attempt
         # budget. Preparators implementing only the legacy self-looping
         # ``prepare_validated`` interface stay supported through the fallback.
@@ -1939,6 +2069,10 @@ class TaskExecutionCoordinator:
         if prepare is None:
             prepare = preparator.prepare_validated
         policy = derive_policy(instruction)
+        passes_attempts = _call_supports_keyword(prepare, "attempted_candidates")
+        extra_prepare_kwargs = (
+            {"attempted_candidates": attempted} if passes_attempts else {}
+        )
         last_error: Exception | None = None
         attempt = 0
         for attempt in range(1, MAX_PREPARATION_ATTEMPTS + 1):
@@ -1948,6 +2082,7 @@ class TaskExecutionCoordinator:
                     [{"name": c["name"], "arguments": c["arguments"]} for c in templates],
                     owner_id=owner_id,
                     tz_str=tz_str,
+                    **extra_prepare_kwargs,
                 )
             except TaskPreparationError as exc:
                 if exc.category == "invalid_action_structure":
@@ -1977,6 +2112,7 @@ class TaskExecutionCoordinator:
             provider_finish_reason=getattr(last_error, "provider_finish_reason", ""),
             policy_violation=getattr(last_error, "policy_violation", ""),
             attempts=attempt,
+            provider_attempts=attempted,
         )
 
     @staticmethod
@@ -2139,6 +2275,8 @@ class TaskExecutionCoordinator:
                 diagnostics["provider_finish_reason"] = error.provider_finish_reason
             if error.policy_violation:
                 diagnostics["policy_violation"] = error.policy_violation
+            if error.provider_attempts:
+                diagnostics["provider_attempts"] = error.provider_attempts
             logger.warning(
                 "TASK_PREPARATION_FAILED task_id=%s occurrence_key=%s category=%s "
                 "stage=%s attempts=%s origin=%s violation=%s",

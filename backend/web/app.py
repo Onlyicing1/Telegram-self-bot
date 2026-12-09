@@ -182,7 +182,13 @@ async def api_ai_models_all():
     if _optional_off("provider_catalog_requests"):
         raise HTTPException(status_code=503, detail=_off_payload("provider_catalog_requests"))
     from backend.ai.discovery import discover_providers
-    from backend.ai.model_discovery import fetch_models, get_api_key_for_provider, get_base_url_for_provider
+    from backend.ai.model_discovery import (
+        fetch_models,
+        get_api_key_for_provider,
+        get_base_url_for_provider,
+        get_last_fetch_source,
+        get_last_fetch_status,
+    )
 
     results = await discover_providers()
     configured = [
@@ -199,7 +205,12 @@ async def api_ai_models_all():
             "display_name": p.display_name,
             "icon": p.icon,
             "status": p.status,
-            "models": [m.__dict__ for m in models[:30]],
+            "source": get_last_fetch_source(p.name) or "",
+            "discovery_status": get_last_fetch_status(p.name) or "unknown",
+            # The complete catalog: a display cap here silently hides every
+            # model past it (Gemini's alphabetically-later ids were cut off),
+            # and the selector would offer a partial provider catalog.
+            "models": [m.__dict__ for m in models],
         }
 
     if not configured:
@@ -215,7 +226,13 @@ async def api_ai_models(provider_name: str):
     if _optional_off("provider_catalog_requests"):
         raise HTTPException(status_code=503, detail=_off_payload("provider_catalog_requests"))
     from backend.ai.discovery import get_provider_info
-    from backend.ai.model_discovery import fetch_models, get_api_key_for_provider, get_base_url_for_provider, get_last_fetch_source
+    from backend.ai.model_discovery import (
+        fetch_models,
+        get_api_key_for_provider,
+        get_base_url_for_provider,
+        get_last_fetch_source,
+        get_last_fetch_status,
+    )
     info = get_provider_info(provider_name)
     if info and info.get("capability_kind", "chat") != "chat":
         raise HTTPException(
@@ -230,6 +247,7 @@ async def api_ai_models(provider_name: str):
     return {
         "provider": provider_name,
         "source": get_last_fetch_source(provider_name) or "api",
+        "discovery_status": get_last_fetch_status(provider_name) or "unknown",
         "models": [m.__dict__ for m in models],
     }
 
