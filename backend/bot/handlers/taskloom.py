@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime, timezone
 
 from backend.helper import (
@@ -80,6 +81,15 @@ _TERMINAL_TASK_STATUSES = frozenset({"completed", "deleted", "expired"})
 # candidate contract the natural-language path produces.
 _drafts: dict[int, TaskDraft] = {}
 _DEFAULT_TZ = "UTC"
+
+# Complete per-provider catalogs discovered for the Taskloom selector. This
+# is process-local UI state only: the durable choice is the task definition's
+# model_routing, never this snapshot. A successful discovery is reused for a
+# short time; a failure is retried sooner, and Refresh always forces a new
+# provider request.
+_MODEL_CATALOGS: dict[str, dict] = {}
+_MODEL_CATALOG_TTL_S = 300.0
+_MODEL_CATALOG_RETRY_S = 30.0
 
 #: Set by ``register`` from trusted runtime configuration; used only to render
 #: the owner's global content language in review/editor lines.
@@ -1355,17 +1365,64 @@ async def _wizard_leave(draft: TaskDraft) -> tuple[str, str, list]:
     return f"Task #{draft.editing_task_id}", "_Left the editor; nothing was saved._", []
 
 
+def _field_provider(draft: TaskDraft, field: str, raw: str) -> str:
+    """The provider a model-page field refers to, or an empty string."""
+    if field in ("model_provider", "fb_provider"):
+        choices = _provider_choices()
+        try:
+            return choices[_model_index(raw, len(choices))]["name"]
+        except TaskWizardError:
+            return ""
+    if field == "model_name":
+        return draft.model_provider
+    if field == "fb_model":
+        return draft.fallback_pick_provider
+    return ""
+
+
 async def _wizard_action(event, extra: str, chat_id: int):
     """One action for every wizard mutation (set/step/create/cancel/reload)."""
     verb, _, value = (extra or "").partition(":")
     draft = _draft()
     if verb == "set":
         field, _, raw = value.partition(":")
+        provider = _field_provider(draft, field, raw)
+        if provider:
+            # Telegram model pages read the COMPLETE catalog through the same
+            # discovery path as the Model Tester, not only the process cache.
+            if field in ("model_provider", "fb_provider"):
+                await _show_loading(event, f"Loading the {provider} model catalog…")
+            await _ensure_model_catalog(provider)
         draft = _wizard_apply(draft, field, raw)
         _store(draft)
         return _wizard_render(draft)
     if verb == "step":
-        draft = draft.updated(step=value, notice="")
+        reset_page = value in (STEP_MODEL_NAME, STEP_MODEL_FB_NAME)
+        draft = draft.updated(
+            step=value,
+            notice="",
+            model_page=0 if reset_page else draft.model_page,
+        )
+        if reset_page:
+            provider = (
+                draft.fallback_pick_provider
+                if value == STEP_MODEL_FB_NAME
+                else draft.model_provider
+            )
+            await _show_loading(event, f"Loading the {provider} model catalog…")
+            await _ensure_model_catalog(provider)
+        _store(draft)
+        return _wizard_render(draft)
+    if verb == "refresh_models":
+        step = value or draft.step
+        provider = (
+            draft.fallback_pick_provider
+            if step == STEP_MODEL_FB_NAME
+            else draft.model_provider
+        )
+        await _show_loading(event, f"Refreshing the {provider} model catalog…")
+        entry = await _ensure_model_catalog(provider, refresh=True)
+        draft = draft.updated(notice=_refresh_notice(provider, entry))
         _store(draft)
         return _wizard_render(draft)
     if verb == "create":
@@ -1507,10 +1564,113 @@ def _provider_choices() -> list[dict[str, str]]:
     return task_wizard.task_model_routing.chat_provider_choices()
 
 
+def reset_model_catalog_cache() -> None:
+    """Drop the selector's discovered-catalog snapshots (tests/explicit reset)."""
+    _MODEL_CATALOGS.clear()
+
+
+async def _ensure_model_catalog(provider: str, *, refresh: bool = False) -> dict:
+    """Load one provider's COMPLETE chat catalog for the selector.
+
+    This uses the SAME ``model_discovery.fetch_models`` path as the Model
+    Tester and the catalog endpoints. Reading only the process cache was the
+    defect: with nothing to populate that cache, the selector silently showed
+    the curated two-model offline list. A newer complete discovery always
+    replaces the stored snapshot; a failed or partial one is returned with
+    its state so the panel can say so.
+    """
+    provider = " ".join(str(provider or "").split())[:64]
+    if not provider:
+        return {"models": [], "status": {"status": "unknown_provider"}, "at": 0.0}
+    cached = _MODEL_CATALOGS.get(provider)
+    if cached is not None and not refresh:
+        state = str((cached.get("status") or {}).get("status") or "")
+        ttl = _MODEL_CATALOG_TTL_S if state == "ok" else _MODEL_CATALOG_RETRY_S
+        if (time.monotonic() - float(cached.get("at") or 0.0)) < ttl:
+            return cached
+    models, status = await task_wizard.task_model_routing.discover_catalog_models(
+        provider, refresh=refresh
+    )
+    entry = {
+        "models": list(models),
+        "status": dict(status or {}),
+        "at": time.monotonic(),
+    }
+    _MODEL_CATALOGS[provider] = entry
+    return entry
+
+
 def _model_choices(provider: str) -> list[str]:
-    """The bounded, catalog-backed model page for one provider."""
-    routing = task_wizard.task_model_routing
-    return routing.catalog_models(provider)[: routing.MAX_MODEL_CHOICES]
+    """The COMPLETE catalog-backed model list for one provider (never cut)."""
+    provider = " ".join(str(provider or "").split())
+    entry = _MODEL_CATALOGS.get(provider)
+    if entry is not None:
+        return list(entry.get("models") or [])
+    return task_wizard.task_model_routing.catalog_models(provider)
+
+
+def _model_catalog_status(provider: str) -> dict:
+    entry = _MODEL_CATALOGS.get(" ".join(str(provider or "").split()))
+    return dict(entry.get("status") or {}) if entry else {}
+
+
+def _catalog_state_line(provider: str, status: dict, count: int) -> str:
+    """Owner-facing state for a discovery result that is not plainly OK."""
+    state = str(status.get("status") or "")
+    if not state or state == "ok":
+        return ""
+    if state == "unknown_provider":
+        return "This provider is not supported."
+    if state == "no_key":
+        return (
+            f"No API key is configured for {provider}; showing the offline "
+            f"list of {count} model(s)."
+        )
+    if state == "incomplete":
+        return (
+            "Live discovery did not finish; its partial result was discarded. "
+            f"Showing the offline list of {count} model(s). Press Refresh to retry."
+        )
+    if state == "empty":
+        return (
+            f"The provider returned no chat-capable model; showing the offline "
+            f"list of {count} model(s). Press Refresh to retry."
+            if count
+            else "The provider returned no chat-capable model. Press Refresh to retry."
+        )
+    return (
+        f"Live discovery failed ({state}). Showing the offline list of "
+        f"{count} model(s). Press Refresh to retry."
+        if count
+        else f"Live discovery failed ({state}). Press Refresh to retry."
+    )
+
+
+def _refresh_notice(provider: str, entry: dict) -> str:
+    state = str((entry.get("status") or {}).get("status") or "")
+    count = len(entry.get("models") or [])
+    if state == "ok":
+        return f"{sym.OP_REFRESH} {provider}: {count} models discovered."
+    if state == "no_key":
+        return f"{sym.STATE_FAILED} No API key for {provider}; the offline list is shown."
+    if state == "incomplete":
+        return (
+            f"{sym.STATE_FAILED} Discovery did not finish; the partial result was "
+            "discarded."
+        )
+    return f"{sym.STATE_FAILED} Discovery failed ({state or 'error'})."
+
+
+async def _show_loading(event, text: str) -> None:
+    """Show an honest loading line on the SAME panel before a network read."""
+    if event is None:
+        return
+    try:
+        await event.edit(text)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return
 
 
 def _model_index(raw: str, length: int) -> int:
@@ -1632,11 +1792,40 @@ def _render_model_step(builder, lines: list[str], draft: TaskDraft, step: str) -
     lines.append(f"Choose the exact model from {provider or '—'}.")
     lines.append("")
     models = _model_choices(provider)
+    page_size = max(1, int(routing.MAX_MODEL_CHOICES))
+    total_pages = max(1, (len(models) + page_size - 1) // page_size)
+    page = max(0, min(int(draft.model_page or 0), total_pages - 1))
+    start = page * page_size
+    page_models = models[start:start + page_size]
+    if models:
+        lines.append(f"_{len(models)} models · page {page + 1}/{total_pages}_")
+    state_line = _catalog_state_line(
+        provider, _model_catalog_status(provider), len(models)
+    )
+    if state_line:
+        lines.append("")
+        lines.append(f"_{state_line}_")
     if not models:
+        lines.append("")
         lines.append("_No chat model catalog is available for this provider._")
     verb = "fb_model" if fallback else "model_name"
-    for index, model in enumerate(models):
+    for offset, model in enumerate(page_models):
+        index = start + offset
         builder.add_row(model[:48], f"action:taskloom_wizard:set:{verb}:{index}")
+    if page > 0:
+        builder.add_row(
+            sym.label(sym.OP_BACK, "Previous models"),
+            f"action:taskloom_wizard:set:model_page:{page - 1}",
+        )
+    if page + 1 < total_pages:
+        builder.add_row(
+            sym.label(sym.OP_NEXT, "More models"),
+            f"action:taskloom_wizard:set:model_page:{page + 1}",
+        )
+    builder.add_row(
+        sym.label(sym.OP_REFRESH, "Refresh model catalog"),
+        f"action:taskloom_wizard:refresh_models:{step}",
+    )
     builder.add_row(
         sym.label(sym.OP_BACK, "Back"),
         f"action:taskloom_wizard:step:{STEP_MODEL}",
@@ -1656,6 +1845,7 @@ def _apply_model_setting(draft: TaskDraft, field: str, raw: str) -> TaskDraft:
                 fallback_enabled=False,
                 fallback_entries=(),
                 fallback_pick_provider="",
+                model_page=0,
                 step=STEP_MODEL,
                 notice="",
             )
@@ -1665,14 +1855,13 @@ def _apply_model_setting(draft: TaskDraft, field: str, raw: str) -> TaskDraft:
             raise TaskWizardError("no AI provider is supported in this build")
         return draft.updated(
             model_mode=routing.ROUTING_MANUAL,
+            model_page=0,
             step=STEP_MODEL_PROVIDER,
             notice="",
         )
     if field == "model_provider":
         choices = _provider_choices()
         provider = choices[_model_index(raw, len(choices))]["name"]
-        if not _model_choices(provider):
-            raise TaskWizardError(f"no chat model catalog is available for {provider}")
         entries = draft.fallback_entries
         notice = ""
         if draft.fallback_scope == routing.FALLBACK_SCOPE_SAME_PROVIDER:
@@ -1687,6 +1876,7 @@ def _apply_model_setting(draft: TaskDraft, field: str, raw: str) -> TaskDraft:
             model_provider=provider,
             model_name="",
             fallback_entries=entries,
+            model_page=0,
             step=STEP_MODEL_NAME,
             notice=notice,
         )
@@ -1698,6 +1888,12 @@ def _apply_model_setting(draft: TaskDraft, field: str, raw: str) -> TaskDraft:
         if problem:
             raise TaskWizardError(problem)
         return trial
+    if field == "model_page":
+        try:
+            page = int(str(raw or "").strip())
+        except (TypeError, ValueError) as exc:
+            raise TaskWizardError("choose one of the listed model pages") from exc
+        return draft.updated(model_page=max(0, page), notice="")
     if field == "model_fallback":
         enabled = raw.strip() == "1"
         return draft.updated(
@@ -1725,10 +1921,11 @@ def _apply_model_setting(draft: TaskDraft, field: str, raw: str) -> TaskDraft:
             raise TaskWizardError(
                 "same-provider fallback only accepts the primary provider's models"
             )
-        if not _model_choices(provider):
-            raise TaskWizardError(f"no chat model catalog is available for {provider}")
         return draft.updated(
-            fallback_pick_provider=provider, step=STEP_MODEL_FB_NAME, notice=""
+            fallback_pick_provider=provider,
+            model_page=0,
+            step=STEP_MODEL_FB_NAME,
+            notice="",
         )
     if field == "fb_model":
         models = _model_choices(draft.fallback_pick_provider)
@@ -1737,6 +1934,7 @@ def _apply_model_setting(draft: TaskDraft, field: str, raw: str) -> TaskDraft:
         trial = draft.updated(
             fallback_entries=tuple(entries),
             fallback_pick_provider="",
+            model_page=0,
             step=STEP_MODEL,
             notice="",
         )

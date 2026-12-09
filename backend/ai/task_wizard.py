@@ -219,6 +219,10 @@ class TaskDraft:
     #: Provider chosen on the "Add fallback" provider page, waiting for its
     #: model page. UI state only — never persisted.
     fallback_pick_provider: str = ""
+    #: Page of the provider's complete model list currently shown. UI state
+    #: only: the catalog is never truncated, and pagination makes every model
+    #: reachable inside Telegram's bounded keyboard.
+    model_page: int = 0
     # Non-zero when this draft is EDITING an existing task: the same draft
     # contract and the same CAS update path, never a second task definition.
     editing_task_id: int = 0

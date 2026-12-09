@@ -82,6 +82,22 @@ def known_provider(name: str) -> bool:
     return any(item["name"] == name for item in chat_provider_choices())
 
 
+def _catalog_ids(items: Any) -> list[str]:
+    """Chat-capable, de-duplicated, deterministic ids from discovery items."""
+    from backend.ai.model_discovery import is_chat_capable
+
+    unique: list[str] = []
+    seen: set[str] = set()
+    for item in items or []:
+        model_id = _clean(getattr(item, "id", ""), 200)
+        if not model_id or model_id in seen or not is_chat_capable(model_id):
+            continue
+        seen.add(model_id)
+        unique.append(model_id)
+    unique.sort(key=str.lower)
+    return unique
+
+
 def catalog_models(provider: str) -> list[str]:
     """The provider's authoritative chat model list (never invented).
 
@@ -89,38 +105,70 @@ def catalog_models(provider: str) -> list[str]:
     offline catalog — the SAME two sources the provider/router already use.
     Non-chat model families are filtered out by the existing classifier.
     """
-    from backend.ai.model_discovery import (
-        fallback_models,
-        get_cached_models,
-        is_chat_capable,
-    )
+    from backend.ai.model_discovery import fallback_models, get_cached_models
 
     provider = _clean(provider, 64)
     if not provider:
         return []
-    models: list[str] = []
     try:
         cached = get_cached_models(provider) or []
     except Exception:  # noqa: BLE001 — a catalog read never breaks validation
         cached = []
-    for item in cached:
-        model_id = _clean(getattr(item, "id", ""), 200)
-        if model_id:
-            models.append(model_id)
-    if not models:
-        for item in fallback_models(provider):
-            model_id = _clean(getattr(item, "id", ""), 200)
-            if model_id:
-                models.append(model_id)
-    unique: list[str] = []
-    seen: set[str] = set()
-    for model_id in models:
-        if model_id in seen or not is_chat_capable(model_id):
-            continue
-        seen.add(model_id)
-        unique.append(model_id)
-    unique.sort(key=str.lower)
-    return unique
+    items = list(cached) if cached else list(fallback_models(provider))
+    return _catalog_ids(items)
+
+
+async def discover_catalog_models(
+    provider: str, *, refresh: bool = False
+) -> tuple[list[str], dict[str, Any]]:
+    """Load one provider's COMPLETE chat catalog through the ONE path.
+
+    ``model_discovery.fetch_models`` is the same discovery call the Model
+    Tester and the catalog endpoints use. The selector calls this instead of
+    reading only the process cache: a cache that nothing populated would
+    otherwise leave the curated two-model offline list as the "catalog".
+
+    Returns ``(ids, state)``. A partial paginated result is discarded by
+    discovery and reported ``incomplete``; the curated list is then returned
+    with that state, so a failure is never presented as a complete catalog.
+    """
+    from backend.ai.model_discovery import (
+        fallback_models,
+        fetch_models,
+        get_api_key_for_provider,
+        get_base_url_for_provider,
+        get_last_fetch_source,
+        get_last_fetch_status,
+    )
+
+    provider = _clean(provider, 64)
+    if not provider or not known_provider(provider):
+        return [], {"status": "unknown_provider", "source": "", "count": 0}
+    api_key = get_api_key_for_provider(provider)
+    if not api_key:
+        models = _catalog_ids(fallback_models(provider))
+        return models, {"status": "no_key", "source": "fallback", "count": len(models)}
+    failed = False
+    try:
+        items = await fetch_models(
+            provider,
+            api_key,
+            get_base_url_for_provider(provider),
+            force_refresh=refresh,
+        )
+    except Exception:  # noqa: BLE001 — the selector shows the failure, never raises
+        failed = True
+        items = []
+    models = _catalog_ids(items)
+    if failed:
+        # A raised request is an error even if an older fetch left a status.
+        status, source = "error", ""
+    else:
+        status = get_last_fetch_status(provider) or ("empty" if not models else "unknown")
+        source = get_last_fetch_source(provider) or ("fallback" if models else "")
+        if not models and status in ("", "ok", "unknown"):
+            status = "empty"
+    return models, {"status": status, "source": source, "count": len(models)}
 
 
 def valid_pair(provider: str, model: str) -> bool:
