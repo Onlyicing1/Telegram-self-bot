@@ -937,6 +937,18 @@ def _wizard_render(draft: TaskDraft, owner_id: int | None = None) -> tuple[str, 
                     builder.add_row(
                         "Clear font", "action:taskloom_wizard:set:font:default"
                     )
+                # The ONE deterministic two-step workflow: delete the EXACT
+                # message this task sent, after a bounded delay.
+                delay = draft.delete_after_minutes
+                lines.append(
+                    f"Delete message: after {delay} minutes" if delay
+                    else "Delete message: never"
+                )
+                builder.add_row("Delete after…", f"input:{_WIZARD_PANEL}:delete_after")
+                if delay:
+                    builder.add_row(
+                        "Keep the message", "action:taskloom_wizard:set:delete_after:0"
+                    )
         builder.add_row(f"Next: schedule {sym.OP_NEXT}", f"action:taskloom_wizard:step:{STEP_SCHEDULE}")
         back_step = (
             STEP_CONTENT
@@ -1099,7 +1111,7 @@ def _wizard_set_action(draft: TaskDraft, key: str) -> TaskDraft:
         content_mode="" if definition.supports_ai else STATIC_MODE,
         step=STEP_CONTENT if definition.supports_ai else STEP_DETAILS,
         source="", language="", max_length=None, show_source=False,
-        text="", notice="",
+        text="", delete_after_minutes=0, notice="",
     )
 
 
@@ -1138,6 +1150,9 @@ def _wizard_apply(draft: TaskDraft, field: str, raw: str) -> TaskDraft:
             if not task_wizard.valid_font_key(key):
                 raise TaskWizardError("unknown font key")
             return draft.updated(font=key, notice="")
+        if field == "delete_after":
+            minutes = task_wizard.parse_delete_after(raw)
+            return draft.updated(delete_after_minutes=minutes, notice="")
         if field == "show_source":
             trial = draft.updated(show_source=raw == "1")
             problem = task_wizard.instruction_problem(trial)
@@ -1374,6 +1389,13 @@ def _wizard_input_handler(field: str):
                 at = task_wizard.parse_once_at(text)
                 draft = draft.updated(schedule_type="once", once_at=at)
                 notice = f"{sym.OP_SAVE} Once at {at.replace('T', ' ')[:16]}"
+            elif field == "delete_after":
+                minutes = task_wizard.parse_delete_after(text)
+                draft = draft.updated(delete_after_minutes=minutes)
+                notice = (
+                    f"{sym.OP_SAVE} Delete message after {minutes} minutes"
+                    if minutes else f"{sym.OP_SAVE} Message will be kept"
+                )
             elif field == "font":
                 key = " ".join((text or "").split()).lower()
                 if key in ("", "none", "default", "clear", "off", "-"):
@@ -1428,6 +1450,10 @@ _INPUT_PROMPTS = {
     "weekly": "**Weekly time**\n\nSend a weekday and time (e.g. `Monday 09:30`).\n\n_Reply below._",
     "once": "**Start time**\n\nSend the local start as YYYY-MM-DD HH:MM (e.g. `2026-09-20 09:30`).\n\n_Reply below._",
     "tz": "**Timezone**\n\nSend an IANA timezone (e.g. `Asia/Tehran`).\n\n_Reply below._",
+    "delete_after": (
+        "**Delete the sent message after**\n\nSend a whole number of minutes "
+        "(1–1440), or `0` to keep the message.\n\n_Reply below._"
+    ),
     "font": (
         "**Display font**\n\n"
         "Send one of:\n`"

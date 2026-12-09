@@ -624,7 +624,16 @@ error.
   waiting action left `pending` and no attempt consumed; the single scheduler
   claims it when due and the chain resumes at that action. A restart leaves a
   parked wait untouched (it is excluded from recovery), and a running
-  occurrence keeps its `restart_side_effect_uncertain` contract.
+  occurrence keeps its `restart_side_effect_uncertain` contract. The SAME
+  action may instead carry `not_before_seconds` (1–86400) for a RELATIVE wait:
+  the absolute instant is resolved once when the chain reaches it and stored on
+  that action's run record (`wait_until`), so a restart serves the remainder of
+  the SAME wait instead of starting a new one. **Uncertain side effects**: a
+  `send_message` or `ask_owner` action is non-idempotent; a Telegram
+  timeout, an interrupted `running` action, or a lost progress write for such
+  an action is recorded `uncertain` and the occurrence fails as
+  `action_side_effect_uncertain` — it is NEVER retried, so a message cannot be
+  delivered twice. A proven refusal keeps the ordinary terminal-failure path.
   **Bounded conditional branching**: at most ONE action of a chain may be a
   condition — `{"condition": {"source": {"action": <earlier action>,
   "field": <a field that action's tool declares chainable>}, "operator":

@@ -1,3 +1,272 @@
+# Implementation Report — Deterministic multi-step task execution (v1)
+
+**Scope:** the first usable ordered workflow in Taskloom: send a Telegram message,
+keep its exact message id, wait without blocking, delete that exact message, and
+mark the workflow complete. Deterministic only — no LLM planning, no dynamic tool
+selection, no conditionals or loops added by this delivery.
+
+**Status:** implemented and verified OFFLINE. No Telegram, Supabase or provider
+request was made from this workspace, and nothing was deployed. Every statement
+about behaviour below is from source and from tests that use Telegram- and
+DB-shaped doubles.
+
+---
+
+## 1. Existing implementation discovered
+
+The mandatory inspection was done before any change. The Task System is far
+more complete than a first version: the frozen two-table contract, ordered
+action chains, durable waits, conditions and questions already exist.
+
+| Capability | Where it lives | State before this delivery |
+|---|---|---|
+| Two durable concepts only (`ai_tasks`, `ai_task_occurrences`) | `supabase/migrations/20260829000001_create_ai_tasks.sql`, `backend/ai/database/task_repository.py` | Present |
+| Ordered actions in `ai_tasks.actions`, immutable per-occurrence snapshot in `ai_task_occurrences.action_snapshot` | task repository, scheduler | Present |
+| Sequential execution through the ONE `ToolExecutor` | `backend/ai/task_execution.py` (`TaskExecutionCoordinator`) | Present |
+| References to an earlier action's declared output (`{"$ref": ...}`) | `backend/ai/task_contract.py`, `backend/ai/tools/base.py` | Present (used for `save_code`, `answer`, web search) |
+| Durable ABSOLUTE wait (`not_before`) parking the occurrence on `retry_pending` + `retry_at` | `task_contract.resolve_action_waits`, `task_execution._park_at_wait` | Present |
+| Per-action run records in bounded `result_metadata` / `error_metadata` | `task_contract.build_action_run`, `_persist_runs` | Present |
+| Resume at the action that did not succeed | `_execute_chain` skip rule | Present |
+| Occurrence uniqueness, owner scoping, CAS transitions, 3 attempts | repository, scheduler | Present |
+| Single scheduler + `RuntimeSupervisor` lifecycle | `backend/ai/task_scheduler.py`, `backend/runtime/supervisor.py` | Present, untouched |
+| Deterministic creation UI (Taskloom wizard) | `backend/ai/task_wizard.py`, `backend/bot/handlers/taskloom.py` | Present, single-action |
+| Restart uncertainty | `task_scheduler.recover` → `restart_side_effect_uncertain` | Present |
+
+**Conclusion:** rebuilding the chain engine would have duplicated working
+architecture. The smallest correct implementation was to close three concrete
+gaps the requested workflow exposed.
+
+---
+
+## 2. Root causes / what was actually missing
+
+### 2.1 The send action did not expose the message it sent
+
+`SendMessageTool.execute` called `telegram.send_message(...)` and **discarded the
+returned serialized message**. Its result data was `{"text": ..., "chat_id": ...}`
+and it declared no chainable output fields. `TelegramAPI.send_message` already
+returns `serialize_message(msg)`, which contains the real `id` and `chat_id`.
+
+Therefore a later `delete_message_by_id` action could not reference the sent
+message. The requested workflow was impossible without searching chat history —
+which the brief forbids and which this delivery did not add.
+
+### 2.2 A relative “wait 2 minutes” was impossible for a recurring task
+
+The only wait form was `not_before`: an absolute ISO instant that creation
+resolves against “now” and stores in the task definition. For a daily task, that
+instant is in the past on every run after the first, so the wait silently stops
+waiting. The example workflow is inherently relative.
+
+### 2.3 An ambiguous Telegram send could be retried
+
+Three paths could repeat a non-idempotent side effect:
+
+1. `SendMessageTool` caught `TelegramTimeoutError` and returned an ordinary
+   failure. `classify_failure` treats every timeout as retryable, so the
+   occurrence retried — up to three sends.
+2. `_execute_chain` persisted an action as `running` before executing it. A
+   retry over a `running` record executed the action again, including a send
+   that may already have been delivered.
+3. A lost per-action progress write (`_persist_runs`) was logged and ignored;
+   the chain continued on an unrecorded external effect.
+
+The occurrence-level `restart_side_effect_uncertain` contract covered only a
+process restart while a row was `running`. It did not cover these in-process
+retries.
+
+---
+
+## 3. Architectural decisions
+
+1. **Exact identity, minimal data.** `SendMessageTool` records only
+   `message_id` and `chat_id` and declares exactly those as
+   `consumable_output_fields`. No Telethon `Message`, text, entities or media is
+   persisted. A send whose id is unavailable succeeds but produces no
+   `message_id`; a later reference then fails closed — it is never guessed.
+2. **A relative wait resolved once.** Any action may carry
+   `not_before_seconds` (1–86400) instead of `not_before`. Creation validates
+   the bound. Execution resolves it to an absolute instant **once**, writes it
+   on that action's run record as `wait_until`, and parks the occurrence on the
+   existing `retry_pending` + `retry_at` pair. A restart reads the persisted
+   instant and serves the remainder of the SAME wait. No new status, table,
+   scheduler or blocking sleep.
+3. **Explicit uncertainty at the action level.** A new run status,
+   `uncertain`, means “the side effect may have happened; the result is not
+   durable”. It is never a success and never a safe retry. A tool declares
+   `non_idempotent = True` (send, ask-owner). The occurrence then fails as
+   `action_side_effect_uncertain` with no retry:
+   - Telegram timeout inside the tool (the tool returns `uncertain: true`);
+   - the executor's own deadline cancelling a non-idempotent tool (`error=timeout`);
+   - a `running` non-idempotent action found at the start of a retry;
+   - a `succeeded` non-idempotent action whose progress write was lost.
+4. **Proven failures keep the existing path.** A Telegram API refusal that
+   proves nothing was sent (e.g. a validation/flood error raised before
+   delivery) stays an ordinary terminal failure. The ordinary retry contract is
+   unchanged for idempotent actions; a test proves a transient READ_ONLY action
+   still reaches `retry_pending`.
+5. **One closed creation workflow, no new surface.** The existing Taskloom
+   wizard gains one field: “Delete after N minutes” for a static message task.
+   It builds exactly two registered actions:
+   `send_message` then `delete_message_by_id` with
+   `{"$ref": {"action": 1, "field": "message_id"}}` and
+   `not_before_seconds`. No arbitrary tool names, no free-form action payload,
+   no natural-language parsing, no AI planning.
+6. **No competing authority.** The scheduler, `RuntimeSupervisor`, claim CAS,
+   `ToolExecutor`, notifications and recovery are untouched. All actions
+   continue to run through `ToolExecutor.execute_calls`; `task_execution.py`
+   never calls `tool.execute()`.
+7. **The delete targets exactly one id.** `delete_message_by_id` receives the
+   resolved integer, fetches that one message, verifies it is outgoing, and
+   deletes only that id. It never searches history and never expands to a range.
+   The chat is the trusted task destination injected by the coordinator — the
+   same chat the send used.
+
+---
+
+## 4. Files changed
+
+| File | Change | Why |
+|---|---|---|
+| `backend/ai/tools/message.py` | Returns `{"message_id", "chat_id"}`; declares `consumable_output_fields`; `non_idempotent = True`; a timeout is reported as `uncertain: true`; a missing id is never invented | The core hand-off and duplicate-send guard |
+| `backend/ai/tools/question.py` | `non_idempotent = True` | A retried question is a second Telegram message |
+| `backend/ai/tools/base.py` | Documents the optional `non_idempotent` property and adds `declared_non_idempotent()` | One shared declaration read by creation/execution |
+| `backend/ai/task_contract.py` | Adds `not_before_seconds` (+ `resolve_relative_waits`, 1–86400 bound, mutual exclusion with `not_before`); adds the `uncertain` run status; adds the bounded `wait_until` field on a run record | Durable relative wait and explicit uncertainty, no schema change |
+| `backend/ai/task_execution.py` | Resolves and persists a relative boundary once; refuses to replay a `running`/`uncertain` non-idempotent action; stops on a lost progress write for such an action; reports `action_side_effect_uncertain` on timeout/exception | Closes the three duplicate-send paths |
+| `backend/ai/task_candidate.py` | Preserves `not_before_seconds` at the untrusted-candidate boundary and bounds it | The wizard/AI candidate must not silently drop a wait |
+| `backend/ai/task_creation.py` | Accepts the relative wait through the same creation validator | Creation re-proves the same contract as execution |
+| `backend/ai/task_wizard.py` | `delete_after_minutes` draft field; builds the closed two-action workflow; review row; edit-mode round-trip/refusal | User-facing deterministic creation |
+| `backend/bot/handlers/taskloom.py` | “Delete after…” input, prompt, display and clear row | Same, in the existing Glass wizard |
+| `AGENTS.md` | §9 records the relative wait and the uncertain-side-effect rule | The source-of-truth document must not drift from the code |
+| `tests/test_task_workflow_chain.py` | **New, 16 tests** | The focused contract below |
+| `tests/test_task_send_execution.py` | Replaced the test that expected a timed-out send to retry, with the uncertain contract + a proven-failure test | The old expectation encoded the duplicate-message bug |
+| `tests/test_task_trigger_events.py` | Replaced the send-timeout retry test with the uncertain contract; added an idempotent-action retry test | Preserve the retry assertion without retrying a send |
+
+No other working-tree change was made. `backend/ai/task_scheduler.py`,
+`backend/runtime/supervisor.py`, the repository and every migration are
+untouched.
+
+---
+
+## 5. Implemented workflow capabilities
+
+The example now exists as a durable, recurring-safe workflow:
+
+```
+action 1  send_message            {text}
+          → result {message_id: 501, chat_id: -100…} recorded as SUCCEEDED
+action 2  delete_message_by_id     {message_id: {"$ref": {"action": 1,
+                                                           "field": "message_id"}}}
+          not_before_seconds: 120
+          → chain parks (retry_pending + retry_at) with wait_until persisted
+          → wake at/after retry_at: delete exactly message 501
+          → occurrence SUCCEEDED
+```
+
+- Actions run strictly in declared order; a failure stops the chain.
+- References are validated at creation and re-proved before execution against
+  the target tool's declared fields; self/future/missing targets fail closed.
+- Progress is written after every completed action of a multi-action chain.
+- A restart resumes at the first action that is not durably `succeeded`; the
+  parked wait is excluded from recovery and keeps its original instant.
+- Bounds unchanged: at most 5 actions, 32 KiB action payload, 3 output fields
+  with 128-char text, 6 KiB run record, 1–86400 s relative wait, 3 attempts.
+- Owner isolation, occurrence-key uniqueness, versioning and CAS are unchanged.
+
+---
+
+## 6. Tests and exact results
+
+New `tests/test_task_workflow_chain.py` — **16 passed**, covering:
+
+1. send records only `message_id` + `chat_id` (no Telethon object/text);
+2. send without an id invents nothing;
+3. send → wait → delete uses the EXACT id, and the send runs once;
+4. a restart serves the remainder of the SAME wait (early wake re-parks at the
+   original instant, late wake deletes);
+5. a completed action is not replayed on a retry;
+6. an unregistered action, a forward reference and an undeclared field are
+   rejected at creation;
+7. action-count, wait-range, dual-wait and payload bounds;
+8. owner isolation and occurrence uniqueness;
+9. a lost result write for a send stops the chain and never resends;
+10. a send timeout is `uncertain`, terminal, attempt 1, unclaimable;
+11. an interrupted `running` non-idempotent action is not replayed;
+12. `task_execution.py` contains no direct `tool.execute(...)` call;
+13. the wizard builds the exact two-action workflow, survives the untrusted
+    candidate boundary, and round-trips through edit prefill;
+14. editing an unrepresentable chain is refused, never shortened;
+15. out-of-range delete delays are refused.
+
+Existing suites:
+
+| Check | Result |
+|---|---|
+| 17 task suites (chains, waits, delete, answers, questions, conditions, recovery, repository, scheduler, creation, candidate, wizard, Taskloom UI/editor/input, reliability, execution) | **518 passed, 1 failed** — the pre-existing `test_recovered_interrupted_occurrence_is_picked_up_by_run_once` |
+| `tests/test_task_trigger_events.py` + `test_task_send_execution.py` + the new file | **63 passed** |
+| Full suite | **8,291 passed, 27 skipped, 6 failed** in 203.33 s |
+| `python -m compileall -q backend` | exit 0 |
+| `git diff --check` | clean (exit 0) |
+
+The six full-suite failures are the same six the repository already had before
+this task, all unrelated (migration-count documentation, a hard-coded month, a
+monotonic-clock assumption, a private-message count, and the same scheduler
+recovery test above).
+
+---
+
+## 7. Database changes
+
+**None.** No migration, no schema change, no SQL to apply. The wait uses the
+existing `retry_pending` + `retry_at` pair; progress and uncertainty use the
+existing bounded `result_metadata` / `error_metadata`; `ai_tasks.actions` and
+`action_snapshot` keep the ordered definitions. `DATABASE_ARCHITECTURE.md` is
+unchanged.
+
+---
+
+## 8. Recovery and remaining limits
+
+- A crash after the send and before ANY progress write leaves the occurrence
+  `running`. Recovery marks it `restart_side_effect_uncertain` and never
+  resumes it: the delete does not happen. This is the existing honest choice —
+  resuming would risk a second send.
+- A Telegram timeout, an executor deadline, or a lost progress write always
+  stops the workflow as `action_side_effect_uncertain`. If the terminal write
+  itself cannot reach the database, the row stays `running` and the same
+  restart contract resolves it later. In neither case is the send repeated.
+- The relative wait is measured from the occurrence's execution reference, not
+  from the exact instant the send completed. A slow send shortens the visible
+  delay by its own duration; it never lengthens it.
+- A proven-but-ambiguous transport error that is NOT reported as a timeout
+  (for example a raw connection reset inside the tool) remains an ordinary
+  terminal failure: it cannot duplicate the message, but the workflow does not
+  retry it either.
+- The wizard expresses exactly one closed workflow (static message → delayed
+  delete). Arbitrary multi-action chains still use the existing candidate/AI
+  creation path, which was not changed.
+- No new scheduler, executor, loop or Telegram update path was added. The
+  single `RuntimeSupervisor` lifecycle and the single `TaskScheduler` remain
+  the only authorities.
+
+---
+
+## 9. What was NOT live-tested
+
+- No real Telegram send/delete was performed. The exact-id round-trip is proven
+  against the `TelegramAPI` contract (`serialize_message` returns `id`) with a
+  Telethon-shaped double; the real network path was not exercised.
+- No Supabase call, no restart of a deployed process, no Render deployment.
+- No live cron/wake was observed firing a parked wait. The scheduler claim and
+  the `retry_at` eligibility are source-verified and covered by unit tests.
+- Live verification of the wizard panel in Telegram was not possible here; the
+  panel rendering and input handler are covered by the existing Taskloom tests
+  plus the new builder tests, but the real button flow was not clicked.
+
+---
+
+# Prior deliveries (preserved verbatim)
+
 # Implementation Report — Remaining bandwidth attribution and suppressed-work cleanup
 
 **Scope of this report:** the investigation requested after `7f8aa65` was deployed

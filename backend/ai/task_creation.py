@@ -512,10 +512,11 @@ class TaskCreationService:
                 _creation_trace("action_ineligible", reason=question_error)
                 raise _invalid(question_error)
             # Per-action wait boundaries are part of the durable definition:
-            # each one is resolved against the task's own timezone and stored
-            # as an absolute instant, so the persisted chain never depends on
-            # the timezone again and the execution boundary re-proves exactly
-            # what was stored.
+            # an absolute one is resolved against the task's own timezone and
+            # stored as an absolute instant, so the persisted chain never
+            # depends on the timezone again; a relative one is bounded here and
+            # resolved once by the execution boundary. Either way the
+            # execution boundary re-proves exactly what was stored.
             _, normalized_actions, wait_error = resolve_action_waits(
                 actions,
                 timezone_name=candidate.get("timezone"),

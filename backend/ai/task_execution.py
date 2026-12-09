@@ -6,7 +6,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import re
@@ -43,12 +43,16 @@ from backend.ai.task_contract import (
     resolve_action_arguments,
     resolve_action_waits,
     resolve_conditions,
+    resolve_relative_waits,
     selected_branch_from_runs,
     validate_prepared_action,
     validate_question_text,
     question_chain_error,
 )
-from backend.ai.tools.base import declared_consumable_output_fields
+from backend.ai.tools.base import (
+    declared_consumable_output_fields,
+    declared_non_idempotent,
+)
 from backend.ai.tools.context import ToolContext
 from backend.ai.tools.executor import ToolExecutionResult, ToolExecutor
 from backend.ai.tools.registry import ToolRegistry
@@ -467,6 +471,11 @@ class _ChainOutcome:
     #: Actions of the branch the chain's condition did NOT select: recorded
     #: ``skipped``, never executed, while the selected branch runs.
     not_selected: int = 0
+    #: Set when the outcome of a real side effect is unknown (a lost progress
+    #: write, or an ambiguous Telegram timeout). The occurrence stops here and
+    #: is reported as uncertain — it is never retried, so a message cannot be
+    #: sent twice.
+    uncertain_at: int | None = None
     #: Set when the chain reached the ONE question action: the question was
     #: SENT (tool result carries the correlation ids), the walk stops there
     #: (the action stays ``pending``) and the occurrence parks on
@@ -482,6 +491,14 @@ class _ChainOutcome:
 def _ordered_runs(state: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
     """The recorded runs in action order (positions are validated 1-based)."""
     return [state[position] for position in sorted(state)]
+
+
+def _succeeded_count(state: dict[int, dict[str, Any]]) -> int:
+    """How many actions of this attempt are durably succeeded."""
+    return sum(
+        1 for run in state.values()
+        if isinstance(run, dict) and run.get("status") == "succeeded"
+    )
 
 
 def _recorded_runs(occurrence: OccurrenceRecord) -> tuple[list[dict[str, Any]], str]:
@@ -516,6 +533,24 @@ def _run_record_mismatch(
                 "different tool than the occurrence's action"
             )
     return ""
+
+
+def _parse_wait_instant(value: Any) -> datetime | None:
+    """The absolute instant a stored relative wait already resolved to.
+
+    Returns None for anything malformed so the caller can recompute honestly
+    instead of trusting an unreadable value. A naive stored instant is UTC,
+    exactly like every other stored boundary.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 def _bounded_metadata(value: dict[str, Any]) -> dict[str, Any]:
@@ -787,6 +822,18 @@ class TaskExecutionCoordinator:
             return await self._fail(
                 occurrence, f"invalid_wait_boundary: {wait_error}", 0, 0
             )
+        # A RELATIVE wait (seconds) is re-proved with the same bound creation
+        # enforced. Its absolute instant does not exist until the chain reaches
+        # the action, so it is resolved once there and persisted with the park.
+        relative_waits, relative_error = resolve_relative_waits(actions)
+        if relative_error:
+            occurrence_trace(
+                "validation_result", check="relative_wait", outcome="failed",
+                category="invalid_wait_boundary",
+            )
+            return await self._fail(
+                occurrence, f"invalid_wait_boundary: {relative_error}", 0, 0
+            )
 
         # The bounded question contract, re-proved with the SAME rule creation
         # enforced: bounded question arguments, no question inside a
@@ -901,7 +948,7 @@ class TaskExecutionCoordinator:
             outcome = await asyncio.wait_for(
                 self._execute_chain(
                     occurrence, calls, execution_calls, state, execution_context,
-                    waits, reference, layout,
+                    waits, reference, relative_waits, layout,
                 ),
                 timeout=execution_timeout,
             )
@@ -912,6 +959,13 @@ class TaskExecutionCoordinator:
                 "execution_timeout", timeout_s=execution_timeout,
                 category="execution_timeout",
             )
+            unknown = self._unknown_side_effect_position(state, calls)
+            if unknown is not None:
+                return await self._fail(
+                    occurrence, "action_side_effect_uncertain",
+                    _succeeded_count(state), len(calls),
+                    runs=_ordered_runs(state),
+                )
             return await self.handle_failure(
                 occurrence, exc, action_count=len(calls),
                 runs=_ordered_runs(state) or None,
@@ -921,6 +975,13 @@ class TaskExecutionCoordinator:
                 "execution_failed", exception=type(exc).__name__,
                 category="execution_exception",
             )
+            unknown = self._unknown_side_effect_position(state, calls)
+            if unknown is not None:
+                return await self._fail(
+                    occurrence, "action_side_effect_uncertain",
+                    _succeeded_count(state), len(calls),
+                    runs=_ordered_runs(state),
+                )
             return await self.handle_failure(
                 occurrence, exc, action_count=len(calls),
                 runs=_ordered_runs(state) or None,
@@ -930,6 +991,17 @@ class TaskExecutionCoordinator:
             return await self._park_at_wait(occurrence, outcome, calls, started)
         if outcome.asked_at is not None:
             return await self._park_at_question(occurrence, outcome, calls, started)
+        if outcome.uncertain_at is not None:
+            # The side effect may have happened and its result is not durable.
+            # Terminal and explicitly uncertain: never retried.
+            occurrence_trace(
+                "terminal_outcome", outcome="uncertain",
+                action=outcome.uncertain_at,
+            )
+            return await self._fail(
+                occurrence, "action_side_effect_uncertain",
+                outcome.succeeded, len(calls), runs=outcome.runs,
+            )
 
         successful = outcome.succeeded
         duration_ms = round((time.perf_counter() - started) * 1000, 1)
@@ -968,6 +1040,31 @@ class TaskExecutionCoordinator:
         await self._deliver_result(task, outcome.results, execution_context, occurrence.occurrence_key)
         return TaskExecutionResult(True, "succeeded", len(calls), successful, metadata=metadata)
 
+    def _unknown_side_effect_position(
+        self, state: dict[int, dict[str, Any]], calls: list[dict[str, Any]]
+    ) -> int | None:
+        """The position whose side effect may have happened but is unrecorded.
+
+        An ``uncertain`` record always qualifies. A ``running`` record
+        qualifies only when its tool declares itself non-idempotent: for any
+        other action a retry is safe and stays allowed. This is the guard that
+        keeps an interrupted send from being repeated after a timeout or a
+        crash.
+        """
+        for position, run in sorted(state.items()):
+            if not isinstance(run, dict):
+                continue
+            if run.get("status") == "uncertain":
+                return position
+            if run.get("status") != "running":
+                continue
+            if position < 1 or position > len(calls):
+                return position
+            tool = self.executor._registry.get(calls[position - 1]["name"])
+            if tool is not None and declared_non_idempotent(tool):
+                return position
+        return None
+
     @staticmethod
     def _answered_question_position(
         state: dict[int, dict[str, Any]]
@@ -998,6 +1095,7 @@ class TaskExecutionCoordinator:
         execution_context: ToolContext,
         waits: list[datetime | None],
         reference: datetime,
+        relative_waits: list[int | None] | None = None,
         layout: BranchLayout | None = None,
     ) -> _ChainOutcome:
         """Run ONE occurrence's ordered actions as a durable chain.
@@ -1035,6 +1133,7 @@ class TaskExecutionCoordinator:
         paused_until: datetime | None = None
         asked_at: int | None = None
         question_record: dict[str, Any] | None = None
+        uncertain_at: int | None = None
         if layout is not None and any(
             run.get("status") == BRANCH_SKIPPED_STATUS for run in state.values()
         ):
@@ -1096,6 +1195,26 @@ class TaskExecutionCoordinator:
                     outcome="branch_not_selected",
                 )
                 continue
+            if recorded is not None and recorded["status"] == "uncertain":
+                # A previous attempt proved the side effect MAY have happened
+                # but could not record the result. It is never repeated.
+                failed_position, failure = position, "action_side_effect_uncertain"
+                uncertain_at = position
+                break
+            if recorded is not None and recorded["status"] == "running":
+                # The previous attempt entered this action and stopped before
+                # recording an outcome. For an action that could duplicate a
+                # real side effect, that is unknown — never retried blindly.
+                tool = registry.get(name)
+                if tool is not None and declared_non_idempotent(tool):
+                    state[position] = build_action_run(
+                        position, name, "uncertain",
+                        error="action_outcome_unknown",
+                        wait_until=recorded.get("wait_until"),
+                    )
+                    failed_position, failure = position, "action_side_effect_uncertain"
+                    uncertain_at = position
+                    break
             if layout is not None and position == layout.condition_position:
                 # The ONE conditional decision of this occurrence: its source is
                 # an EARLIER action's recorded result, it is never a tool call of
@@ -1152,6 +1271,26 @@ class TaskExecutionCoordinator:
                     )
                     continue
             boundary = waits[position - 1] if position - 1 < len(waits) else None
+            seconds = (
+                relative_waits[position - 1]
+                if relative_waits is not None and position - 1 < len(relative_waits)
+                else None
+            )
+            if boundary is None and seconds is not None:
+                # Resolve a RELATIVE wait EXACTLY once: the absolute instant is
+                # taken from this occurrence's own durable record when a
+                # previous attempt already resolved it, so a restart resumes
+                # the remainder of the SAME wait instead of waiting again.
+                recorded_wait = recorded.get("wait_until") if isinstance(recorded, dict) else None
+                persisted = _parse_wait_instant(recorded_wait)
+                boundary = persisted or (reference + timedelta(seconds=seconds))
+                wait_text = boundary.isoformat()
+                if not isinstance(recorded, dict) or recorded.get("wait_until") != wait_text:
+                    state[position] = build_action_run(
+                        position, name, "pending", wait_until=wait_text
+                    )
+                    if len(calls) > 1:
+                        await self._persist_runs(occurrence, state)
             if boundary is not None and reference < boundary:
                 paused_at, paused_until = position, boundary
                 occurrence_trace(
@@ -1250,7 +1389,10 @@ class TaskExecutionCoordinator:
                 state[position] = build_action_run(position, name, "failed", error=reason)
                 failed_position, failure = position, reason
                 break
-            state[position] = build_action_run(position, name, "running")
+            state[position] = build_action_run(
+                position, name, "running",
+                wait_until=boundary.isoformat() if boundary is not None else None,
+            )
             # A single-action chain has no prior side effect to fence: its
             # terminal write carries the complete run record, and the durable
             # claim already says "running". Writing the per-action record here
@@ -1274,9 +1416,41 @@ class TaskExecutionCoordinator:
                 error_category="tool_failure" if not result.success else "-",
             )
             if not result.success:
+                tool = registry.get(name)
+                executor_timeout = (
+                    str(result.error or "").strip().lower() == "timeout"
+                    or "timed out" in str(result.message or "").lower()
+                )
+                if (
+                    executor_timeout
+                    and tool is not None
+                    and declared_non_idempotent(tool)
+                ):
+                    # The executor's own deadline cancelled a send. Whether the
+                    # message left the process is unknown — never retry it.
+                    state[position] = build_action_run(
+                        position, name, "uncertain",
+                        error="tool_delivery_unknown",
+                        wait_until=boundary.isoformat() if boundary is not None else None,
+                    )
+                    failed_position, failure = position, "action_side_effect_uncertain"
+                    uncertain_at = position
+                    break
+                if isinstance(result.data, dict) and result.data.get("uncertain"):
+                    # The tool could not prove whether its Telegram side effect
+                    # happened (e.g. a send timeout). Never retry it blindly.
+                    state[position] = build_action_run(
+                        position, name, "uncertain",
+                        error="tool_delivery_unknown",
+                        wait_until=boundary.isoformat() if boundary is not None else None,
+                    )
+                    failed_position, failure = position, "action_side_effect_uncertain"
+                    uncertain_at = position
+                    break
                 failure = self._action_failure(result)
                 state[position] = build_action_run(
-                    position, name, "failed", error=str(failure)
+                    position, name, "failed", error=str(failure),
+                    wait_until=boundary.isoformat() if boundary is not None else None,
                 )
                 failed_position = position
                 break
@@ -1287,9 +1461,21 @@ class TaskExecutionCoordinator:
                     result.data,
                     declared_consumable_output_fields(tool) if tool is not None else (),
                 ),
+                wait_until=boundary.isoformat() if boundary is not None else None,
             )
             if len(calls) > 1:
-                await self._persist_runs(occurrence, state)
+                persisted = await self._persist_runs(occurrence, state)
+                if not persisted and tool is not None and declared_non_idempotent(tool):
+                    # The side effect happened, but its result is not durable.
+                    # Stop here: a retry could send the message a second time.
+                    state[position] = build_action_run(
+                        position, name, "uncertain",
+                        error="action_result_persist_failed",
+                        wait_until=boundary.isoformat() if boundary is not None else None,
+                    )
+                    failed_position, failure = position, "action_side_effect_uncertain"
+                    uncertain_at = position
+                    break
         # Actions the chain never reached are recorded explicitly pending, so
         # the occurrence always carries the full per-action state — except the
         # branch the condition did NOT select, which is recorded ``skipped`` at
@@ -1338,6 +1524,7 @@ class TaskExecutionCoordinator:
             not_selected=not_selected,
             asked_at=asked_at,
             question_record=question_record,
+            uncertain_at=uncertain_at,
         )
 
     async def _park_at_wait(
@@ -1546,14 +1733,14 @@ class TaskExecutionCoordinator:
 
     async def _persist_runs(
         self, occurrence: OccurrenceRecord, state: dict[int, dict[str, Any]]
-    ) -> None:
+    ) -> bool:
         """Persist the bounded per-action record while the chain runs.
 
         Written on the occurrence's OWN bounded metadata (no schema change) so
         a restart or retry can never replay a side effect the record already
-        accounts for. A failed audit write is logged and never invents
-        success; the next action's write — or the terminal transition, which
-        always carries the complete record — retries it.
+        accounts for. Returns whether the write was durable: a lost write is
+        logged, never reported as success, and a caller whose action is
+        non-idempotent stops instead of continuing on an unrecorded effect.
         """
         try:
             updated = await self.repository.transition_occurrence(
@@ -1569,12 +1756,14 @@ class TaskExecutionCoordinator:
                 "TASK_ACTION_RECORD_PERSIST_FAILED task_id=%s occurrence_key=%s exception=%s",
                 occurrence.task_id, occurrence.occurrence_key, type(exc).__name__,
             )
-            return
+            return False
         if updated is None:
             logger.warning(
                 "TASK_ACTION_RECORD_PERSIST_SKIPPED task_id=%s occurrence_key=%s status=%s",
                 occurrence.task_id, occurrence.occurrence_key, occurrence.status,
             )
+            return False
+        return True
 
     async def prepare_ahead(self, occurrence: OccurrenceRecord) -> list[dict[str, Any]] | None:
         """Prepare AI arguments BEFORE the occurrence is due (no side effects).

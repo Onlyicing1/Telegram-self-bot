@@ -53,6 +53,11 @@ MAX_SOURCE_CHARS = 64
 MAX_LABEL_CHARS = 256
 MAX_INTERVAL_MINUTES = 7 * 24 * 60
 MAX_LENGTH_VALUE = 1000
+#: The bounded post-send delete delay this wizard can express (one day, the
+#: same cap the relative wait contract enforces).
+MAX_DELETE_AFTER_MINUTES = 24 * 60
+#: The ONE registered single-message delete action a wizard workflow may use.
+DELETE_MESSAGE_ACTION = "delete_message_by_id"
 
 STEP_ACTION = "action"
 STEP_CONTENT = "content"
@@ -172,6 +177,10 @@ class TaskDraft:
     # Display-font key for a static message action (the canonical
     # ``backend.helper.font_style`` allow-list; no second Unicode system).
     font: str = "default"
+    # Minutes to wait after a static message is sent before deleting THAT
+    # exact message. 0 = keep it. This is the ONE deterministic two-step
+    # workflow the wizard offers; it uses only registered actions.
+    delete_after_minutes: int = 0
     # Non-zero when this draft is EDITING an existing task: the same draft
     # contract and the same CAS update path, never a second task definition.
     editing_task_id: int = 0
@@ -242,6 +251,22 @@ def parse_max_length(text: str) -> int | None:
         raise TaskWizardError("enter the maximum length as a whole number") from exc
     if not 1 <= value <= MAX_LENGTH_VALUE:
         raise TaskWizardError(f"the maximum length must be 1–{MAX_LENGTH_VALUE} characters")
+    return value
+
+
+def parse_delete_after(text: str) -> int:
+    """A bounded post-send delete delay in minutes (0 clears it)."""
+    raw = " ".join((text or "").split()).lower()
+    if raw in {"none", "never", "off", "clear", "-", "0"}:
+        return 0
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise TaskWizardError("enter the delete delay as a whole number of minutes") from exc
+    if not 1 <= value <= MAX_DELETE_AFTER_MINUTES:
+        raise TaskWizardError(
+            f"the delete delay must be 1–{MAX_DELETE_AFTER_MINUTES} minutes, or 0 to keep the message"
+        )
     return value
 
 
@@ -420,12 +445,35 @@ def build_candidate(
         font = normalize_font_key(draft.font)
         if font != DEFAULT_FONT_KEY:
             arguments["font"] = font
+    actions = [{"name": definition.tool, "arguments": arguments}]
+    delete_after = draft.delete_after_minutes
+    if delete_after:
+        if definition.key != "message" or mode != STATIC_MODE:
+            raise TaskWizardError(
+                "deleting the sent message requires a static message task"
+            )
+        if not isinstance(delete_after, int) or not 1 <= delete_after <= MAX_DELETE_AFTER_MINUTES:
+            raise TaskWizardError(
+                f"the delete delay must be 1–{MAX_DELETE_AFTER_MINUTES} minutes"
+            )
+        # The EXACT id the send produced: a bounded reference to action 1's
+        # declared message_id. The wait is RELATIVE, so every recurrence of a
+        # scheduled task waits its own delay. No chat history is searched.
+        actions.append(
+            {
+                "name": DELETE_MESSAGE_ACTION,
+                "arguments": {
+                    "message_id": {"$ref": {"action": 1, "field": "message_id"}}
+                },
+                "not_before_seconds": delete_after * 60,
+            }
+        )
     candidate: dict[str, Any] = {
         "label": _label(draft, definition),
         "schedule_type": draft.schedule_type,
         "schedule": schedule,
         "timezone": timezone,
-        "actions": [{"name": definition.tool, "arguments": arguments}],
+        "actions": actions,
         "notification_destination": (
             {"chat_id": int(chat_id)}
             if definition.key == "message" and isinstance(chat_id, int) and chat_id != 0
@@ -473,6 +521,27 @@ def draft_from_task(task: Any, *, step: str = STEP_SCHEDULE) -> TaskDraft:
     if key is None:
         raise TaskWizardError("this task's action cannot be edited here")
     definition = ACTION_DEFINITIONS[key]
+    # A chain this editor cannot FAITHFULLY reproduce is refused instead of
+    # being silently reduced to its first action (which would delete a real
+    # part of the owner's definition on save).
+    delete_after_minutes = 0
+    if len(actions) > 2:
+        raise TaskWizardError("this task's action chain cannot be edited here")
+    if len(actions) == 2:
+        follow = actions[1] if isinstance(actions[1], dict) else {}
+        follow_args = follow.get("arguments") if isinstance(follow.get("arguments"), dict) else {}
+        seconds = follow.get("not_before_seconds")
+        if (
+            key != "message"
+            or follow.get("name") != DELETE_MESSAGE_ACTION
+            or follow_args.get("message_id") != {"$ref": {"action": 1, "field": "message_id"}}
+            or isinstance(seconds, bool)
+            or not isinstance(seconds, int)
+            or seconds % 60 != 0
+            or not 1 <= seconds <= MAX_DELETE_AFTER_MINUTES * 60
+        ):
+            raise TaskWizardError("this task's action chain cannot be edited here")
+        delete_after_minutes = seconds // 60
     arguments = first.get("arguments") if isinstance(first.get("arguments"), dict) else {}
     instruction = getattr(task, "ai_instruction", None)
     if isinstance(instruction, str) and instruction.strip():
@@ -532,6 +601,7 @@ def draft_from_task(task: Any, *, step: str = STEP_SCHEDULE) -> TaskDraft:
         label=str(getattr(task, "label", "") or ""),
         text=str(arguments.get("text") or ""),
         font=normalize_font_key(arguments.get("font")) if arguments.get("font") else DEFAULT_FONT_KEY,
+        delete_after_minutes=delete_after_minutes,
         source=source,
         language=language,
         max_length=max_length,
@@ -618,6 +688,9 @@ def review_lines(
         font = candidate["actions"][0]["arguments"].get("font")
         if font:
             lines.append(("Font", f"{font_label(font)} · {font_preview(font)}"))
+        if len(candidate["actions"]) > 1:
+            seconds = int(candidate["actions"][1].get("not_before_seconds") or 0)
+            lines.append(("Delete message", f"After {seconds // 60} minutes"))
     lines.append(("Schedule", schedule_summary(candidate["schedule_type"], candidate["schedule"])))
     lines.append(("Timezone", candidate["timezone"]))
     lines.append(("First run", first_run_summary(candidate["schedule_type"], candidate["schedule"])))
