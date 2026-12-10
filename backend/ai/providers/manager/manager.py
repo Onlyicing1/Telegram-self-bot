@@ -57,6 +57,7 @@ from backend.ai.providers.manager.health import (
 )
 from backend.ai.providers.manager.metrics import ProviderMetricsRegistry
 from backend.ai.providers.registry.registry import ProviderRegistry
+from backend.ai.task_routing import RoutingPlan, plan_from_routing
 from backend.ai.task_trace import bound_text, task_trace
 from backend.runtime.operation_watchdog import guarded_await
 
@@ -153,27 +154,11 @@ class ProviderManager:
         """
         needs_tools = bool(kwargs.get("tools"))
         needs_json = bool(kwargs.get("response_format"))
-        # Dummy is never a production candidate — filter it out of the
-        # enumeration before ANY routing decision (even when a test/registry
-        # registers it or it is the active name).
-        provider_candidates = [
-            (n, p) for n, p in self._ordered_candidates(include_all=True)
-            if n != "dummy"
-        ]
-
-        # Terminal case: no real provider configured — the manager builds
-        # the honest "not configured" failure itself; Dummy is NEVER the
-        # production answer.
-        if not provider_candidates:
-            logger.warning("ProviderManager: no real provider configured")
-            return ProviderResponse(
-                text="AI is not configured. Set an API key for a supported provider to enable AI.",
-                provider_name="",
-                success=False,
-                metadata={"reason": "no_provider_configured"},
-            )
-
-        first = provider_candidates[0][0] if provider_candidates else ""
+        # A durable task may carry an immutable routing snapshot. It is a
+        # CONSTRAINT on this request, not a second router: the manager still
+        # decides eligibility, fallback, retries and cooldowns — it just never
+        # adds a provider or model the owner did not configure.
+        routing_plan = plan_from_routing(kwargs.pop("routing", None))
         matrix: list[dict[str, Any]] = []
         failures: list[str] = []
         # Retries experienced by failed candidates before the eventual
@@ -181,42 +166,105 @@ class ProviderManager:
         # recovery effort, not just the winning candidate's.
         total_retries = 0
         eligible: list[tuple[float, str, str, BaseProvider]] = []
+        first = ""
 
-        for name, provider in provider_candidates:
-            if name == "dummy":
-                continue
-            skip = self._skip_reason(name, provider, needs_tools, needs_json)
-            if skip:
-                matrix.append({"provider": name, "outcome": "skipped", "reason": skip})
-                logger.info("PROVIDER_SKIPPED provider=%s reason=%s", name, skip)
-                continue
-            score = self._score(name, provider)
-            models = self._candidate_models(provider)
-            for model in models:
-                eligible.append((score, name, model, provider))
-            logger.info(
-                "ROUTER_SCORE provider=%s models=%d score=%.3f",
-                name, len(models), score,
-            )
+        if routing_plan is None:
+            # Dummy is never a production candidate — filter it out of the
+            # enumeration before ANY routing decision (even when a test/registry
+            # registers it or it is the active name).
+            provider_candidates = [
+                (n, p) for n, p in self._ordered_candidates(include_all=True)
+                if n != "dummy"
+            ]
+
+            # Terminal case: no real provider configured — the manager builds
+            # the honest "not configured" failure itself; Dummy is NEVER the
+            # production answer.
+            if not provider_candidates:
+                logger.warning("ProviderManager: no real provider configured")
+                return ProviderResponse(
+                    text="AI is not configured. Set an API key for a supported provider to enable AI.",
+                    provider_name="",
+                    success=False,
+                    metadata={"reason": "no_provider_configured"},
+                )
+
+            first = provider_candidates[0][0] if provider_candidates else ""
+            for name, provider in provider_candidates:
+                if name == "dummy":
+                    continue
+                skip = self._skip_reason(name, provider, needs_tools, needs_json)
+                if skip:
+                    matrix.append({"provider": name, "outcome": "skipped", "reason": skip})
+                    logger.info("PROVIDER_SKIPPED provider=%s reason=%s", name, skip)
+                    continue
+                score = self._score(name, provider)
+                models = self._candidate_models(provider)
+                for model in models:
+                    eligible.append((score, name, model, provider))
+                logger.info(
+                    "ROUTER_SCORE provider=%s models=%d score=%.3f",
+                    name, len(models), score,
+                )
+        else:
+            # Manual route: exactly the configured primary pair, then the
+            # configured fallback pairs (if fallback is enabled). No other
+            # registered provider is a candidate, and no discovery-fed model
+            # is invented. The owner's order is kept.
+            for name, model in routing_plan.attempts():
+                provider = self._registry.get(name)
+                resolved = model or (
+                    self._effective_model(provider) if provider is not None else ""
+                )
+                if provider is None:
+                    matrix.append({
+                        "provider": name, "model": resolved or "-",
+                        "outcome": "skipped", "reason": "not_registered",
+                    })
+                    logger.info(
+                        "PROVIDER_SKIPPED provider=%s model=%s reason=not_registered",
+                        name, resolved or "-",
+                    )
+                    continue
+                skip = self._skip_reason(name, provider, needs_tools, needs_json)
+                if skip:
+                    matrix.append({
+                        "provider": name, "model": resolved or "-",
+                        "outcome": "skipped", "reason": skip,
+                    })
+                    logger.info(
+                        "PROVIDER_SKIPPED provider=%s model=%s reason=%s",
+                        name, resolved or "-", skip,
+                    )
+                    continue
+                score = self._score(name, provider)
+                eligible.append((score, name, resolved, provider))
+                logger.info(
+                    "ROUTER_SCORE provider=%s model=%s score=%.3f routed=task_routing",
+                    name, resolved or "-", score,
+                )
+            first = eligible[0][1] if eligible else ""
 
         # The active provider is the user's explicit choice — keep it first
         # when eligible; the rest are ordered by score (capability ×
-        # reliability × availability × latency). When JSON output is
+        # reliability × availability × latency). A task route keeps its own
+        # explicit order and is never re-scored. When JSON output is
         # required, providers that DO declare the capability sort before
         # ones that do not (within each group the previous order holds).
-        eligible.sort(
-            key=lambda item: (
-                # Capability-aware routing: when JSON output is required,
-                # providers that DECLARE the capability outrank ones that
-                # do not (a structured task must not be served first by a
-                # provider known to lack the contract). Within each group
-                # the previous order holds: active provider first, then
-                # by score.
-                bool(needs_json and not self._supports_json_output(item[3])),
-                item[1] != first,
-                -item[0],
+        if routing_plan is None:
+            eligible.sort(
+                key=lambda item: (
+                    # Capability-aware routing: when JSON output is required,
+                    # providers that DECLARE the capability outrank ones that
+                    # do not (a structured task must not be served first by a
+                    # provider known to lack the contract). Within each group
+                    # the previous order holds: active provider first, then
+                    # by score.
+                    bool(needs_json and not self._supports_json_output(item[3])),
+                    item[1] != first,
+                    -item[0],
+                )
             )
-        )
 
         total = len(eligible)
         # An ambiguous 429 may spend ONE sibling probe per provider for THIS
@@ -385,6 +433,8 @@ class ProviderManager:
                 if total_retries:
                     meta["ai_retry_count"] = int(meta.get("ai_retry_count", 0) or 0) + total_retries
                 meta["provider_matrix"] = matrix
+                if routing_plan is not None:
+                    meta["task_routing"] = routing_plan.as_metadata()
                 return replace(response, metadata=meta)
             total_retries += int((response.metadata or {}).get("ai_retry_count", 0) or 0)
             failed_category = self._failure_type(response)
@@ -417,8 +467,14 @@ class ProviderManager:
                 reason=bound_text(response.text, 160), attempt=idx + 1, pool_size=total,
             )
 
+        if routing_plan is not None and not eligible:
+            failures.append(
+                "task routing has no eligible candidate "
+                f"(provider={routing_plan.provider})"
+            )
         return await self._fallback(
-            messages, failures=failures, matrix=matrix, retries=total_retries, **kwargs
+            messages, failures=failures, matrix=matrix, retries=total_retries,
+            routing_plan=routing_plan, **kwargs
         )
 
     def vision(self, messages: list[dict[str, Any]], images: list[bytes], **kwargs: Any) -> ProviderResponse:
@@ -1375,6 +1431,7 @@ class ProviderManager:
         failures: list[str] | None = None,
         matrix: list[dict[str, Any]] | None = None,
         retries: int = 0,
+        routing_plan: RoutingPlan | None = None,
         **kwargs: Any,
     ) -> ProviderResponse:
         """Terminal exhaustion — honest failure built by the manager.
@@ -1398,19 +1455,30 @@ class ProviderManager:
             "provider_fallback_exhausted", providers_tried=len(errors),
             final_category="all_providers_failed", final_error=bound_text(detail, 240),
         )
+        metadata: dict[str, Any] = {
+            "fallback": True,
+            "emergency": True,
+            "fallback_exhausted": True,
+            "errors": errors,
+            "provider_matrix": list(matrix or []),
+            "fallback_chain_tried": (
+                [name for name, _ in routing_plan.attempts()]
+                if routing_plan is not None
+                else list(self._fallback_chain)
+            ),
+            "ai_retry_count": int(retries or 0),
+        }
+        if routing_plan is not None:
+            metadata["task_routing"] = routing_plan.as_metadata()
         return ProviderResponse(
-            text=f"All AI providers failed. Last error: {detail}",
+            text=(
+                f"Task routing exhausted. Last error: {detail}"
+                if routing_plan is not None
+                else f"All AI providers failed. Last error: {detail}"
+            ),
             provider_name="",
             success=False,
-            metadata={
-                "fallback": True,
-                "emergency": True,
-                "fallback_exhausted": True,
-                "errors": errors,
-                "provider_matrix": list(matrix or []),
-                "fallback_chain_tried": list(self._fallback_chain),
-                "ai_retry_count": int(retries or 0),
-            },
+            metadata=metadata,
         )
 
     def _fallback_vision(self, messages: list[dict[str, Any]], images: list[bytes], **kwargs: Any) -> ProviderResponse:

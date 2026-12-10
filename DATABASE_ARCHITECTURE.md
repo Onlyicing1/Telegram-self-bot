@@ -78,7 +78,7 @@ embedded in the schema snapshot. There is
 no "step 0", no second block to paste and no shell workflow. Open this section,
 copy §31.3, paste it into the Supabase SQL Editor as `postgres` and run it. §31.1 is the
 reconciliation audit that proves the block equals the effective final state of
-the 41 schema migration files classified below — including the two Todo migrations
+the 44 schema migration files classified below — including the two Todo migrations
 `20260926000001_add_todo_schedule_type.sql`,
 `20260927000001_add_todo_steps.sql`, the Taskloom question-status widening
 `20260927020000_add_waiting_answer_status.sql` (classified additive: it only
@@ -94,10 +94,10 @@ were created with, and adds no table of its own) and the Auto-Reaction columns
 part 14: the two `panel_settings` columns `settings_service` writes, which no
 earlier migration created).
 
-### 31.1 Reconciliation audit — 41 schema migrations; 18 embedded schema parts
+### 31.1 Reconciliation audit — 44 schema migrations; 18 embedded schema parts
 
 The script in §31.3 was reconciled against **every file currently in
-`supabase/migrations/` (42 files: 41 schema migrations — all 41 migrations are accounted for below — plus the separately applied privilege-hardening migration documented in §22)**, not against the list any earlier document
+`supabase/migrations/` (46 files: 44 schema migrations — all 44 migrations are accounted for below — plus the two separately applied privilege-hardening migrations documented in §22)**, not against the list any earlier document
 carried. Each migration was classified by its **effective schema change** —
 what a fresh database must end up with after it runs — and the classification
 is pinned by `tests/test_database_setup_order.py` (statement-identity for the
@@ -168,6 +168,23 @@ migration's effective change and where the final form lives in part 1:
 | `20260913000000_add_ai_config_show_question.sql` | `ai_config.show_question boolean NOT NULL DEFAULT false` | part 1, section 7 (`ADD COLUMN IF NOT EXISTS show_question`) |
 | `20260917000001_add_ai_config_stt_settings.sql` | `ai_config.stt_model`, `stt_language`, `stt_passes` (+ `ai_config_stt_passes_range`) | part 1, section 7: all three columns + the data-guarded CHECK |
 
+**Post-reconciliation additive migrations (repository files, NOT embedded in
+the one-paste block).** Five migrations are deliberately outside parts 1–18:
+`20261112160000_add_panel_settings_intelligent_reaction_probability.sql`
+(one `panel_settings` column), the Evidence foundation
+`20261117123943_create_evidence_foundation.sql` (single-source evidence
+tables), its separately applied hardening file
+`20261117124032_harden_evidence_privileges.sql` (service-role-only grants and
+policies), `20261210100016_add_task_model_routing.sql` (the task-level route,
+§15) and `20261210100017_add_occurrence_model_routing.sql` (the immutable
+occurrence snapshot, §16.2). A fresh manual setup that pastes only §31.3 must
+run these files afterwards. The occurrence file matches the verified live
+migration version `20261210100017`; its SQL is idempotent. The task column is
+live, but its exact remote migration version is not recorded in this
+repository's history — the repository file is a forward-only reconciliation,
+not a claim about that missing version. No historical migration was rewritten
+and no remote history row was invented or edited.
+
 Nothing in the final script is an obsolete intermediate state: where one
 historical migration was later corrected (`ghost_seen_retention_days` →
 `ghost_seen_retention_seconds`; the five-type → six-type `schedule_type`
@@ -235,7 +252,7 @@ migration creates them.
    outbound-bandwidth accounting column (§6) — and part 17 — the Intelligent
    Reaction column (§6) — all embedded verbatim from their migration files.
 6. **What was corrected.** Documentation: the §31 intro, §31.1 and §22 state
-   the current count (42 migration files: 41 schema migrations plus the separately tracked post-setup privilege-hardening migration; 18 embedded parts; 16 canonical
+   the current count (46 migration files: 44 schema migrations plus the two separately tracked post-setup privilege-hardening migrations; 18 embedded parts; 16 canonical
    tables + `todo_steps` + the five Emoji & Reaction tables + the two Private
    Message tables + the two Anti-Edit / Anti-Delete tables), plus the
    counter-reset columns those two Private Message tables gain in part 11, the
@@ -4612,7 +4629,7 @@ migration has been applied for this table.
 
 ## 15. ai_tasks
 
-Durable owner-scoped AI task definitions for the future scheduler. This table exists in the repository migration `supabase/migrations/20260829000001_create_ai_tasks.sql`; live Supabase application is a separate manual deployment step and has not been verified.
+Durable owner-scoped AI task definitions for the scheduler. This table exists in the repository migration `supabase/migrations/20260829000001_create_ai_tasks.sql`. The live project also carries `model_routing` (owner-verified); the exact remote migration version for that column is not present in the repository history, so `20261210100016_add_task_model_routing.sql` is the forward-only repository reconciliation and must be treated as unapplied there.
 
 | Column | Type | Nullable | Default / constraint |
 |---|---|---:|---|
@@ -4631,6 +4648,7 @@ Durable owner-scoped AI task definitions for the future scheduler. This table ex
 | `updated_at` | `timestamptz` | NO | `now()` |
 | `terminal_at` | `timestamptz` | YES | Terminal lifecycle timestamp |
 | `ai_instruction` | `text` | YES | Explicit bounded natural-language instruction for future per-occurrence AI preparation; never an executable action; max 4,096 UTF-8 characters in application contract |
+| `model_routing` | `jsonb` | NO | `'{}'`; CHECK `jsonb_typeof(model_routing) = 'object'`. `{}` = inherit the global provider selection. A manual route is the bounded object `{mode:'manual', provider, model, fallback:{enabled, scope, candidates}}`; `scope` is `same_provider` or `any_provider`, and an enabled fallback with an empty `candidates` list means “the primary pair only”. Added by `20261210100016_add_task_model_routing.sql`; copied ONCE into each new occurrence (§16) |
 
 ### Event trigger spec (schedule_type `event`)
 
@@ -4771,10 +4789,43 @@ Multi-turn question checkpoints (Todo Part 3E) store everything inside this exis
 | `created_at` | `timestamptz` | NO | `now()` |
 | `updated_at` | `timestamptz` | NO | `now()` |
 | `preparation_metadata` | `jsonb` | NO | `'{}'`; empty or explicit `prepared_action` envelope containing only bounded validated action data, matching `definition_version` and `prepared_at`; max 8,192 bytes |
+| `model_routing` | `jsonb` | NO | `'{}'`; CHECK `jsonb_typeof(model_routing) = 'object'`. Immutable snapshot copied from `ai_tasks.model_routing` at creation. Claim, retry, resume and terminal transitions never write it. Added by the applied migration `20261210100017_add_occurrence_model_routing.sql` |
 
 Indexes are unique `uq_ai_task_occurrences_task_key (task_id, occurrence_key)`, `idx_ai_task_occurrences_owner_scheduled (owner_id, scheduled_for DESC)`, and `idx_ai_task_occurrences_task_scheduled (task_id, scheduled_for DESC)`. No `(status, retry_at)` index is present because the current repository does not issue that query. The unique index prevents duplicate durable occurrences, not duplicate Telegram side effects.
 
-RLS is enabled. SELECT is granted to `anon` and `authenticated`; no public write policy is added. The task FK uses `ON DELETE RESTRICT`, preserving history. Occurrences snapshot `definition_version` and `action_snapshot`; later task edits do not rewrite history. Recommended retention is bounded terminal history (initially 90 days, subject to operations approval).
+RLS is enabled. SELECT is granted to `anon` and `authenticated`; no public write policy is added. The task FK uses `ON DELETE RESTRICT`, preserving history. Occurrences snapshot `definition_version`, `action_snapshot` and `model_routing`; later task edits do not rewrite history. Recommended retention is bounded terminal history (initially 90 days, subject to operations approval).
+
+### 16.2 Immutable model-routing snapshot
+
+The live project records migration version `20261210100017`
+(`add_occurrence_model_routing`) and the column exists with
+`jsonb NOT NULL DEFAULT '{}'::jsonb` plus the object CHECK. The repository file
+`supabase/migrations/20261210100017_add_occurrence_model_routing.sql` records
+the same change; it is idempotent, so it is a no-op on the already-migrated
+project.
+
+`backend/ai/task_routing.py` owns the bounded document and the snapshot rules:
+
+* **Creation** — `TaskRepository.create_occurrence` copies the task's current
+  `model_routing` into the new row. A caller may supply an explicit snapshot;
+  the task copy is used only when none is supplied.
+* **Immutability** — `claim_occurrence` never touches the column, and
+  `transition_occurrence` rejects any update that names it. Retry, resume,
+  wait-park, question-park and terminal writes therefore keep the original
+  snapshot. A later task edit cannot rewrite an existing occurrence.
+* **Legacy rows** — an occurrence created before the column existed keeps `{}`.
+  Execution reads the task row for that occurrence WITHOUT writing it back, so
+  history is never overwritten. An occurrence with a non-empty snapshot always
+  wins over the task row.
+* **Execution** — `AIActionPreparator` passes the snapshot to
+  `ProviderManager.chat(routing=...)`. The manager treats it as a constraint:
+  it still owns eligibility, cooldown, retry and fallback, but it never adds a
+  provider or model the owner did not configure. An enabled fallback with no
+  candidates means the primary pair only; the response metadata reports
+  `empty_fallback: true` instead of implying a fallback occurred.
+
+No historical row was backfilled, and no second scheduler, executor or router
+was added.
 
 ## 32. Emoji & Reaction Persistence (premium/custom emoji replacement + reactions)
 
@@ -6287,10 +6338,10 @@ migration filenames.
 
 ### Repository and remote migration history
 
-- Repository contains **42 migration files** (**42** files: 41 schema migrations
-  plus the separately tracked post-setup privilege-hardening migration; both
-  Intelligent Reaction migrations — the enabled column and the probability
-  column — are committed and not yet applied).
+- Repository contains **46 migration files** (**46** files: 44 schema migrations
+  plus the two separately tracked post-setup privilege-hardening migrations;
+  both Intelligent Reaction migrations — the enabled column and the
+  probability column — are committed and not yet applied).
 - Phase 3B's `20261114180758_create_history_schedules.sql` is **applied** to
   the connected project: the live migration history records version
   `20261114180758` (name `create_history_schedules`), and the repository

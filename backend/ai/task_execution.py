@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import time
@@ -66,6 +67,7 @@ from backend.ai.preparation_policy import (
     validate_prepared_arguments,
 )
 from backend.ai.retry import FailureClass, classify_failure, retry_delay, can_retry
+from backend.ai.task_routing import effective_model_routing, normalize_model_routing
 from backend.ai.task_trace import occurrence_scope, occurrence_trace
 
 logger = logging.getLogger(__name__)
@@ -236,6 +238,7 @@ class AIActionPreparator:
         owner_id: int,
         tz_str: str,
         policy: PreparationPolicy | None = None,
+        routing: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         from backend.ai.providers.base import ProviderResponse
 
@@ -270,9 +273,16 @@ class AIActionPreparator:
                 ),
             },
         ]
+        # The routing snapshot constrains THIS request only. ProviderManager
+        # still owns eligibility, fallback, retries and cooldowns; passing an
+        # empty snapshot keeps the previous global routing behavior.
+        chat_kwargs: dict[str, Any] = {"tools": []}
+        normalized_routing = normalize_model_routing(routing) if routing else {}
+        if normalized_routing:
+            chat_kwargs["routing"] = normalized_routing
         try:
             response: ProviderResponse = await asyncio.wait_for(
-                self._providers.chat(messages, tools=[]),
+                self._providers.chat(messages, **chat_kwargs),
                 timeout=MAX_PREPARATION_SECONDS,
             )
         except asyncio.CancelledError:
@@ -394,6 +404,7 @@ class AIActionPreparator:
         *,
         owner_id: int,
         tz_str: str,
+        routing: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Prepare with bounded regeneration until the policy accepts.
 
@@ -414,6 +425,7 @@ class AIActionPreparator:
                     owner_id=owner_id,
                     tz_str=tz_str,
                     policy=policy,
+                    routing=routing,
                 )
             except TaskPreparationError as exc:
                 last_error = exc
@@ -434,6 +446,23 @@ class AIActionPreparator:
             policy_violation=getattr(last_error, "policy_violation", ""),
             attempts=attempt,
         )
+
+
+def _accepts_keyword(callable_obj: Any, name: str) -> bool:
+    """Whether a preparator seam accepts one optional keyword argument.
+
+    Test and legacy preparators implement the previous signature; the
+    production preparator accepts ``routing``. A missing parameter must keep
+    the old call shape instead of turning preparation into a TypeError.
+    """
+    try:
+        parameters = inspect.signature(callable_obj).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
 
 
 def _default_preparator() -> AIActionPreparator | None:
@@ -722,6 +751,10 @@ class TaskExecutionCoordinator:
             client=execution_context.client,
             extra=occurrence_extra,
         )
+        # Immutable route for THIS execution: the occurrence snapshot when it
+        # has one, otherwise the task row for a legacy occurrence. It is never
+        # written back, so a restart or retry cannot rewrite history.
+        task_routing = effective_model_routing(occurrence, task)
 
         actions = occurrence.action_snapshot
         if not isinstance(actions, list) or not actions or len(actions) > 5:
@@ -923,7 +956,9 @@ class TaskExecutionCoordinator:
                 if prepared is not None:
                     calls = prepared  # durably prepared ahead of time — no provider call at the boundary
                 else:
-                    prepared = await self._prepare_calls(calls, instruction, execution_context)
+                    prepared = await self._prepare_calls(
+                        calls, instruction, execution_context, routing=task_routing
+                    )
                     self._validate_prepared_calls(calls, prepared)
                     calls = prepared
                 # Deterministic content policy is re-proven AT the boundary for
@@ -1807,6 +1842,7 @@ class TaskExecutionCoordinator:
         instruction = getattr(task, "ai_instruction", None)
         if not isinstance(instruction, str) or not instruction.strip():
             return None  # static task — nothing to prepare
+        task_routing = effective_model_routing(occurrence, task)
         if self._prepared_from_metadata(occurrence, task) is not None:
             return None  # already durably prepared for this occurrence
         actions = occurrence.action_snapshot
@@ -1828,7 +1864,9 @@ class TaskExecutionCoordinator:
                 return None
             templates.append({"name": name, "arguments": arguments})
         try:
-            prepared = await self._prepare_calls(templates, instruction)
+            prepared = await self._prepare_calls(
+                templates, instruction, routing=task_routing
+            )
             self._validate_prepared_calls(templates, prepared)
         except asyncio.CancelledError:
             raise
@@ -1913,6 +1951,7 @@ class TaskExecutionCoordinator:
         templates: list[dict[str, Any]],
         instruction: str,
         execution_context: ToolContext | None = None,
+        routing: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Bounded preparation loop owned by the coordinator.
 
@@ -1938,16 +1977,23 @@ class TaskExecutionCoordinator:
         prepare = getattr(preparator, "prepare", None)
         if prepare is None:
             prepare = preparator.prepare_validated
+        accepts_routing = _accepts_keyword(prepare, "routing")
         policy = derive_policy(instruction)
         last_error: Exception | None = None
         attempt = 0
         for attempt in range(1, MAX_PREPARATION_ATTEMPTS + 1):
             try:
+                route_kwargs = (
+                    {"routing": routing}
+                    if routing and accepts_routing
+                    else {}
+                )
                 prepared = await prepare(
                     instruction,
                     [{"name": c["name"], "arguments": c["arguments"]} for c in templates],
                     owner_id=owner_id,
                     tz_str=tz_str,
+                    **route_kwargs,
                 )
             except TaskPreparationError as exc:
                 if exc.category == "invalid_action_structure":

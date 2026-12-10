@@ -25,6 +25,7 @@ from backend.ai.scheduling import (
     parse_schedule,
 )
 from backend.ai.task_candidate import TaskCandidate
+from backend.ai.task_routing import model_routing_error
 from backend.ai.task_contract import (
     CONDITION_KEY,
     AIInstruction,
@@ -444,7 +445,7 @@ class TaskCreationService:
         if not isinstance(reference, datetime) or reference.tzinfo is None:
             raise TaskCreationError("reference datetime must be timezone-aware")
         required = {"label", "schedule_type", "schedule", "timezone", "actions", "notification_destination"}
-        allowed = required | {"next_run_at", "ai_instruction"}
+        allowed = required | {"next_run_at", "ai_instruction", "model_routing"}
         if set(candidate) - allowed:
             raise _invalid(f"unsupported task fields: {sorted(set(candidate) - allowed)}")
         if required - set(candidate):
@@ -558,6 +559,11 @@ class TaskCreationService:
         payload = {key: candidate[key] for key in required}
         if normalized_actions is not None:
             payload["actions"] = normalized_actions
+        if candidate.get("model_routing") is not None:
+            routing_error = model_routing_error(candidate["model_routing"])
+            if routing_error:
+                raise _invalid(routing_error)
+            payload["model_routing"] = candidate["model_routing"]
         if candidate.get("ai_instruction") is not None:
             instruction = candidate["ai_instruction"]
             if isinstance(instruction, dict):

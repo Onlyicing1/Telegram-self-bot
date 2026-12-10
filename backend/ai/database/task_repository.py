@@ -18,6 +18,7 @@ from backend.ai.task_contract import (
     validate_pending_question,
     validate_prepared_action,
 )
+from backend.ai.task_routing import model_routing_error, normalize_model_routing
 from backend.ai.task_trace import occurrence_trace
 
 logger = logging.getLogger(__name__)
@@ -374,6 +375,8 @@ def _validate_task_input(data):
     if not isinstance(data.get("schedule"), dict): raise ValueError("schedule must be an object")
     if not isinstance(data.get("notification_destination"), dict): raise ValueError("notification destination must be an object")
     if data.get("ai_instruction") is not None: validate_ai_instruction(data["ai_instruction"])
+    routing_error = model_routing_error(data.get("model_routing"))
+    if routing_error: raise ValueError(routing_error)
     _validate_json_payload(data.get("actions"), array=True, allow_empty_array=todo)
     if _json_bytes(data["schedule"]) > 16384 or _json_bytes(data["notification_destination"]) > 4096: raise ValueError("task JSON payload exceeds its bounded size")
 def _validate_occurrence_input(data):
@@ -381,6 +384,8 @@ def _validate_occurrence_input(data):
     if not isinstance(data.get("occurrence_key"), str) or not data["occurrence_key"].strip() or len(data["occurrence_key"]) > 256: raise ValueError("occurrence_key must be a bounded nonblank string")
     if not isinstance(data.get("definition_version"), int) or data["definition_version"] < 1: raise ValueError("definition_version must be positive")
     if data.get("status", "claimed") not in OCCURRENCE_STATUSES: raise ValueError("invalid occurrence status")
+    routing_error = model_routing_error(data.get("model_routing"))
+    if routing_error: raise ValueError(routing_error)
     if not isinstance(data.get("attempt", 1), int) or not 1 <= data.get("attempt", 1) <= MAX_ATTEMPTS: raise ValueError("attempt must be between 1 and 3")
     if data.get("preparation_metadata") is not None:
         _validate_json_payload(data["preparation_metadata"], metadata=True)
@@ -475,11 +480,11 @@ class TaskDeletionResult:
 
 @dataclass
 class TaskRecord:
-    id: int; owner_id: int; label: str; schedule_type: str; schedule: dict[str, Any]; timezone: str; actions: list[dict[str, Any]]; notification_destination: dict[str, Any]; status: str = "active"; version: int = 1; next_run_at: datetime | None = None; created_at: datetime = field(default_factory=_now); updated_at: datetime = field(default_factory=_now); terminal_at: datetime | None = None; ai_instruction: str | None = None
+    id: int; owner_id: int; label: str; schedule_type: str; schedule: dict[str, Any]; timezone: str; actions: list[dict[str, Any]]; notification_destination: dict[str, Any]; status: str = "active"; version: int = 1; next_run_at: datetime | None = None; created_at: datetime = field(default_factory=_now); updated_at: datetime = field(default_factory=_now); terminal_at: datetime | None = None; ai_instruction: str | None = None; model_routing: dict[str, Any] = field(default_factory=dict)
     def as_dict(self): return _copy(self.__dict__)
 @dataclass
 class OccurrenceRecord:
-    id: int; task_id: int; owner_id: int; occurrence_key: str; definition_version: int; action_snapshot: list[dict[str, Any]]; scheduled_for: datetime; attempt: int = 1; status: str = "claimed"; claimed_at: datetime | None = None; started_at: datetime | None = None; finished_at: datetime | None = None; retry_at: datetime | None = None; error_metadata: dict[str, Any] = field(default_factory=dict); result_metadata: dict[str, Any] = field(default_factory=dict); created_at: datetime = field(default_factory=_now); updated_at: datetime = field(default_factory=_now); preparation_metadata: dict[str, Any] = field(default_factory=dict)
+    id: int; task_id: int; owner_id: int; occurrence_key: str; definition_version: int; action_snapshot: list[dict[str, Any]]; scheduled_for: datetime; attempt: int = 1; status: str = "claimed"; claimed_at: datetime | None = None; started_at: datetime | None = None; finished_at: datetime | None = None; retry_at: datetime | None = None; error_metadata: dict[str, Any] = field(default_factory=dict); result_metadata: dict[str, Any] = field(default_factory=dict); created_at: datetime = field(default_factory=_now); updated_at: datetime = field(default_factory=_now); preparation_metadata: dict[str, Any] = field(default_factory=dict); model_routing: dict[str, Any] = field(default_factory=dict)
     def as_dict(self): return _copy(self.__dict__)
 @dataclass
 class TodoStepRecord:
@@ -557,12 +562,12 @@ def _task_from_row(row):
     value = {**row, "id": int(row["id"]), "owner_id": int(row["owner_id"]), "version": int(row.get("version", 1))}
     value.setdefault("ai_instruction", None)
     for key in ("created_at", "updated_at", "next_run_at", "terminal_at"): value[key] = _parse_dt(value.get(key))
-    value["schedule"] = dict(value.get("schedule") or {}); value["actions"] = list(value.get("actions") or []); value["notification_destination"] = dict(value.get("notification_destination") or {}); _validate_task_input(value)
+    value["schedule"] = dict(value.get("schedule") or {}); value["actions"] = list(value.get("actions") or []); value["notification_destination"] = dict(value.get("notification_destination") or {}); value["model_routing"] = normalize_model_routing(value.get("model_routing") or {}); _validate_task_input(value)
     return TaskRecord(**{key: value[key] for key in TaskRecord.__dataclass_fields__})
 def _occurrence_from_row(row):
     value = {**row, "id": int(row["id"]), "task_id": int(row["task_id"]), "owner_id": int(row["owner_id"]), "definition_version": int(row["definition_version"]), "attempt": int(row.get("attempt", 1)), "status": row.get("status", "claimed")}
     for key in ("scheduled_for", "claimed_at", "started_at", "finished_at", "retry_at", "created_at", "updated_at"): value[key] = _parse_dt(value.get(key))
-    value["action_snapshot"] = list(value.get("action_snapshot") or []); value["error_metadata"] = dict(value.get("error_metadata") or {}); value["result_metadata"] = dict(value.get("result_metadata") or {}); value["preparation_metadata"] = dict(value.get("preparation_metadata") or {}); _validate_occurrence_input(value)
+    value["action_snapshot"] = list(value.get("action_snapshot") or []); value["error_metadata"] = dict(value.get("error_metadata") or {}); value["result_metadata"] = dict(value.get("result_metadata") or {}); value["preparation_metadata"] = dict(value.get("preparation_metadata") or {}); value["model_routing"] = normalize_model_routing(value.get("model_routing") or {}); _validate_occurrence_input(value)
     return OccurrenceRecord(**{key: value[key] for key in OccurrenceRecord.__dataclass_fields__})
 
 def _step_from_row(row):
@@ -658,7 +663,7 @@ class InMemoryTaskRepository(TaskRepository):
         if floor>self._id_floor: self._id_floor=floor
         if self._next_task_id<=self._id_floor: self._next_task_id=self._id_floor+1
     async def create_task(self, owner_id, data):
-        payload={**data,"owner_id":owner_id}; _validate_task_input(payload); r=TaskRecord(self._next_task_id,owner_id,payload["label"].strip(),payload["schedule_type"],_copy(payload["schedule"]),payload["timezone"].strip(),_copy(payload["actions"]),_copy(payload["notification_destination"]),payload.get("status","active"),1,payload.get("next_run_at"),ai_instruction=payload.get("ai_instruction")); self._tasks[r.id]=r; self._next_task_id+=1; return _copy(r)
+        payload={**data,"owner_id":owner_id}; _validate_task_input(payload); r=TaskRecord(self._next_task_id,owner_id,payload["label"].strip(),payload["schedule_type"],_copy(payload["schedule"]),payload["timezone"].strip(),_copy(payload["actions"]),_copy(payload["notification_destination"]),payload.get("status","active"),1,payload.get("next_run_at"),ai_instruction=payload.get("ai_instruction"),model_routing=normalize_model_routing(payload.get("model_routing") or {})); self._tasks[r.id]=r; self._next_task_id+=1; return _copy(r)
     async def get_task(self, owner_id, task_id):
         r=self._tasks.get(task_id); return _copy(r) if r and r.owner_id==owner_id else None
     async def list_tasks(self, owner_id): return [_copy(r) for r in self._tasks.values() if r.owner_id==owner_id]
@@ -693,6 +698,7 @@ class InMemoryTaskRepository(TaskRepository):
         if updates.get("status") and not _task_status_transition_allowed(r,updates["status"]):raise ValueError("invalid task status transition")
         merged=r.as_dict();merged.update(updates);merged["owner_id"]=owner_id;_validate_task_input(merged)
         for k in ("label","schedule_type","schedule","timezone","actions","notification_destination","status","next_run_at","ai_instruction"):setattr(r,k,_copy(merged.get(k,getattr(r,k))))
+        r.model_routing=normalize_model_routing(merged.get("model_routing") or {})
         r.version+=1;r.updated_at=_now()
         if r.status in _TERMINAL_TASK_STATUSES and r.terminal_at is None:r.terminal_at=r.updated_at
         return _copy(r)
@@ -885,6 +891,13 @@ class InMemoryTaskRepository(TaskRepository):
             if not task or task.owner_id!=owner_id:raise ValueError("task not found for owner")
         else:
             _matching_task(task, owner_id, payload.get("task_id"))
+        # The routing snapshot is copied from the task ONCE, at creation. A
+        # retry or resume reuses this row; it never recomputes the route.
+        payload["model_routing"]=normalize_model_routing(
+            payload.get("model_routing")
+            if "model_routing" in payload
+            else (getattr(task,"model_routing",{}) or {})
+        )
         _validate_occurrence_input(payload);key=(payload["task_id"],payload["occurrence_key"])
         if key in self._occurrences:
             existing=self._occurrences[key]
@@ -893,7 +906,7 @@ class InMemoryTaskRepository(TaskRepository):
                 status=existing.status, attempt=existing.attempt,
             )
             return _copy(existing)
-        r=OccurrenceRecord(self._next_occurrence_id,payload["task_id"],owner_id,payload["occurrence_key"].strip(),payload["definition_version"],_copy(payload["action_snapshot"]),payload["scheduled_for"],payload.get("attempt",1),payload.get("status","claimed"),payload.get("claimed_at"),payload.get("started_at"),payload.get("finished_at"),payload.get("retry_at"),_copy(payload.get("error_metadata",{})),_copy(payload.get("result_metadata",{})),preparation_metadata=_copy(payload.get("preparation_metadata",{})));self._occurrences[key]=r;self._next_occurrence_id+=1
+        r=OccurrenceRecord(self._next_occurrence_id,payload["task_id"],owner_id,payload["occurrence_key"].strip(),payload["definition_version"],_copy(payload["action_snapshot"]),payload["scheduled_for"],payload.get("attempt",1),payload.get("status","claimed"),payload.get("claimed_at"),payload.get("started_at"),payload.get("finished_at"),payload.get("retry_at"),_copy(payload.get("error_metadata",{})),_copy(payload.get("result_metadata",{})),preparation_metadata=_copy(payload.get("preparation_metadata",{})),model_routing=_copy(payload.get("model_routing",{})));self._occurrences[key]=r;self._next_occurrence_id+=1
         occurrence_trace(
             "occurrence_persist_result", outcome="created",
             status=r.status, attempt=r.attempt,
@@ -946,7 +959,7 @@ class InMemoryTaskRepository(TaskRepository):
         if status not in OCCURRENCE_STATUSES or status not in _ALLOWED_OCCURRENCE_TRANSITIONS[r.status]:raise ValueError("invalid occurrence status transition")
         candidate={**r.as_dict(),**updates,"status":status};_validate_occurrence_input(candidate)
         for k,v in updates.items():
-            if k in {"action_snapshot","occurrence_key","task_id","owner_id","definition_version","scheduled_for"}:raise ValueError("immutable occurrence field")
+            if k in {"action_snapshot","occurrence_key","task_id","owner_id","definition_version","scheduled_for","model_routing"}:raise ValueError("immutable occurrence field")
             setattr(r,k,_copy(v))
         r.status=status;r.updated_at=_now()
         if status in _TERMINAL_OCCURRENCE_STATUSES:r.finished_at=r.finished_at or r.updated_at
@@ -1291,9 +1304,13 @@ class SupabaseTaskRepository(TaskRepository):
             fn, timeout=timeout or self._timeout, egress_label=label
         )
     def _task_payload(self, owner_id, data):
-        payload={**data,"owner_id":owner_id};_validate_task_input(payload);return {k:_serialize(v) for k,v in payload.items() if k not in {"id","created_at","updated_at","terminal_at","version"}}
+        payload={**data,"owner_id":owner_id};_validate_task_input(payload)
+        if "model_routing" in payload: payload["model_routing"]=normalize_model_routing(payload["model_routing"])
+        return {k:_serialize(v) for k,v in payload.items() if k not in {"id","created_at","updated_at","terminal_at","version"}}
     def _occurrence_payload(self, owner_id, data):
-        payload={**data,"owner_id":owner_id};_validate_occurrence_input(payload);return {k:_serialize(v) for k,v in payload.items() if k not in {"id","created_at","updated_at"}}
+        payload={**data,"owner_id":owner_id};_validate_occurrence_input(payload)
+        if "model_routing" in payload: payload["model_routing"]=normalize_model_routing(payload["model_routing"])
+        return {k:_serialize(v) for k,v in payload.items() if k not in {"id","created_at","updated_at"}}
     async def create_task(self, owner_id, data):
         payload=self._task_payload(owner_id,data)
         logger.info("TASK_PERSIST_CREATE_ATTEMPT repository=%s owner_id=%s", type(self).__name__, owner_id)
@@ -1386,6 +1403,8 @@ class SupabaseTaskRepository(TaskRepository):
             return tasks
         except Exception as exc:self._degrade("Supabase event task query failed; using fallback: %s",exc);return await self._fallback.list_event_tasks(owner_id,limit)
     async def update_task(self, owner_id, task_id, expected_version, updates):
+        if "model_routing" in updates:
+            updates={**updates,"model_routing":normalize_model_routing(updates["model_routing"] or {})}
         current=await self.get_task(owner_id,task_id)
         if current is None or current.version!=expected_version:return None
         if "status" in updates and not _task_status_transition_allowed(current,updates["status"]):raise ValueError("invalid task status transition")
@@ -1484,6 +1503,8 @@ class SupabaseTaskRepository(TaskRepository):
             if not task:raise ValueError("task not found for owner")
         else:
             _matching_task(task, owner_id, task_id)
+        if "model_routing" not in data:
+            data={**data,"model_routing":normalize_model_routing(getattr(task,"model_routing",{}) or {})}
         payload=self._occurrence_payload(owner_id,data)
         try:
             existing=await self.get_occurrence(owner_id,payload["task_id"],payload["occurrence_key"])
@@ -1595,7 +1616,7 @@ class SupabaseTaskRepository(TaskRepository):
             current=_matching_occurrence(current, owner_id, task_id, occurrence_key)
         if not current:return None
         if status not in OCCURRENCE_STATUSES or status not in _ALLOWED_OCCURRENCE_TRANSITIONS[current.status]:raise ValueError("invalid occurrence status transition")
-        immutable={"action_snapshot","occurrence_key","task_id","owner_id","definition_version","scheduled_for"}
+        immutable={"action_snapshot","occurrence_key","task_id","owner_id","definition_version","scheduled_for","model_routing"}
         if immutable.intersection(updates):raise ValueError("immutable occurrence field")
         candidate={**current.as_dict(),**updates,"status":status};_validate_occurrence_input(candidate);outgoing={k:_serialize(v) for k,v in updates.items()};outgoing["status"]=status;outgoing["updated_at"]=_now().isoformat()
         if status in _TERMINAL_OCCURRENCE_STATUSES:outgoing.setdefault("finished_at",_now().isoformat())

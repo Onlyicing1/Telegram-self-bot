@@ -1,138 +1,168 @@
-# IMPLEMENTATION REPORT — Taskloom Post-Send Message Behavior
+# IMPLEMENTATION REPORT — Task Model Routing Persistence
 
-## 1. Delivered behavior
+## 1. Root causes
 
-A Taskloom **message** task now asks what should happen after the message is
-sent. The choice is made with three inline buttons on the existing message
-Details step, after the owner enters the message text:
+### 1.1 Routing configuration was never read or written by the runtime
 
-| Button | Action chain |
-| --- | --- |
-| `Keep Message` | one `send_message` action; no wait, no delete |
-| `Delete Instantly` | `send_message` → durable 2-second wait → `delete_message_by_id` |
-| `Delete After Delay` | `send_message` → durable user-selected wait → `delete_message_by_id` |
+The live database already had `ai_tasks.model_routing` and
+`ai_task_occurrences.model_routing`, but the repository contained no reference
+to either column. The chain lost the configuration at four points:
 
-The selected behavior is shown in the same wizard message:
+1. `TaskRecord` had no `model_routing` field, so `_task_from_row` dropped the
+   value when a task was loaded.
+2. `TaskRepository.create_occurrence` inserted only the task id, occurrence
+   key, definition version, action snapshot and schedule instant. The
+   occurrence therefore received the column default `'{}'`.
+3. `AIActionPreparator` called `ProviderManager.chat(messages, tools=[])` with
+   no route, so the manager used the process-global candidate pool.
+4. Retry and resume had no snapshot to preserve; they reused the already
+   empty row.
 
-- Details step: `After send: Keep Message`, `After send: Delete after 2 seconds`,
-  or `After send: Delete after N minutes`.
-- `Delete After Delay` adds one `Set delete delay…` input row. The owner sends a
-  whole number of minutes (the existing custom-delay unit, 1–1440).
-- Review and Edit-hub screens show the selected behavior.
-- Choosing a different task action resets the behavior to `Keep Message`.
+This is why all 45 newly created occurrences and all 30 Task #22 occurrences
+had `model_routing = {}`.
 
-Exact button labels are preserved. No extra confirmation step was added.
+### 1.2 Task #22 fell back outside the owner's configuration
 
-## 2. Relationship to the live Task System
+Task #22 selects Gemini / `gemini-3.5-flash`, enables fallback with the
+`same provider` scope, and configures no fallback candidate. The observed
+`429 RESOURCE_EXHAUSTED` and 30-second operation timeout are provider-side
+failures. With no configured candidate, there is no allowed alternative model.
 
-The upstream branch already contained the send-wait-delete execution contract
-and its verified Render behavior. The owner reports Task 36:
-sent once, persisted the relative boundary after send completion, resumed
-without repeating the send, deleted the exact message, and finished with
-`status=succeeded`, `attempt=1`.
+The previous code did not pass the task route at all, so two wrong behaviours
+were possible:
 
-This delivery does not replace that mechanism. It adds the three-choice
-wizard UI on top of it and keeps the one execution path:
+- when other providers were registered, the manager's `include_all` safety net
+  could silently use one of them, outside the owner's `same provider` scope;
+- when none were usable, every attempt repeated the same primary pair until the
+  occurrence exhausted its bounded attempts.
 
-- `not_before_seconds` is the relative wait field.
-- Bounded to 1–86400 seconds; mutually exclusive with an absolute `not_before`
-  on the same action.
-- Resolved only after the preceding action succeeds.
-- Persisted as an absolute `wait_until` on the action run and as the
-  occurrence's `retry_pending` + `retry_at` eligibility pair.
-- A restart resumes the SAME recorded instant instead of starting a fresh wait.
-- A wait consumes no attempt. A failed send does not start the wait or delete.
+The task kept retrying because the scheduler's existing retry contract
+(`MAX_ATTEMPTS = 3`) is unchanged and correct for transient failures. The
+defect was that the retry never carried the owner's route or an explicit
+"no fallback candidate" decision.
 
-No competing relative-wait field was kept, and no second scheduler, executor,
-Telegram client, update loop, database table, migration, or deletion mechanism
-was added.
+No task configuration was changed. No fallback model was invented.
 
-## 3. Exact message provenance
+## 2. Delivered behavior
 
-The wizard's delete action targets the message the send produced:
+- `backend/ai/task_routing.py` parses and bounds the routing document:
+  `{mode, provider, model, fallback: {enabled, scope, candidates}}`.
+  It accepts the flat aliases a live row may carry
+  (`fallback_enabled`, `fallback_scope`, `fallback_candidates`) and drops an
+  unusable candidate instead of replacing it.
+- A new occurrence copies `ai_tasks.model_routing` exactly once, at creation.
+  A caller may supply an explicit snapshot; otherwise the task value is used.
+- `model_routing` is immutable on an occurrence. Claim never writes it, and
+  every transition rejects an update that names it. Retry, resume, wait-park,
+  question-park and terminal writes keep the original snapshot.
+- A historical occurrence with `{}` reads the task row at execution time and
+  does NOT write the value back. An occurrence with a non-empty snapshot always
+  wins, even after a task edit. No historical row was backfilled.
+- `AIActionPreparator` passes the snapshot to
+  `ProviderManager.chat(routing=...)`. The manager remains the sole authority
+  for eligibility, cooldown, retry and fallback; the snapshot is a constraint.
+  The manager never adds an unconfigured provider or model.
+- Same-provider scope drops other providers. Duplicate pairs and a fallback
+  that repeats the primary are removed, so an already-attempted pair is not
+  listed twice in one execution.
+- An enabled fallback with an empty candidate list means "primary only". The
+  response metadata reports `empty_fallback: true`; the terminal failure says
+  `Task routing exhausted`, not that every provider failed. When fallback is
+  disabled, configured candidates are preserved in the document but never
+  attempted.
+- Non-idempotent actions keep their existing contract: an uncertain
+  `send_message` is recorded `action_side_effect_uncertain`, the occurrence is
+  terminal, and it cannot be claimed again. Routing does not weaken this.
 
-```json
-{
-  "name": "delete_message_by_id",
-  "arguments": {
-    "message_id": {"$ref": {"action": 1, "field": "message_id"}},
-    "chat_id": {"$ref": {"action": 1, "field": "chat_id"}}
-  },
-  "not_before_seconds": 2
-}
-```
+## 3. Files changed
 
-`SendMessageTool` records the returned `message_id` and `chat_id`, and declares
-them as consumable output fields. It never invents an id when Telegram does not
-return one; a later delete reference then fails instead of guessing.
+- `backend/ai/task_routing.py` — new bounded routing document, plan, snapshot
+  selection and parser.
+- `backend/ai/database/task_repository.py` — `TaskRecord.model_routing`,
+  `OccurrenceRecord.model_routing`, row/payload normalization, creation-time
+  copy, and immutability on transition. Both the Supabase and in-memory
+  repositories implement the same rules.
+- `backend/ai/task_creation.py` — accepts and validates an optional
+  `model_routing` field.
+- `backend/ai/task_execution.py` — resolves the occurrence snapshot (with the
+  task-row fallback for legacy rows), passes it to preparation and prepare-
+  ahead, and keeps old preparator signatures working.
+- `backend/ai/providers/manager/manager.py` — optional `routing=` constraint;
+  exact candidate order, no global provider safety net, explicit empty-fallback
+  metadata, and a task-route failure message.
+- `supabase/migrations/20261210100016_add_task_model_routing.sql` — repository
+  reconciliation for `ai_tasks.model_routing`.
+- `supabase/migrations/20261210100017_add_occurrence_model_routing.sql` — the
+  applied remote version, recorded idempotently.
+- `DATABASE_ARCHITECTURE.md` — §15/§16 column documentation, §16.2 snapshot
+  rules, and the §31.1 post-reconciliation migration inventory.
+- `tests/test_task_model_routing.py` — 19 focused regression tests.
+- `tests/test_database_architecture_doc.py`,
+  `tests/test_database_setup_order.py`,
+  `tests/test_private_message_db_security.py` — migration-count assertions
+  updated from the stale 43/42 to the actual 46 (44 schema migrations plus two
+  separately applied privilege-hardening migrations). The count test already
+  failed before this change because the repository held 44 files while the
+  assertion said 43.
 
-`DeleteMessageByIdTool` accepts `chat_id` only as a provenance check. It must
-equal the trusted chat of the run; a mismatch deletes nothing and cannot
-redirect the deletion to another chat.
+## 4. Migration reconciliation
 
-The custom-delay choice reuses the existing minute-based input and stores
-`not_before_seconds = minutes × 60`. The fixed instant choice stores `2`.
-Editing a stored chain detects both forms; a chain it cannot faithfully
-reproduce is refused, never shortened.
+| Item | State |
+|---|---|
+| `ai_task_occurrences.model_routing` | Live: `jsonb NOT NULL DEFAULT '{}'::jsonb` with `jsonb_typeof(...) = 'object'`. Remote migration version `20261210100017` (`add_occurrence_model_routing`). PostgREST schema cache reloaded. Repository file matches the version and is idempotent. |
+| `ai_tasks.model_routing` | Live column reported by the owner. The exact remote migration version is absent from the repository history and was not invented. `20261210100016_add_task_model_routing.sql` is a forward-only repository reconciliation; it is idempotent and was NOT applied from this workspace. |
+| Historical migrations | Not rewritten. |
+| Supabase migration history | Not edited. No `migration repair` and no `db push` was run. |
+| Additional schema changes | None. The live database was not modified. |
 
-## 4. Files changed in this delivery
+A fresh manual setup that pastes only §31.3 must run the five
+post-reconciliation additive migrations listed in §31.1 afterwards.
 
-- `backend/ai/task_wizard.py` — post-send choice constants, draft field,
-  labels, two-action builder, review row, and exact edit round-trip detection.
-- `backend/bot/handlers/taskloom.py` — three exact inline buttons, selected
-  behavior feedback, delay input, reset on action change, and Edit-hub line.
-- `backend/ai/tools/delete.py` — optional `chat_id` provenance check against the
-  trusted run context.
-- `tests/test_taskloom_post_send.py` — focused post-send tests.
-- `tests/test_task_workflow_chain.py` — expected exact `chat_id` reference and
-  the new `After send` review row.
-- `IMPLEMENTATION_REPORT.md` — this report.
+## 5. Test results
 
-The merge commit also integrates 19 upstream commits that were already on
-`origin/main` (workflow execution, relative waits, database restriction
-handling, appearance/bandwidth work). Those changes are not re-described here
-and were not modified except where the post-send UI needed to sit on the live
-wait contract.
-
-## 5. Tests and validation
-
-Focused post-send suite:
+Focused routing suite:
 
 ```text
-tests/test_taskloom_post_send.py
-29 passed
+tests/test_task_model_routing.py
+19 passed
 ```
 
-All Task System and Taskloom suites:
+Task System and Taskloom suites:
 
 ```text
-tests/test_task*.py tests/test_taskloom*.py
-1109 passed, 1 failed
+tests/test_task_model_routing.py tests/test_task*.py tests/test_taskloom*.py
+1128 passed, 1 failed
 ```
 
-The single failure is pre-existing and was recorded by the upstream workflow
-delivery:
+The single failure is the known pre-existing scheduler test:
 
 ```text
 tests/test_task_scheduler.py::test_recovered_interrupted_occurrence_is_picked_up_by_run_once
 Task 1 was not scheduled: interval advancement exceeded bound
 ```
 
-It is unrelated to post-send behavior and was not changed.
+It is unchanged by this delivery and was already failing before it.
 
-Focused coverage includes:
+Full suite:
 
-- Keep creates exactly one `send_message` action.
-- Instant creates `send_message` → 2-second durable wait → delete.
-- Delay preserves the owner-selected minutes.
-- The delete action references exactly action 1 `message_id` and `chat_id`.
-- Each of the three button callbacks selects the right behavior.
-- Invalid behavior, missing delay, zero/out-of-range delay, and contradictory
-  absolute/relative waits fail safely.
-- The occurrence parks after send, resumes with the same recorded instant, does
-  not repeat the send, and deletes the exact recorded message.
-- The real send tool records Telegram's returned identity and never invents one.
-- The real delete tool refuses a different chat argument.
+```text
+.venv/bin/python -m pytest -q --ignore=tests/test_runtime_session_terminal.py
+8346 passed, 27 skipped, 3 failed
+```
+
+The three failures are unrelated to this change and reproduce on the changed
+files' untouched modules:
+
+```text
+tests/test_outbound_bandwidth_policy.py::test_utc_month_rollover_ignores_the_previous_month_floor
+tests/test_render_bandwidth_sources_diagnostic.py::test_maybe_run_is_bounded_to_six_hours
+tests/test_task_scheduler.py::test_recovered_interrupted_occurrence_is_picked_up_by_run_once
+```
+
+The untracked `tests/test_runtime_session_terminal.py` cannot be collected: it
+imports `TERMINAL_SESSION_MESSAGE` from `backend.bot.client`, which does not
+define that symbol. It is a pre-existing untracked file, was not part of this
+change, and was not added.
 
 Static checks:
 
@@ -143,20 +173,19 @@ git diff --check                        passed
 
 ## 6. Not verified from this workspace
 
-- No deployment was triggered and no Render setting, environment variable, or
-  deployment configuration was changed.
-- The inline UI was not visually inspected in Telegram from this workspace.
-- The merged code was not exercised on Render or against live Telegram.
-- The separate pre-existing scheduler failure above remains unresolved.
+- No live Supabase read or write was performed. The live column state and the
+  migration version above come from the owner's evidence, not from a query made
+  here.
+- No live provider request was made and Task #22 was not triggered. Whether
+  Gemini stops returning 429 and whether Task #22 recovers requires runtime
+  verification after deployment. This report does not claim that recovery.
+- The occurrence migration was not reapplied; it is already recorded remotely.
+- No Render setting, environment variable, deployment configuration or service
+  restart was changed.
+- The Glass UI was not exercised, because this change has no UI surface.
 
 ## 7. Delivery
 
-Feature merge commit:
-
-```text
-b1950a58980d09be133746eb48abbda40aed1968
-```
-
-This report is committed immediately after it on `main`. Remote HEAD, local
-HEAD, ancestry, and the final working tree are verified after the push and
-reported in the delivery message.
+The implementation, migrations, documentation and tests are committed in one
+commit on `main`. The commit hash, remote ancestry and clean worktree are
+verified after the push and reported in the delivery message.
