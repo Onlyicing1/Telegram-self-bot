@@ -1,483 +1,572 @@
-"""Focused regression tests: durable task model-routing snapshots.
+"""Taskloom model routing: complete catalogs and non-repeating fallback.
 
-The live defect: every occurrence was created with ``model_routing = {}`` even
-though the task carried a manual Gemini route, so execution never received the
-owner's provider/model/fallback configuration. These tests pin the lifecycle:
+The two defects pinned here:
 
-    ai_tasks.model_routing
-      -> occurrence creation (immutable copy)
-      -> claim / retry / resume (untouched)
-      -> ProviderManager (constraint, not a second router)
+  1. A provider catalog could be INCOMPLETE (a fixed display slice, or a
+     paginated discovery that published its first pages as if they were the
+     whole list). The selector then offered only part of the provider's
+     currently usable models.
+  2. One Taskloom occurrence prepares its output in bounded rounds. Each
+     round used to call the router from scratch, so the same primary model
+     was asked again after it had already failed in that occurrence.
+
+Discovery tests exercise the real ``fetch_models`` contract with a fake HTTP
+boundary. Routing tests exercise the real ``ProviderManager`` and the real
+``TaskExecutionCoordinator._prepare_calls`` seam — the same path a scheduled
+occurrence runs — and assert which (provider, model) pairs were actually
+asked.
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+import json
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi.testclient import TestClient
 
-from backend.ai.database.task_repository import InMemoryTaskRepository
+from backend.ai import model_tester
+from backend.ai.discovery import ProviderStatus
+from backend.ai.model_discovery import (
+    _FALLBACK_CATALOG,
+    ModelInfo,
+    clear_cache,
+    fetch_models,
+    get_last_fetch_source,
+    get_last_fetch_status,
+)
+from backend.ai.providers.base.capabilities import ProviderCapabilities
 from backend.ai.providers.base.config import ProviderConfig
 from backend.ai.providers.base.contract import BaseProvider, ProviderResponse
+from backend.ai.providers.manager import manager as manager_module
 from backend.ai.providers.manager.manager import ProviderManager
-from backend.ai.providers.registry.registry import ProviderRegistry
-from backend.ai.task_execution import AIActionPreparator
-from backend.ai.task_routing import (
-    SCOPE_ANY_PROVIDER,
-    SCOPE_SAME_PROVIDER,
-    effective_model_routing,
-    normalize_model_routing,
-    plan_from_routing,
+from backend.ai.task_execution import (
+    AIActionPreparator,
+    TaskExecutionCoordinator,
+    TaskPreparationError,
 )
 
-OWNER = 4242
-MESSAGES = [{"role": "user", "content": "prepare"}]
+GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
+TEMPLATES = [{"name": "send_message", "arguments": {"text": ""}}]
+INSTRUCTION = "Write a short friendly greeting."
 
 
-def _route(**overrides: Any) -> dict[str, Any]:
-    route = {
-        "mode": "manual",
-        "provider": "gemini",
-        "model": "gemini-3.5-flash",
-        "fallback": {"enabled": True, "scope": "same_provider", "candidates": []},
-    }
-    route.update(overrides)
-    return route
+# ── HTTP / provider doubles ────────────────────────────────────────────────
 
 
-def _task_payload(routing: dict[str, Any] | None = None) -> dict[str, Any]:
-    payload = {
-        "label": "Write Hello",
-        "schedule_type": "once",
-        "schedule": {"at": "2026-12-10T12:00:00", "timezone": "UTC"},
-        "timezone": "UTC",
-        "actions": [{"name": "send_message", "arguments": {"text": "hi"}}],
-        "notification_destination": {},
-        "next_run_at": datetime.now(timezone.utc) - timedelta(seconds=1),
-    }
-    if routing is not None:
-        payload["model_routing"] = routing
-    return payload
+def _resp(status_code: int, payload: dict) -> MagicMock:
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.json.return_value = payload
+    return resp
 
 
-def _occurrence(task_id: int, key: str = "k1") -> dict[str, Any]:
+def _client(*responses) -> AsyncMock:
+    client = AsyncMock()
+    if len(responses) == 1:
+        only = responses[0]
+
+        async def _get(*_args, **_kwargs):
+            return only
+
+        client.get = AsyncMock(side_effect=_get)
+    else:
+        client.get = AsyncMock(side_effect=list(responses))
+    client.__aenter__.return_value = client
+    client.__aexit__.return_value = False
+    return client
+
+
+def _generate(name: str, **extra: Any) -> dict:
     return {
-        "task_id": task_id,
-        "occurrence_key": key,
-        "definition_version": 1,
-        "action_snapshot": [{"name": "send_message", "arguments": {"text": "hi"}}],
-        "scheduled_for": datetime.now(timezone.utc),
+        "name": f"models/{name}",
+        "supportedGenerationMethods": ["generateContent"],
+        **extra,
     }
 
 
-# ── Normalization ────────────────────────────────────────────────────────────
-
-
-def test_task22_manual_route_and_empty_fallback_are_preserved_exactly():
-    normalized = normalize_model_routing(_route())
-    assert normalized["mode"] == "manual"
-    assert normalized["provider"] == "gemini"
-    assert normalized["model"] == "gemini-3.5-flash"
-    assert normalized["fallback"] == {
-        "enabled": True,
-        "scope": SCOPE_SAME_PROVIDER,
-        "candidates": [],
-    }
-
-
-def test_flat_fallback_aliases_and_candidate_forms_normalize():
-    normalized = normalize_model_routing({
-        "provider": "Gemini",
-        "primary_model": "gemini-3.5-flash",
-        "fallback_enabled": True,
-        "fallback_scope": "any",
-        "fallback_candidates": [
-            "gemini-2.5-flash",
-            {"provider": "openai", "model": "gpt-x"},
-            "openai:gpt-y",
-        ],
-    })
-    assert normalized["provider"] == "gemini"
-    assert normalized["model"] == "gemini-3.5-flash"
-    assert normalized["fallback"]["scope"] == SCOPE_ANY_PROVIDER
-    assert normalized["fallback"]["candidates"] == [
-        {"provider": "gemini", "model": "gemini-2.5-flash"},
-        {"provider": "openai", "model": "gpt-x"},
-        {"provider": "openai", "model": "gpt-y"},
-    ]
-
-
-def test_empty_routing_means_inherit_global_selection():
-    assert normalize_model_routing({}) == {}
-    assert normalize_model_routing({"mode": "inherit"}) == {}
-    assert plan_from_routing({}) is None
-
-
-def test_same_provider_scope_drops_other_providers_and_duplicates():
-    plan = plan_from_routing({
-        "provider": "gemini",
-        "model": "g1",
-        "fallback": {
-            "enabled": True,
-            "scope": "same_provider",
-            "candidates": [
-                {"provider": "gemini", "model": "g1"},
-                {"provider": "gemini", "model": "g2"},
-                {"provider": "openai", "model": "o1"},
-                {"provider": "gemini", "model": "g2"},
-            ],
-        },
-    })
-    assert plan is not None
-    assert list(plan.attempts()) == [("gemini", "g1"), ("gemini", "g2")]
-    assert plan.out_of_scope == 1
-
-
-def test_disabled_fallback_keeps_the_configured_pairs_but_attempts_none():
-    plan = plan_from_routing({
-        "provider": "gemini",
-        "model": "g1",
-        "fallback": {
-            "enabled": False,
-            "scope": "same_provider",
-            "candidates": [{"provider": "gemini", "model": "g2"}],
-        },
-    })
-    assert plan is not None
-    assert list(plan.attempts()) == [("gemini", "g1")]
-    assert plan.configured_candidate_count == 1
-
-
-# ── Occurrence lifecycle ─────────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_occurrence_receives_an_immutable_copy_of_the_task_route():
-    repo = InMemoryTaskRepository()
-    task = await repo.create_task(OWNER, _task_payload(_route()))
-    assert task.model_routing["provider"] == "gemini"
-
-    occurrence = await repo.create_occurrence(OWNER, _occurrence(task.id), task=task)
-    assert occurrence.model_routing == normalize_model_routing(_route())
-
-    task.model_routing["provider"] = "openai"
-    stored = await repo.get_occurrence(OWNER, task.id, "k1")
-    assert stored.model_routing["provider"] == "gemini"
-
-
-@pytest.mark.asyncio
-async def test_retry_and_resume_never_rewrite_the_routing_snapshot():
-    repo = InMemoryTaskRepository()
-    task = await repo.create_task(OWNER, _task_payload(_route()))
-    await repo.create_occurrence(OWNER, _occurrence(task.id), task=task)
-    claimed = await repo.claim_occurrence(OWNER, task.id, "k1")
-    assert claimed is not None
-
-    retried = await repo.transition_occurrence(
-        OWNER, task.id, "k1", "retry_pending",
-        retry_at=datetime.now(timezone.utc), attempt=2,
+def _status(provider: str, default_model: str) -> ProviderStatus:
+    return ProviderStatus(
+        name=provider,
+        display_name=provider.title(),
+        env_var=f"AI_{provider.upper()}_API_KEY",
+        status="available",
+        has_key=True,
+        validated=True,
+        default_model=default_model,
+        base_url=GEMINI_BASE if provider == "gemini" else "https://example.test/v1",
+        icon="◇",
     )
-    assert retried is not None
-    assert retried.model_routing == normalize_model_routing(_route())
-
-    claimed_again = await repo.claim_occurrence(OWNER, task.id, "k1")
-    assert claimed_again is not None
-    assert claimed_again.model_routing == normalize_model_routing(_route())
-
-    succeeded = await repo.transition_occurrence(OWNER, task.id, "k1", "succeeded")
-    assert succeeded is not None
-    assert succeeded.model_routing == normalize_model_routing(_route())
 
 
-@pytest.mark.asyncio
-async def test_transition_refuses_to_overwrite_the_snapshot():
-    repo = InMemoryTaskRepository()
-    task = await repo.create_task(OWNER, _task_payload(_route()))
-    await repo.create_occurrence(OWNER, _occurrence(task.id), task=task)
-    await repo.claim_occurrence(OWNER, task.id, "k1")
+class _ScriptedProvider(BaseProvider):
+    """A real BaseProvider that records the model each request asked for."""
 
-    with pytest.raises(ValueError, match="immutable occurrence field"):
-        await repo.transition_occurrence(
-            OWNER, task.id, "k1", "retry_pending",
-            retry_at=datetime.now(timezone.utc),
-            model_routing={"provider": "openai", "model": "o1"},
+    def __init__(
+        self,
+        name: str = "p",
+        model: str = "primary",
+        responses: list[ProviderResponse] | None = None,
+    ) -> None:
+        super().__init__(
+            ProviderConfig(provider_name=name, enabled=True, default_model=model)
         )
-
-    stored = await repo.get_occurrence(OWNER, task.id, "k1")
-    assert stored.model_routing["provider"] == "gemini"
-
-
-@pytest.mark.asyncio
-async def test_existing_snapshot_is_unchanged_after_a_task_edit():
-    repo = InMemoryTaskRepository()
-    task = await repo.create_task(OWNER, _task_payload(_route()))
-    await repo.create_occurrence(OWNER, _occurrence(task.id), task=task)
-
-    await repo.update_task(
-        OWNER, task.id, task.version,
-        {"model_routing": {"provider": "openai", "model": "o1"}},
-    )
-    stored = await repo.get_occurrence(OWNER, task.id, "k1")
-    assert stored.model_routing["provider"] == "gemini"
-
-
-@pytest.mark.asyncio
-async def test_legacy_empty_snapshot_reads_the_task_route_without_writing_it():
-    repo = InMemoryTaskRepository()
-    task = await repo.create_task(OWNER, _task_payload(_route()))
-    occurrence = await repo.create_occurrence(
-        OWNER, {**_occurrence(task.id), "model_routing": {}}, task=task,
-    )
-    assert occurrence.model_routing == {}
-
-    assert effective_model_routing(occurrence, task) == normalize_model_routing(_route())
-    stored = await repo.get_occurrence(OWNER, task.id, "k1")
-    assert stored.model_routing == {}
-
-    snapshot = type(occurrence)(
-        **{**occurrence.as_dict(), "model_routing": normalize_model_routing(
-            {"provider": "openai", "model": "o1"}
-        )}
-    )
-    assert effective_model_routing(snapshot, task)["provider"] == "openai"
-
-
-# ── ProviderManager: a constraint, never a second router ─────────────────────
-
-
-class _FakeProvider(BaseProvider):
-    PROVIDER_NAME = "fake"
-
-    def __init__(self, name: str, model: str, *, fail_models: set[str] | None = None):
-        super().__init__(ProviderConfig(provider_name=name, default_model=model, enabled=True))
         self._name = name
-        self._fail_models = fail_models or set()
+        self._responses = list(responses or [])
         self.calls: list[str] = []
 
     @property
-    def name(self) -> str:  # type: ignore[override]
+    def name(self) -> str:
         return self._name
 
-    def initialize(self) -> None: ...
-    def shutdown(self) -> None: ...
+    @property
+    def capabilities(self) -> ProviderCapabilities:
+        return ProviderCapabilities(
+            supports_tools=True, supports_function_call=True, supports_json=True,
+        )
+
+    async def chat(self, messages, **kwargs: Any) -> ProviderResponse:
+        model = str(kwargs.get("model") or self._config.default_model or "")
+        self.calls.append(model)
+        if self._responses:
+            return self._responses.pop(0)
+        return ProviderResponse(text="ok", provider_name=self._name, success=True)
+
+    def initialize(self) -> None:
+        return None
+
+    def shutdown(self) -> None:
+        return None
 
     def count_tokens(self, text: str) -> int:
         return max(1, len(text) // 4)
 
     def health(self) -> dict[str, Any]:
-        return {"healthy": True, "configured": True, "enabled": True}
-
-    async def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> ProviderResponse:
-        model = kwargs.get("model") or self._config.default_model
-        self.calls.append(model)
-        if model in self._fail_models:
-            return ProviderResponse(
-                text="request rejected", provider_name=self._name,
-                success=False, metadata={"failure_type": "request"},
-            )
-        return ProviderResponse(text="ok", provider_name=self._name, success=True)
+        return {"healthy": True}
 
 
-def _manager(*providers: BaseProvider) -> ProviderManager:
-    registry = ProviderRegistry()
-    for provider in providers:
-        registry.register(provider)
-    return ProviderManager(registry)
+def _ok(text: str, provider: str = "p") -> ProviderResponse:
+    return ProviderResponse(text=text, provider_name=provider, success=True)
 
 
-@pytest.mark.asyncio
-async def test_manual_route_never_uses_an_unconfigured_provider():
-    gemini = _FakeProvider("gemini", "default-g")
-    other = _FakeProvider("openai", "default-o")
-    manager = _manager(gemini, other)
-
-    response = await manager.chat(MESSAGES, tools=[], routing=_route())
-
-    assert response.success is True
-    assert gemini.calls == ["gemini-3.5-flash"]
-    assert other.calls == []
-    assert response.metadata["task_routing"]["provider"] == "gemini"
-    assert response.metadata["task_routing"]["empty_fallback"] is True
+def _failed(
+    provider: str = "p", status: int = 404, failure_type: str = "model_not_found",
+) -> ProviderResponse:
+    return ProviderResponse(
+        text="model not found",
+        provider_name=provider,
+        success=False,
+        metadata={"http_status": status, "failure_type": failure_type},
+    )
 
 
-@pytest.mark.asyncio
-async def test_empty_fallback_fails_without_silently_using_another_provider():
-    gemini = _FakeProvider("gemini", "default-g", fail_models={"gemini-3.5-flash"})
-    other = _FakeProvider("openai", "default-o")
-    manager = _manager(gemini, other)
+def _actions_payload(text: str = "hello") -> str:
+    return json.dumps({
+        "actions": [{"name": "send_message", "arguments": {"text": text}}],
+    })
 
-    response = await manager.chat(MESSAGES, tools=[], routing=_route())
 
-    assert response.success is False
-    assert gemini.calls == ["gemini-3.5-flash"]
-    assert other.calls == []
-    assert response.metadata["task_routing"]["empty_fallback"] is True
-    assert response.metadata["fallback_exhausted"] is True
+def _manager(provider: _ScriptedProvider) -> ProviderManager:
+    pm = ProviderManager()
+    pm.register_provider(provider)
+    pm.switch_provider(provider.name)
+    pm._fallback_chain = []
+    return pm
+
+
+def _coordinator(pm: ProviderManager) -> TaskExecutionCoordinator:
+    return TaskExecutionCoordinator(
+        repository=MagicMock(),
+        executor=MagicMock(),
+        owner_id=1,
+        context=MagicMock(),
+        preparator=AIActionPreparator(pm),
+    )
+
+
+# ── 1. Gemini discovery: every page, every eligible model ──────────────────
 
 
 @pytest.mark.asyncio
-async def test_same_provider_fallback_runs_once_in_order_and_skips_the_primary():
-    gemini = _FakeProvider("gemini", "default-g", fail_models={"g1"})
-    other = _FakeProvider("openai", "default-o")
-    manager = _manager(gemini, other)
-    route = {
-        "provider": "gemini",
-        "model": "g1",
-        "fallback": {
-            "enabled": True,
-            "scope": "same_provider",
-            "candidates": [
-                {"provider": "gemini", "model": "g1"},
-                {"provider": "gemini", "model": "g2"},
-                {"provider": "openai", "model": "o1"},
-                {"provider": "gemini", "model": "g2"},
+async def test_gemini_pagination_publishes_every_eligible_model():
+    clear_cache("gemini")
+    pages = [
+        {
+            "models": [_generate("gemini-2.5-flash"), _generate("gemini-2.5-pro")],
+            "nextPageToken": "page-2",
+        },
+        {
+            "models": [
+                _generate("gemini-3-flash-preview"),
+                _generate("gemini-3-pro-preview"),
+                # Image generation is not a chat target and must stay out.
+                _generate("gemini-2.5-flash-image"),
+            ],
+            "nextPageToken": "page-3",
+        },
+        {
+            "models": [
+                _generate("gemini-2.5-flash-lite"),
+                {"name": "models/text-embedding-004",
+                 "supportedGenerationMethods": ["embedContent"]},
             ],
         },
+    ]
+    client = _client(*[_resp(200, page) for page in pages])
+
+    with patch("backend.ai.model_discovery.httpx.AsyncClient", return_value=client):
+        models = await fetch_models("gemini", "fake-key", GEMINI_BASE)
+
+    ids = [m.id for m in models]
+    assert ids == [
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-pro",
+        "gemini-3-flash-preview",
+        "gemini-3-pro-preview",
+    ]
+    assert "gemini-2.5-flash-image" not in ids
+    assert "text-embedding-004" not in ids
+    assert client.get.call_count == 3
+    assert all(c.kwargs["params"]["pageSize"] == 100 for c in client.get.call_args_list)
+    assert [c.kwargs["params"].get("pageToken") for c in client.get.call_args_list] == [
+        None, "page-2", "page-3",
+    ]
+    assert get_last_fetch_source("gemini") == "api"
+    assert get_last_fetch_status("gemini") == "ok"
+
+
+@pytest.mark.asyncio
+async def test_a_later_page_failure_never_publishes_a_partial_catalog():
+    clear_cache("gemini")
+    page_one = {
+        "models": [_generate("gemini-2.5-flash"), _generate("gemini-3-pro-preview")],
+        "nextPageToken": "page-2",
     }
+    client = _client(_resp(200, page_one), _resp(500, {}))
 
-    response = await manager.chat(MESSAGES, tools=[], routing=route)
+    with patch("backend.ai.model_discovery.httpx.AsyncClient", return_value=client):
+        models = await fetch_models("gemini", "fake-key", GEMINI_BASE)
 
-    assert response.success is True
-    assert gemini.calls == ["g1", "g2"]
-    assert other.calls == []
-    assert response.metadata["task_routing"]["out_of_scope_candidates"] == 1
+    # The first page is NOT the catalog. Publishing it would hide every model
+    # on the failed page; the curated list is the honest degraded answer.
+    assert [m.id for m in models] == _FALLBACK_CATALOG["gemini"]
+    assert get_last_fetch_source("gemini") == "fallback"
+    assert get_last_fetch_status("gemini") == "incomplete"
 
 
 @pytest.mark.asyncio
-async def test_any_provider_scope_honours_the_configured_candidate():
-    gemini = _FakeProvider("gemini", "default-g", fail_models={"g1"})
-    other = _FakeProvider("openai", "default-o")
-    manager = _manager(gemini, other)
-    route = {
-        "provider": "gemini",
-        "model": "g1",
-        "fallback": {
-            "enabled": True,
-            "scope": "any_provider",
-            "candidates": [{"provider": "openai", "model": "o1"}],
-        },
+async def test_unfinished_pagination_at_the_bound_is_never_complete():
+    clear_cache("gemini")
+    page = {
+        "models": [_generate("gemini-2.5-flash")],
+        "nextPageToken": "never-ends",
     }
+    client = _client(_resp(200, page))
 
-    response = await manager.chat(MESSAGES, tools=[], routing=route)
+    with patch("backend.ai.model_discovery.httpx.AsyncClient", return_value=client):
+        models = await fetch_models("gemini", "fake-key", GEMINI_BASE)
 
-    assert response.success is True
-    assert gemini.calls == ["g1"]
-    assert other.calls == ["o1"]
-    assert response.metadata["fallback_from"] == "gemini"
-
-
-@pytest.mark.asyncio
-async def test_disabled_fallback_does_not_try_a_configured_candidate():
-    gemini = _FakeProvider("gemini", "default-g", fail_models={"g1"})
-    other = _FakeProvider("openai", "default-o")
-    manager = _manager(gemini, other)
-    route = {
-        "provider": "gemini",
-        "model": "g1",
-        "fallback": {
-            "enabled": False,
-            "scope": "any_provider",
-            "candidates": [{"provider": "openai", "model": "o1"}],
-        },
-    }
-
-    response = await manager.chat(MESSAGES, tools=[], routing=route)
-
-    assert response.success is False
-    assert gemini.calls == ["g1"]
-    assert other.calls == []
+    assert client.get.call_count == 10
+    assert [m.id for m in models] == _FALLBACK_CATALOG["gemini"]
+    assert get_last_fetch_status("gemini") == "incomplete"
 
 
 @pytest.mark.asyncio
-async def test_unregistered_route_provider_fails_closed():
-    manager = _manager(_FakeProvider("openai", "default-o"))
+async def test_empty_and_failed_discovery_are_distinguishable():
+    clear_cache("gemini")
+    empty = _client(_resp(200, {"models": [
+        {"name": "models/text-embedding-004",
+         "supportedGenerationMethods": ["embedContent"]},
+    ]}))
+    with patch("backend.ai.model_discovery.httpx.AsyncClient", return_value=empty):
+        empty_models = await fetch_models("gemini", "fake-key", GEMINI_BASE)
+    assert [m.id for m in empty_models] == _FALLBACK_CATALOG["gemini"]
+    assert get_last_fetch_status("gemini") == "empty"
+    assert get_last_fetch_source("gemini") == "fallback"
 
-    response = await manager.chat(MESSAGES, tools=[], routing=_route())
+    clear_cache("gemini")
+    failing = _client(_resp(403, {}))
+    with patch("backend.ai.model_discovery.httpx.AsyncClient", return_value=failing):
+        failed_models = await fetch_models("gemini", "fake-key", GEMINI_BASE)
+    assert [m.id for m in failed_models] == _FALLBACK_CATALOG["gemini"]
+    assert get_last_fetch_status("gemini") == "error"
+    assert get_last_fetch_source("gemini") == "fallback"
 
-    assert response.success is False
-    assert response.metadata["provider_matrix"][0]["reason"] == "not_registered"
 
+def test_web_catalog_returns_every_discovered_model(monkeypatch):
+    """A display slice in the catalog endpoint silently hides models."""
+    monkeypatch.setattr("backend.web.app._optional_off", lambda key: False)
+    from backend.web.app import app
 
-# ── Preparation uses the snapshot ────────────────────────────────────────────
+    catalog = [
+        ModelInfo(id=f"gemini-3-{index:02d}", name=f"gemini-3-{index:02d}", provider="gemini")
+        for index in range(40)
+    ]
 
+    async def fake_fetch(*_args, **_kwargs):
+        return list(catalog)
 
-class _CapturingManager:
-    def __init__(self) -> None:
-        self.calls: list[dict[str, Any]] = []
+    with patch(
+        "backend.ai.discovery.discover_providers",
+        new_callable=AsyncMock,
+        return_value=[_status("gemini", "gemini-2.5-flash")],
+    ), patch("backend.ai.model_discovery.fetch_models", side_effect=fake_fetch):
+        response = TestClient(app).get("/api/ai/models")
 
-    async def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> ProviderResponse:
-        self.calls.append(kwargs)
-        return ProviderResponse(
-            text='{"actions": [{"name": "send_message", "arguments": {"text": "hi"}}]}',
-            provider_name="gemini",
-            success=True,
-        )
+    assert response.status_code == 200
+    models = response.json()["providers"][0]["models"]
+    assert [m["id"] for m in models] == [m.id for m in catalog]
 
 
 @pytest.mark.asyncio
-async def test_preparation_passes_the_routing_snapshot_to_the_manager():
-    manager = _CapturingManager()
-    preparator = AIActionPreparator(manager)
+async def test_taskloom_pool_receives_every_proven_model(monkeypatch):
+    """The complete validated catalog feeds the production candidate pool."""
+    monkeypatch.setattr(manager_module, "_RETRY_BACKOFF_SECONDS", 0.0)
+    catalog = [ModelInfo(
+        id="gemini-2.5-flash", name="gemini-2.5-flash", provider="gemini",
+    )] + [
+        ModelInfo(id=f"gemini-3-{index:02d}", name=f"gemini-3-{index:02d}", provider="gemini")
+        for index in range(40)
+    ]
+    pm = _manager(_ScriptedProvider("gemini", "gemini-2.5-flash"))
 
-    prepared = await preparator.prepare(
-        "say hi",
-        [{"name": "send_message", "arguments": {"text": ""}}],
-        owner_id=OWNER,
-        tz_str="UTC",
-        routing=_route(),
+    async def fake_fetch(*_args, **_kwargs):
+        return list(catalog)
+
+    async def fake_test(provider, display, icon, model, timeout=8.0):
+        return {
+            "provider": provider, "display_name": display, "icon": icon,
+            "model": model, "status": "AVAILABLE", "error": None,
+            "latency_s": 0.1, "http_status": 200, "retry_after": None,
+            "error_type": None, "provider_code": None, "finish_reason": None,
+            "capabilities": [],
+        }
+
+    with patch(
+        "backend.ai.model_tester.discover_providers",
+        new_callable=AsyncMock,
+        return_value=[_status("gemini", "gemini-2.5-flash")],
+    ), patch("backend.ai.model_tester._get_env", return_value="fake-key"), \
+         patch("backend.ai.model_tester.fetch_models", side_effect=fake_fetch), \
+         patch("backend.ai.model_tester.get_last_fetch_source", return_value="api"), \
+         patch("backend.ai.model_tester.test_single_model", side_effect=fake_test), \
+         patch("backend.ai.candidate_pool.publish", new_callable=AsyncMock, return_value=True), \
+         patch(
+             "backend.ai.engine.engine.get_engine",
+             return_value=SimpleNamespace(provider_manager=pm),
+         ):
+        payload = await model_tester.test_all_models(owner_id=0)
+
+    candidates = pm._model_candidates["gemini"]
+    assert len(payload["results"]) == 41
+    assert candidates == [f"gemini-3-{index:02d}" for index in range(40)]
+    assert "gemini-2.5-flash" not in candidates  # the router tries it first
+
+
+# ── 2. Fallback progression within ONE Taskloom occurrence ─────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_failed_primary_is_not_retried_in_the_same_occurrence(monkeypatch):
+    monkeypatch.setattr(manager_module, "_RETRY_BACKOFF_SECONDS", 0.0)
+    provider = _ScriptedProvider(responses=[_ok("not json"), _ok(_actions_payload())])
+    pm = _manager(provider)
+    pm.set_model_candidates("p", ["m1"])
+    attempted: list[dict[str, Any]] = []
+
+    prepared, _evidence = await _coordinator(pm)._prepare_calls(
+        TEMPLATES, INSTRUCTION, attempted_candidates=attempted,
     )
 
-    assert prepared == [{"name": "send_message", "arguments": {"text": "hi"}}]
-    assert manager.calls[0]["routing"] == normalize_model_routing(_route())
+    assert provider.calls == ["primary", "m1"]
+    assert prepared == [
+        {"name": "send_message", "arguments": {"text": "hello"}},
+    ]
+    # The caller-owned log is the record the occurrence persists.
+    assert [(entry["provider"], entry["model"]) for entry in attempted] == [
+        ("p", "primary"), ("p", "m1"),
+    ]
+    assert [entry["outcome"] for entry in attempted] == ["invalid_json", "success"]
 
 
 @pytest.mark.asyncio
-async def test_preparation_without_a_snapshot_keeps_global_routing():
-    manager = _CapturingManager()
-    preparator = AIActionPreparator(manager)
+async def test_consecutive_failures_advance_through_distinct_candidates(monkeypatch):
+    monkeypatch.setattr(manager_module, "_RETRY_BACKOFF_SECONDS", 0.0)
+    provider = _ScriptedProvider(
+        responses=[_ok("not json"), _ok("still not json"), _ok(_actions_payload())]
+    )
+    pm = _manager(provider)
+    pm.set_model_candidates("p", ["m1", "m2"])
 
-    await preparator.prepare(
-        "say hi",
-        [{"name": "send_message", "arguments": {"text": ""}}],
-        owner_id=OWNER,
-        tz_str="UTC",
+    prepared, _evidence = await _coordinator(pm)._prepare_calls(TEMPLATES, INSTRUCTION)
+
+    assert provider.calls == ["primary", "m1", "m2"]
+    assert prepared[0]["arguments"] == {"text": "hello"}
+
+
+@pytest.mark.asyncio
+async def test_exhaustion_reports_the_exact_attempt_order(monkeypatch):
+    monkeypatch.setattr(manager_module, "_RETRY_BACKOFF_SECONDS", 0.0)
+    provider = _ScriptedProvider(responses=[_ok("not json"), _ok("still not json")])
+    pm = _manager(provider)
+    pm.set_model_candidates("p", ["m1"])
+
+    with pytest.raises(TaskPreparationError) as caught:
+        await _coordinator(pm)._prepare_calls(TEMPLATES, INSTRUCTION)
+
+    error = caught.value
+    assert provider.calls == ["primary", "m1"]  # never a third ask of either
+    assert error.category == "provider_failure"
+    assert [entry["provider"] for entry in error.provider_attempts] == ["p", "p"]
+    assert [entry["model"] for entry in error.provider_attempts] == ["primary", "m1"]
+    assert [entry["outcome"] for entry in error.provider_attempts] == [
+        "invalid_json", "invalid_json",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_fallback_off_attempts_only_the_primary(monkeypatch):
+    monkeypatch.setattr(manager_module, "_RETRY_BACKOFF_SECONDS", 0.0)
+    provider = _ScriptedProvider(responses=[_ok("not json")] * 6)
+    pm = _manager(provider)  # one eligible pair: no fallback candidate exists
+
+    with pytest.raises(TaskPreparationError) as caught:
+        await _coordinator(pm)._prepare_calls(TEMPLATES, INSTRUCTION)
+
+    assert provider.calls == ["primary"]
+    assert caught.value.category == "provider_failure"
+    assert [entry["model"] for entry in caught.value.provider_attempts] == ["primary"]
+
+
+@pytest.mark.asyncio
+async def test_a_new_occurrence_may_use_the_primary_again(monkeypatch):
+    monkeypatch.setattr(manager_module, "_RETRY_BACKOFF_SECONDS", 0.0)
+    provider = _ScriptedProvider(
+        responses=[
+            _ok("not json"), _ok(_actions_payload()),
+            _ok("not json"), _ok(_actions_payload()),
+        ]
+    )
+    pm = _manager(provider)
+    pm.set_model_candidates("p", ["m1"])
+    coordinator = _coordinator(pm)
+
+    first, _evidence = await coordinator._prepare_calls(TEMPLATES, INSTRUCTION)
+    second, _evidence = await coordinator._prepare_calls(TEMPLATES, INSTRUCTION)
+
+    assert first == second
+    assert provider.calls == ["primary", "m1", "primary", "m1"]
+
+
+@pytest.mark.asyncio
+async def test_model_cooldown_still_applies_to_the_next_occurrence(monkeypatch):
+    monkeypatch.setattr(manager_module, "_RETRY_BACKOFF_SECONDS", 0.0)
+    provider = _ScriptedProvider(
+        responses=[_failed(), _ok(_actions_payload()), _ok(_actions_payload())]
+    )
+    pm = _manager(provider)
+    pm.set_model_candidates("p", ["m1"])
+    coordinator = _coordinator(pm)
+
+    await coordinator._prepare_calls(TEMPLATES, INSTRUCTION)
+    await coordinator._prepare_calls(TEMPLATES, INSTRUCTION)
+
+    # The 404 marked ONLY (p, primary) unavailable; the next occurrence starts
+    # again but the existing cooldown sends it straight to the proven sibling.
+    assert provider.calls == ["primary", "m1", "m1"]
+
+
+@pytest.mark.asyncio
+async def test_cross_provider_fallback_records_order_and_primary(monkeypatch):
+    monkeypatch.setattr(manager_module, "_RETRY_BACKOFF_SECONDS", 0.0)
+    primary = _ScriptedProvider(
+        "p", "primary", responses=[_failed()] * 2,
+    )
+    backup = _ScriptedProvider("q", "q1", responses=[_ok("hello", provider="q")])
+    pm = ProviderManager()
+    pm.register_provider(primary)
+    pm.register_provider(backup)
+    pm.switch_provider("p")
+    pm._fallback_chain = ["q"]
+    pm.set_model_candidates("p", ["m1"])
+
+    response = await pm.chat([{"role": "user", "content": "hi"}])
+
+    assert response.success is True
+    assert response.provider_name == "q"
+    assert primary.calls == ["primary", "m1"]
+    assert backup.calls == ["q1"]
+    meta = response.metadata or {}
+    assert [(entry["provider"], entry["model"]) for entry in meta["attempted_candidates"]] == [
+        ("p", "primary"), ("p", "m1"), ("q", "q1"),
+    ]
+    assert meta["configured_primary_provider"] == "p"
+    assert meta["configured_primary_model"] == "primary"
+    assert meta["fallback"] is True
+    assert meta["fallback_from"] == "p"
+    assert meta["fallback_to"] == "q"
+
+
+@pytest.mark.asyncio
+async def test_an_attempted_pair_is_excluded_and_reported(monkeypatch):
+    monkeypatch.setattr(manager_module, "_RETRY_BACKOFF_SECONDS", 0.0)
+    provider = _ScriptedProvider(responses=[_ok("hello")])
+    pm = _manager(provider)
+    pm.set_model_candidates("p", ["m1"])
+
+    response = await pm.chat(
+        [{"role": "user", "content": "hi"}],
+        attempted_candidates=[{"provider": "p", "model": "primary"}],
     )
 
-    assert "routing" not in manager.calls[0]
-
-
-# ── Non-idempotent action: routing never turns it into a retry ───────────────
+    assert provider.calls == ["m1"]
+    assert response.success is True
+    skipped = [
+        entry for entry in response.metadata["provider_matrix"]
+        if entry.get("reason") == "attempted_in_this_execution"
+    ]
+    assert [entry["model"] for entry in skipped] == ["primary"]
 
 
 @pytest.mark.asyncio
-async def test_routed_non_idempotent_send_is_not_retried_after_an_uncertain_timeout():
-    from unittest.mock import AsyncMock, MagicMock
+async def test_manual_routing_does_not_repeat_a_failed_primary_in_the_next_round(monkeypatch):
+    """Per-task routing obeys the same execution-scoped exclusions.
 
-    from backend.ai.task_execution import TaskExecutionCoordinator
-    from backend.ai.tools.executor import ToolExecutor
-    from backend.ai.tools.message import SendMessageTool
-    from backend.ai.tools.registry import ToolRegistry
-    from backend.ai.tools.context import ToolContext
-    from backend.telegram_api.exceptions import TelegramTimeoutError
+    A task that named its primary and one fallback still regenerates invalid
+    output in bounded rounds; the configured primary must not be asked twice
+    in that occurrence merely because a new round started.
+    """
+    monkeypatch.setattr(manager_module, "_RETRY_BACKOFF_SECONDS", 0.0)
+    provider = _ScriptedProvider(
+        "openai", "gpt-4o-mini",
+        responses=[_ok("not json"), _ok(_actions_payload())],
+    )
+    pm = _manager(provider)
+    routing = {
+        "mode": "manual",
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "fallback": True,
+        "fallback_scope": "same_provider",
+        "fallbacks": [{"provider": "openai", "model": "gpt-4o"}],
+    }
+    attempted: list[dict[str, Any]] = []
 
-    repo = InMemoryTaskRepository()
-    task = await repo.create_task(OWNER, _task_payload(_route()))
-    occurrence = await repo.create_occurrence(OWNER, _occurrence(task.id), task=task)
-    assert occurrence.model_routing == normalize_model_routing(_route())
+    prepared, evidence = await _coordinator(pm)._prepare_calls(
+        TEMPLATES, INSTRUCTION,
+        attempted_candidates=attempted,
+        routing=routing,
+    )
 
-    telegram = MagicMock()
-    telegram.send_message = AsyncMock(side_effect=TelegramTimeoutError("send timed out"))
-    ctx = ToolContext(telegram=telegram, owner_id=OWNER, tz_str="UTC")
-    registry = ToolRegistry()
-    registry.register(SendMessageTool(ctx))
-    coordinator = TaskExecutionCoordinator(repo, ToolExecutor(registry, ctx), OWNER, ctx)
-
-    claimed = await repo.claim_occurrence(OWNER, task.id, "k1")
-    result = await coordinator.execute(claimed)
-
-    assert result.status == "failed"
-    assert result.error == "action_side_effect_uncertain"
-    assert telegram.send_message.await_count == 1
-    stored = await repo.get_occurrence(OWNER, task.id, "k1")
-    assert stored.model_routing == normalize_model_routing(_route())
-    assert await repo.claim_occurrence(OWNER, task.id, "k1") is None
+    assert provider.calls == ["gpt-4o-mini", "gpt-4o"]
+    assert prepared == [
+        {"name": "send_message", "arguments": {"text": "hello"}},
+    ]
+    assert [entry["outcome"] for entry in attempted] == ["invalid_json", "success"]
+    assert evidence["configured_model"] == "gpt-4o-mini"
+    assert (evidence["actual_provider"], evidence["actual_model"]) == (
+        "openai", "gpt-4o",
+    )
+    assert evidence["fallback_occurred"] is True

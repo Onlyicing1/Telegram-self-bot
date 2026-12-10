@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime, timezone
 
 from backend.helper import (
@@ -49,6 +50,11 @@ from backend.ai.task_wizard import (
     STEP_CONTENT,
     STEP_DETAILS,
     STEP_EDIT,
+    STEP_MODEL,
+    STEP_MODEL_FB_NAME,
+    STEP_MODEL_FB_PROVIDER,
+    STEP_MODEL_NAME,
+    STEP_MODEL_PROVIDER,
     STEP_REVIEW,
     STEP_SCHEDULE,
     WEEKDAYS,
@@ -75,6 +81,15 @@ _TERMINAL_TASK_STATUSES = frozenset({"completed", "deleted", "expired"})
 # candidate contract the natural-language path produces.
 _drafts: dict[int, TaskDraft] = {}
 _DEFAULT_TZ = "UTC"
+
+# Complete per-provider catalogs discovered for the Taskloom selector. This
+# is process-local UI state only: the durable choice is the task definition's
+# model_routing, never this snapshot. A successful discovery is reused for a
+# short time; a failure is retried sooner, and Refresh always forces a new
+# provider request.
+_MODEL_CATALOGS: dict[str, dict] = {}
+_MODEL_CATALOG_TTL_S = 300.0
+_MODEL_CATALOG_RETRY_S = 30.0
 
 #: Set by ``register`` from trusted runtime configuration; used only to render
 #: the owner's global content language in review/editor lines.
@@ -805,6 +820,11 @@ def _step_position(step: str) -> tuple[int, str]:
         STEP_DETAILS: (3, "Content details"),
         STEP_SCHEDULE: (4, "Schedule"),
         STEP_REVIEW: (4, "Review"),
+        STEP_MODEL: (2, "Model"),
+        STEP_MODEL_PROVIDER: (2, "Model provider"),
+        STEP_MODEL_NAME: (2, "Model"),
+        STEP_MODEL_FB_PROVIDER: (2, "Fallback provider"),
+        STEP_MODEL_FB_NAME: (2, "Fallback model"),
         STEP_EDIT: (1, "Choose"),
     }
     index, label = order.get(step, (1, "Action"))
@@ -865,7 +885,22 @@ def _wizard_render(draft: TaskDraft, owner_id: int | None = None) -> tuple[str, 
                     "**After send:** "
                     f"{task_wizard.post_send_label(draft.post_send, draft.delete_after_minutes)}"
                 )
+        if draft.content_mode == AI_MODE:
+            lines.append(f"**Model:** {task_wizard.routing_label(draft)}")
         builder.add_row(sym.label(sym.OP_EDIT, "Edit content"), f"action:taskloom_wizard:step:{STEP_DETAILS}")
+        # The post-send choice is a first-class editable setting: this row goes
+        # STRAIGHT to the renderer that owns its three buttons, so the owner
+        # never has to know it lives inside the content page.
+        if definition is not None and definition.key == "message":
+            builder.add_row(
+                sym.label(sym.OP_EDIT, "After-send behavior"),
+                f"action:taskloom_wizard:step:{STEP_DETAILS}",
+            )
+        if draft.content_mode == AI_MODE:
+            builder.add_row(
+                sym.label(sym.ICON_MODEL, "Model routing"),
+                f"action:taskloom_wizard:step:{STEP_MODEL}",
+            )
         builder.add_row(sym.label(sym.SCHEDULE_DAILY, "Schedule"), f"action:taskloom_wizard:step:{STEP_SCHEDULE}")
         builder.add_row(sym.label(sym.OP_SAVE, "Review changes"), f"action:taskloom_wizard:step:{STEP_REVIEW}")
         # Explicit, user-chosen discard: re-prefill from the stored task (and
@@ -916,6 +951,14 @@ def _wizard_render(draft: TaskDraft, owner_id: int | None = None) -> tuple[str, 
             builder.add_row("Maximum length…", f"input:{_WIZARD_PANEL}:maxlen")
             if draft.max_length:
                 builder.add_row("Clear maximum length", "action:taskloom_wizard:set:maxlen:none")
+            # The model this task generates with: the SAME setting the editor
+            # exposes, reachable in creation too — never creation-only.
+            lines.append("")
+            lines.append(f"**Model:** {task_wizard.routing_label(draft)}")
+            builder.add_row(
+                sym.label(sym.ICON_MODEL, "Model routing"),
+                f"action:taskloom_wizard:step:{STEP_MODEL}",
+            )
             if draft.source and definition is not None and definition.key == "bio":
                 # Source DISPLAY is opt-in and Bio-specific. The button always
                 # names the value it will set; the default is No, so a named
@@ -968,6 +1011,11 @@ def _wizard_render(draft: TaskDraft, owner_id: int | None = None) -> tuple[str, 
             sym.label(sym.OP_BACK, "Back"),
             f"action:taskloom_wizard:step:{_wizard_back_step(draft, back_step)}",
         )
+    elif step in (
+        STEP_MODEL, STEP_MODEL_PROVIDER, STEP_MODEL_NAME,
+        STEP_MODEL_FB_PROVIDER, STEP_MODEL_FB_NAME,
+    ):
+        _render_model_step(builder, lines, draft, step)
     elif step == STEP_SCHEDULE:
         lines.append("Scheduling is required.")
         lines.append("")
@@ -1121,7 +1169,12 @@ def _wizard_set_action(draft: TaskDraft, key: str) -> TaskDraft:
         step=STEP_CONTENT if definition.supports_ai else STEP_DETAILS,
         source="", language="", max_length=None, show_source=False,
         text="", post_send=task_wizard.POST_SEND_KEEP,
-        delete_after_minutes=0, notice="",
+        delete_after_minutes=0,
+        model_mode=task_wizard.task_model_routing.ROUTING_AUTO,
+        model_provider="", model_name="", fallback_enabled=False,
+        fallback_scope=task_wizard.task_model_routing.FALLBACK_SCOPE_SAME_PROVIDER,
+        fallback_entries=(), fallback_pick_provider="",
+        notice="",
     )
 
 
@@ -1130,6 +1183,8 @@ def _wizard_apply(draft: TaskDraft, field: str, raw: str) -> TaskDraft:
     try:
         if field == "action":
             return _wizard_set_action(draft, raw)
+        if field.startswith("model_") or field.startswith("fb_"):
+            return _apply_model_setting(draft, field, raw)
         if field == "mode":
             if raw not in (AI_MODE, STATIC_MODE):
                 raise TaskWizardError("choose a content mode")
@@ -1310,17 +1365,64 @@ async def _wizard_leave(draft: TaskDraft) -> tuple[str, str, list]:
     return f"Task #{draft.editing_task_id}", "_Left the editor; nothing was saved._", []
 
 
+def _field_provider(draft: TaskDraft, field: str, raw: str) -> str:
+    """The provider a model-page field refers to, or an empty string."""
+    if field in ("model_provider", "fb_provider"):
+        choices = _provider_choices()
+        try:
+            return choices[_model_index(raw, len(choices))]["name"]
+        except TaskWizardError:
+            return ""
+    if field == "model_name":
+        return draft.model_provider
+    if field == "fb_model":
+        return draft.fallback_pick_provider
+    return ""
+
+
 async def _wizard_action(event, extra: str, chat_id: int):
     """One action for every wizard mutation (set/step/create/cancel/reload)."""
     verb, _, value = (extra or "").partition(":")
     draft = _draft()
     if verb == "set":
         field, _, raw = value.partition(":")
+        provider = _field_provider(draft, field, raw)
+        if provider:
+            # Telegram model pages read the COMPLETE catalog through the same
+            # discovery path as the Model Tester, not only the process cache.
+            if field in ("model_provider", "fb_provider"):
+                await _show_loading(event, f"Loading the {provider} model catalog…")
+            await _ensure_model_catalog(provider)
         draft = _wizard_apply(draft, field, raw)
         _store(draft)
         return _wizard_render(draft)
     if verb == "step":
-        draft = draft.updated(step=value, notice="")
+        reset_page = value in (STEP_MODEL_NAME, STEP_MODEL_FB_NAME)
+        draft = draft.updated(
+            step=value,
+            notice="",
+            model_page=0 if reset_page else draft.model_page,
+        )
+        if reset_page:
+            provider = (
+                draft.fallback_pick_provider
+                if value == STEP_MODEL_FB_NAME
+                else draft.model_provider
+            )
+            await _show_loading(event, f"Loading the {provider} model catalog…")
+            await _ensure_model_catalog(provider)
+        _store(draft)
+        return _wizard_render(draft)
+    if verb == "refresh_models":
+        step = value or draft.step
+        provider = (
+            draft.fallback_pick_provider
+            if step == STEP_MODEL_FB_NAME
+            else draft.model_provider
+        )
+        await _show_loading(event, f"Refreshing the {provider} model catalog…")
+        entry = await _ensure_model_catalog(provider, refresh=True)
+        draft = draft.updated(notice=_refresh_notice(provider, entry))
         _store(draft)
         return _wizard_render(draft)
     if verb == "create":
@@ -1456,6 +1558,404 @@ def _wizard_input_handler(field: str):
         await _wizard_finish(notice, chat_id, msg_id, inline_chat_id, inline_msg_id)
 
     return _handler
+
+
+def _provider_choices() -> list[dict[str, str]]:
+    return task_wizard.task_model_routing.chat_provider_choices()
+
+
+def reset_model_catalog_cache() -> None:
+    """Drop the selector's discovered-catalog snapshots (tests/explicit reset)."""
+    _MODEL_CATALOGS.clear()
+
+
+async def _ensure_model_catalog(provider: str, *, refresh: bool = False) -> dict:
+    """Load one provider's COMPLETE chat catalog for the selector.
+
+    This uses the SAME ``model_discovery.fetch_models`` path as the Model
+    Tester and the catalog endpoints. Reading only the process cache was the
+    defect: with nothing to populate that cache, the selector silently showed
+    the curated two-model offline list. A newer complete discovery always
+    replaces the stored snapshot; a failed or partial one is returned with
+    its state so the panel can say so.
+    """
+    provider = " ".join(str(provider or "").split())[:64]
+    if not provider:
+        return {"models": [], "status": {"status": "unknown_provider"}, "at": 0.0}
+    cached = _MODEL_CATALOGS.get(provider)
+    if cached is not None and not refresh:
+        state = str((cached.get("status") or {}).get("status") or "")
+        ttl = _MODEL_CATALOG_TTL_S if state == "ok" else _MODEL_CATALOG_RETRY_S
+        if (time.monotonic() - float(cached.get("at") or 0.0)) < ttl:
+            return cached
+    models, status = await task_wizard.task_model_routing.discover_catalog_models(
+        provider, refresh=refresh
+    )
+    entry = {
+        "models": list(models),
+        "status": dict(status or {}),
+        "at": time.monotonic(),
+    }
+    _MODEL_CATALOGS[provider] = entry
+    return entry
+
+
+def _model_choices(provider: str) -> list[str]:
+    """The COMPLETE catalog-backed model list for one provider (never cut)."""
+    provider = " ".join(str(provider or "").split())
+    entry = _MODEL_CATALOGS.get(provider)
+    if entry is not None:
+        return list(entry.get("models") or [])
+    return task_wizard.task_model_routing.catalog_models(provider)
+
+
+def _model_catalog_status(provider: str) -> dict:
+    entry = _MODEL_CATALOGS.get(" ".join(str(provider or "").split()))
+    return dict(entry.get("status") or {}) if entry else {}
+
+
+def _catalog_state_line(provider: str, status: dict, count: int) -> str:
+    """Owner-facing state for a discovery result that is not plainly OK."""
+    state = str(status.get("status") or "")
+    if not state or state == "ok":
+        return ""
+    if state == "unknown_provider":
+        return "This provider is not supported."
+    if state == "no_key":
+        return (
+            f"No API key is configured for {provider}; showing the offline "
+            f"list of {count} model(s)."
+        )
+    if state == "incomplete":
+        return (
+            "Live discovery did not finish; its partial result was discarded. "
+            f"Showing the offline list of {count} model(s). Press Refresh to retry."
+        )
+    if state == "empty":
+        return (
+            f"The provider returned no chat-capable model; showing the offline "
+            f"list of {count} model(s). Press Refresh to retry."
+            if count
+            else "The provider returned no chat-capable model. Press Refresh to retry."
+        )
+    return (
+        f"Live discovery failed ({state}). Showing the offline list of "
+        f"{count} model(s). Press Refresh to retry."
+        if count
+        else f"Live discovery failed ({state}). Press Refresh to retry."
+    )
+
+
+def _refresh_notice(provider: str, entry: dict) -> str:
+    state = str((entry.get("status") or {}).get("status") or "")
+    count = len(entry.get("models") or [])
+    if state == "ok":
+        return f"{sym.OP_REFRESH} {provider}: {count} models discovered."
+    if state == "no_key":
+        return f"{sym.STATE_FAILED} No API key for {provider}; the offline list is shown."
+    if state == "incomplete":
+        return (
+            f"{sym.STATE_FAILED} Discovery did not finish; the partial result was "
+            "discarded."
+        )
+    return f"{sym.STATE_FAILED} Discovery failed ({state or 'error'})."
+
+
+async def _show_loading(event, text: str) -> None:
+    """Show an honest loading line on the SAME panel before a network read."""
+    if event is None:
+        return
+    try:
+        await event.edit(text)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return
+
+
+def _model_index(raw: str, length: int) -> int:
+    """A button's own list index, or a refusal (never a guessed model)."""
+    try:
+        index = int(str(raw or "").strip())
+    except (TypeError, ValueError) as exc:
+        raise TaskWizardError("choose one of the listed models") from exc
+    if not 0 <= index < length:
+        raise TaskWizardError("the model catalog changed; open the list again")
+    return index
+
+
+def _render_model_step(builder, lines: list[str], draft: TaskDraft, step: str) -> None:
+    """Render the model-routing pages from the draft and the live catalog."""
+    routing = task_wizard.task_model_routing
+    manual = draft.model_mode == routing.ROUTING_MANUAL
+    if step == STEP_MODEL:
+        lines.append("Which AI model should generate this task's content?")
+        lines.append("")
+        lines.append(f"**Mode:** {'Manual selection' if manual else 'Auto (default routing)'}")
+        if manual:
+            lines.append(
+                f"**Primary:** {draft.model_provider or '— none —'}"
+                f"/{draft.model_name or '— none —'}"
+            )
+            lines.append(f"**Fallback:** {'On' if draft.fallback_enabled else 'Off'}")
+            if draft.fallback_enabled:
+                scope = (
+                    "same provider"
+                    if draft.fallback_scope == routing.FALLBACK_SCOPE_SAME_PROVIDER
+                    else "cross-provider"
+                )
+                lines.append(f"**Scope:** {scope}")
+                lines.append("**Order:**")
+                if draft.model_provider and draft.model_name:
+                    lines.append(f"1. {draft.model_provider}/{draft.model_name} (primary)")
+                for number, (provider, model) in enumerate(draft.fallback_entries, start=2):
+                    lines.append(f"{number}. {provider}/{model}")
+                if not draft.fallback_entries:
+                    lines.append("_No alternates yet._")
+        problem = task_wizard.routing_problem(draft)
+        if problem and manual and draft.model_name:
+            lines.append("")
+            lines.append(f"_{problem}_")
+        builder.add_row(
+            "Auto (default routing)", "action:taskloom_wizard:set:model_mode:auto"
+        )
+        builder.add_row(
+            "Manual: choose provider…", "action:taskloom_wizard:set:model_mode:manual"
+        )
+        if manual and draft.model_provider:
+            builder.add_row(
+                "Choose the exact model…",
+                f"action:taskloom_wizard:step:{STEP_MODEL_NAME}",
+            )
+            builder.add_row(
+                "Fallback: " + ("Off" if draft.fallback_enabled else "On"),
+                "action:taskloom_wizard:set:model_fallback:"
+                + ("0" if draft.fallback_enabled else "1"),
+            )
+            if draft.fallback_enabled:
+                same_scope = (
+                    draft.fallback_scope == routing.FALLBACK_SCOPE_SAME_PROVIDER
+                )
+                builder.add_row(
+                    "Scope: cross-provider" if same_scope else "Scope: same provider",
+                    "action:taskloom_wizard:set:model_scope:"
+                    + ("cross" if same_scope else "same"),
+                )
+                if len(draft.fallback_entries) < routing.MAX_FALLBACKS:
+                    builder.add_row(
+                        "Add fallback…",
+                        f"action:taskloom_wizard:step:{STEP_MODEL_FB_PROVIDER}",
+                    )
+                for position, (provider, model) in enumerate(draft.fallback_entries):
+                    number = position + 1
+                    lines.append(f"_{number}. {provider}/{model}_")
+                    if position > 0:
+                        builder.add_row(
+                            f"Up {number}",
+                            f"action:taskloom_wizard:set:fb_up:{position}",
+                        )
+                    if position + 1 < len(draft.fallback_entries):
+                        builder.add_row(
+                            f"Down {number}",
+                            f"action:taskloom_wizard:set:fb_down:{position}",
+                        )
+                    builder.add_row(
+                        f"Remove {number}",
+                        f"action:taskloom_wizard:set:fb_del:{position}",
+                    )
+        builder.add_row(
+            sym.label(sym.OP_BACK, "Back"),
+            f"action:taskloom_wizard:step:{_wizard_back_step(draft, STEP_DETAILS)}",
+        )
+        return
+    if step in (STEP_MODEL_PROVIDER, STEP_MODEL_FB_PROVIDER):
+        fallback = step == STEP_MODEL_FB_PROVIDER
+        lines.append(
+            "Choose the fallback provider." if fallback else "Choose the primary provider."
+        )
+        lines.append("")
+        choices = _provider_choices()
+        if not choices:
+            lines.append("_No AI provider is supported in this build._")
+        verb = "fb_provider" if fallback else "model_provider"
+        for index, item in enumerate(choices):
+            builder.add_row(
+                item["display_name"], f"action:taskloom_wizard:set:{verb}:{index}"
+            )
+        builder.add_row(
+            sym.label(sym.OP_BACK, "Back"),
+            f"action:taskloom_wizard:step:{STEP_MODEL}",
+        )
+        return
+    fallback = step == STEP_MODEL_FB_NAME
+    provider = draft.fallback_pick_provider if fallback else draft.model_provider
+    lines.append(f"Choose the exact model from {provider or '—'}.")
+    lines.append("")
+    models = _model_choices(provider)
+    page_size = max(1, int(routing.MAX_MODEL_CHOICES))
+    total_pages = max(1, (len(models) + page_size - 1) // page_size)
+    page = max(0, min(int(draft.model_page or 0), total_pages - 1))
+    start = page * page_size
+    page_models = models[start:start + page_size]
+    if models:
+        lines.append(f"_{len(models)} models · page {page + 1}/{total_pages}_")
+    state_line = _catalog_state_line(
+        provider, _model_catalog_status(provider), len(models)
+    )
+    if state_line:
+        lines.append("")
+        lines.append(f"_{state_line}_")
+    if not models:
+        lines.append("")
+        lines.append("_No chat model catalog is available for this provider._")
+    verb = "fb_model" if fallback else "model_name"
+    for offset, model in enumerate(page_models):
+        index = start + offset
+        builder.add_row(model[:48], f"action:taskloom_wizard:set:{verb}:{index}")
+    if page > 0:
+        builder.add_row(
+            sym.label(sym.OP_BACK, "Previous models"),
+            f"action:taskloom_wizard:set:model_page:{page - 1}",
+        )
+    if page + 1 < total_pages:
+        builder.add_row(
+            sym.label(sym.OP_NEXT, "More models"),
+            f"action:taskloom_wizard:set:model_page:{page + 1}",
+        )
+    builder.add_row(
+        sym.label(sym.OP_REFRESH, "Refresh model catalog"),
+        f"action:taskloom_wizard:refresh_models:{step}",
+    )
+    builder.add_row(
+        sym.label(sym.OP_BACK, "Back"),
+        f"action:taskloom_wizard:step:{STEP_MODEL}",
+    )
+
+
+def _apply_model_setting(draft: TaskDraft, field: str, raw: str) -> TaskDraft:
+    """Apply ONE model-routing choice; every value comes from the catalog."""
+    routing = task_wizard.task_model_routing
+    if field == "model_mode":
+        mode = (raw or "").strip()
+        if mode == routing.ROUTING_AUTO:
+            return draft.updated(
+                model_mode=routing.ROUTING_AUTO,
+                model_provider="",
+                model_name="",
+                fallback_enabled=False,
+                fallback_entries=(),
+                fallback_pick_provider="",
+                model_page=0,
+                step=STEP_MODEL,
+                notice="",
+            )
+        if mode != routing.ROUTING_MANUAL:
+            raise TaskWizardError("unknown model mode")
+        if not _provider_choices():
+            raise TaskWizardError("no AI provider is supported in this build")
+        return draft.updated(
+            model_mode=routing.ROUTING_MANUAL,
+            model_page=0,
+            step=STEP_MODEL_PROVIDER,
+            notice="",
+        )
+    if field == "model_provider":
+        choices = _provider_choices()
+        provider = choices[_model_index(raw, len(choices))]["name"]
+        entries = draft.fallback_entries
+        notice = ""
+        if draft.fallback_scope == routing.FALLBACK_SCOPE_SAME_PROVIDER:
+            kept = tuple(entry for entry in entries if entry[0] == provider)
+            if len(kept) != len(entries):
+                entries = kept
+                notice = (
+                    "Same-provider fallback removed entries from another "
+                    "provider; add them again or switch the scope."
+                )
+        return draft.updated(
+            model_provider=provider,
+            model_name="",
+            fallback_entries=entries,
+            model_page=0,
+            step=STEP_MODEL_NAME,
+            notice=notice,
+        )
+    if field == "model_name":
+        models = _model_choices(draft.model_provider)
+        model = models[_model_index(raw, len(models))]
+        trial = draft.updated(model_name=model, step=STEP_MODEL, notice="")
+        problem = task_wizard.routing_problem(trial)
+        if problem:
+            raise TaskWizardError(problem)
+        return trial
+    if field == "model_page":
+        try:
+            page = int(str(raw or "").strip())
+        except (TypeError, ValueError) as exc:
+            raise TaskWizardError("choose one of the listed model pages") from exc
+        return draft.updated(model_page=max(0, page), notice="")
+    if field == "model_fallback":
+        enabled = raw.strip() == "1"
+        return draft.updated(
+            fallback_enabled=enabled,
+            fallback_entries=draft.fallback_entries if enabled else (),
+            step=STEP_MODEL,
+            notice="",
+        )
+    if field == "model_scope":
+        scope = routing.FALLBACK_SCOPE_SAME_PROVIDER if raw.strip() in {"same", "same_provider"} else routing.FALLBACK_SCOPE_CROSS_PROVIDER
+        entries = draft.fallback_entries
+        notice = ""
+        if scope == routing.FALLBACK_SCOPE_SAME_PROVIDER:
+            kept = tuple(entry for entry in entries if entry[0] == draft.model_provider)
+            if len(kept) != len(entries):
+                entries = kept
+                notice = "Same-provider scope removed entries from another provider."
+        return draft.updated(
+            fallback_scope=scope, fallback_entries=entries, step=STEP_MODEL, notice=notice
+        )
+    if field == "fb_provider":
+        choices = _provider_choices()
+        provider = choices[_model_index(raw, len(choices))]["name"]
+        if draft.fallback_scope == routing.FALLBACK_SCOPE_SAME_PROVIDER and provider != draft.model_provider:
+            raise TaskWizardError(
+                "same-provider fallback only accepts the primary provider's models"
+            )
+        return draft.updated(
+            fallback_pick_provider=provider,
+            model_page=0,
+            step=STEP_MODEL_FB_NAME,
+            notice="",
+        )
+    if field == "fb_model":
+        models = _model_choices(draft.fallback_pick_provider)
+        model = models[_model_index(raw, len(models))]
+        entries = list(draft.fallback_entries) + [(draft.fallback_pick_provider, model)]
+        trial = draft.updated(
+            fallback_entries=tuple(entries),
+            fallback_pick_provider="",
+            model_page=0,
+            step=STEP_MODEL,
+            notice="",
+        )
+        problem = task_wizard.routing_problem(trial)
+        if problem:
+            raise TaskWizardError(problem)
+        return trial
+    if field in ("fb_up", "fb_down", "fb_del"):
+        entries = list(draft.fallback_entries)
+        position = _model_index(raw, len(entries))
+        if field == "fb_del":
+            entries.pop(position)
+        else:
+            target = position - 1 if field == "fb_up" else position + 1
+            if not 0 <= target < len(entries):
+                raise TaskWizardError("that fallback is already at the edge of the order")
+            entries[position], entries[target] = entries[target], entries[position]
+        return draft.updated(
+            fallback_entries=tuple(entries), step=STEP_MODEL, notice=""
+        )
+    raise TaskWizardError("unknown model setting")
 
 
 def _parse_weekly(text: str) -> tuple[int, str]:

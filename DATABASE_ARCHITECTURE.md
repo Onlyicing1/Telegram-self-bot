@@ -175,7 +175,7 @@ the one-paste block).** Five migrations are deliberately outside parts 1–18:
 `20261117123943_create_evidence_foundation.sql` (single-source evidence
 tables), its separately applied hardening file
 `20261117124032_harden_evidence_privileges.sql` (service-role-only grants and
-policies), `20261210100016_add_task_model_routing.sql` (the task-level route,
+policies), `20261209000000_add_task_model_routing.sql` (the task-level route,
 §15) and `20261210100017_add_occurrence_model_routing.sql` (the immutable
 occurrence snapshot, §16.2). A fresh manual setup that pastes only §31.3 must
 run these files afterwards. The occurrence file matches the verified live
@@ -4629,7 +4629,7 @@ migration has been applied for this table.
 
 ## 15. ai_tasks
 
-Durable owner-scoped AI task definitions for the scheduler. This table exists in the repository migration `supabase/migrations/20260829000001_create_ai_tasks.sql`. The live project also carries `model_routing` (owner-verified); the exact remote migration version for that column is not present in the repository history, so `20261210100016_add_task_model_routing.sql` is the forward-only repository reconciliation and must be treated as unapplied there.
+Durable owner-scoped AI task definitions for the scheduler. This table exists in the repository migration `supabase/migrations/20260829000001_create_ai_tasks.sql`. The live project also carries `model_routing` (owner-verified). The repository migration is `20261209000000_add_task_model_routing.sql`; the exact version recorded in the remote migration history is not present in this repository, so the filename is the reconciliation artifact, not a claim about that remote version. The file is additive and idempotent.
 
 | Column | Type | Nullable | Default / constraint |
 |---|---|---:|---|
@@ -4648,7 +4648,7 @@ Durable owner-scoped AI task definitions for the scheduler. This table exists in
 | `updated_at` | `timestamptz` | NO | `now()` |
 | `terminal_at` | `timestamptz` | YES | Terminal lifecycle timestamp |
 | `ai_instruction` | `text` | YES | Explicit bounded natural-language instruction for future per-occurrence AI preparation; never an executable action; max 4,096 UTF-8 characters in application contract |
-| `model_routing` | `jsonb` | NO | `'{}'`; CHECK `jsonb_typeof(model_routing) = 'object'`. `{}` = inherit the global provider selection. A manual route is the bounded object `{mode:'manual', provider, model, fallback:{enabled, scope, candidates}}`; `scope` is `same_provider` or `any_provider`, and an enabled fallback with an empty `candidates` list means “the primary pair only”. Added by `20261210100016_add_task_model_routing.sql`; copied ONCE into each new occurrence (§16) |
+| `model_routing` | `jsonb` | NO | `'{}'`; CHECK `jsonb_typeof(model_routing) = 'object'`. `{}` = auto (the existing owner-wide routing). Manual is `{mode:'manual', provider, model, fallback:<boolean>, fallback_scope:'same_provider'|'cross_provider', fallbacks:[{provider, model}]}`. Added by `20261209000000_add_task_model_routing.sql`; copied ONCE into each new occurrence (§16.2) |
 
 ### Event trigger spec (schedule_type `event`)
 
@@ -4802,9 +4802,10 @@ The live project records migration version `20261210100017`
 `jsonb NOT NULL DEFAULT '{}'::jsonb` plus the object CHECK. The repository file
 `supabase/migrations/20261210100017_add_occurrence_model_routing.sql` records
 the same change; it is idempotent, so it is a no-op on the already-migrated
-project.
+project. The task-level contract and its catalog validation live in
+`backend/ai/task_model_routing.py`.
 
-`backend/ai/task_routing.py` owns the bounded document and the snapshot rules:
+`backend/ai/task_model_routing.py` owns the bounded document and the snapshot rules:
 
 * **Creation** — `TaskRepository.create_occurrence` copies the task's current
   `model_routing` into the new row. A caller may supply an explicit snapshot;
@@ -4820,9 +4821,12 @@ project.
 * **Execution** — `AIActionPreparator` passes the snapshot to
   `ProviderManager.chat(routing=...)`. The manager treats it as a constraint:
   it still owns eligibility, cooldown, retry and fallback, but it never adds a
-  provider or model the owner did not configure. An enabled fallback with no
-  candidates means the primary pair only; the response metadata reports
-  `empty_fallback: true` instead of implying a fallback occurred.
+  provider or model the owner did not configure. A pair already attempted in
+  the same execution is skipped (`attempted_in_this_execution`), and an
+  enabled fallback with no configured alternate attempts the primary only.
+  The response evidence carries the exact `configured_fallbacks` list (empty
+  when none are configured) and `fallback_occurred: false`, so an empty
+  fallback is explicit rather than presented as a fallback attempt.
 
 No historical row was backfilled, and no second scheduler, executor or router
 was added.

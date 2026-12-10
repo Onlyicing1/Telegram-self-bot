@@ -25,7 +25,6 @@ from backend.ai.scheduling import (
     parse_schedule,
 )
 from backend.ai.task_candidate import TaskCandidate
-from backend.ai.task_routing import model_routing_error
 from backend.ai.task_contract import (
     CONDITION_KEY,
     AIInstruction,
@@ -559,11 +558,12 @@ class TaskCreationService:
         payload = {key: candidate[key] for key in required}
         if normalized_actions is not None:
             payload["actions"] = normalized_actions
-        if candidate.get("model_routing") is not None:
-            routing_error = model_routing_error(candidate["model_routing"])
-            if routing_error:
-                raise _invalid(routing_error)
-            payload["model_routing"] = candidate["model_routing"]
+        if candidate.get("model_routing"):
+            from backend.ai.task_model_routing import TaskModelRoutingError, normalize_routing
+            try:
+                payload["model_routing"] = normalize_routing(candidate["model_routing"])
+            except TaskModelRoutingError as exc:
+                raise _invalid(str(exc)) from exc
         if candidate.get("ai_instruction") is not None:
             instruction = candidate["ai_instruction"]
             if isinstance(instruction, dict):

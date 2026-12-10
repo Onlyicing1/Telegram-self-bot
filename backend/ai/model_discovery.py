@@ -17,6 +17,8 @@ Behavior:
     lists) is used so the UI still has models to show.
   - Pagination: a provider whose ``/models`` contract paginates is
     followed to its last page (currently Gemini's ``nextPageToken``).
+    A chain that does not finish is reported ``incomplete`` and its
+    partial page set is discarded, never published as the catalog.
     Providers that return the complete catalog in one response
     (OpenRouter, OpenAI, Groq, Mistral, Cerebras, ...) need no paging —
     for those the single response IS the complete list, so a "missing
@@ -59,6 +61,17 @@ _MAX_DISCOVERY_PAGES = 10
 _model_cache: dict[str, dict[str, Any]] = {}  # provider_name -> {"models": [...], "timestamp": float}
 _locks: dict[str, asyncio.Lock] = {}
 _last_source: dict[str, str] = {}  # provider_name -> "api" | "fallback"
+
+# Structured outcome of the most recent discovery. ``source`` alone cannot
+# distinguish a live catalog from a curated one (both can be non-empty), an
+# API that returned nothing usable from an API that failed, or a COMPLETE
+# paginated catalog from a partial one. The status is what makes those
+# states distinguishable without inventing a second catalog.
+_DISCOVERY_OK = "ok"
+_DISCOVERY_EMPTY = "empty"
+_DISCOVERY_ERROR = "error"
+_DISCOVERY_INCOMPLETE = "incomplete"
+_last_status: dict[str, str] = {}  # provider_name -> one of the constants above
 
 # Substrings that identify models NOT usable for normal text chat.
 #
@@ -291,6 +304,20 @@ def get_last_fetch_source(provider_name: str) -> str:
     return _last_source.get(provider_name, "")
 
 
+def get_last_fetch_status(provider_name: str) -> str:
+    """Return the structured outcome of the most recent fetch.
+
+    ``ok``       — the provider answered with a COMPLETE catalog.
+    ``empty``    — the provider answered, but no chat-capable model exists.
+    ``error``    — the request failed (network, auth, HTTP, parse).
+    ``incomplete`` — pagination did not finish, so the partial page set was
+                     discarded instead of being published as a catalog.
+
+    Empty string means no fetch has run in this process.
+    """
+    return _last_status.get(provider_name, "")
+
+
 def reset_fetch_source(provider_name: str) -> None:
     """Forget a provider's recorded provenance before a fresh fetch.
 
@@ -299,6 +326,7 @@ def reset_fetch_source(provider_name: str) -> None:
     answer is "unknown" rather than a stale claim.
     """
     _last_source.pop(provider_name, None)
+    _last_status.pop(provider_name, None)
 
 
 def _config_fingerprint(api_key: str, base_url: str) -> str:
@@ -321,62 +349,89 @@ async def fetch_models(
 
     Returns a list of chat-capable ModelInfo objects. Caches results
     for the configured TTL. Falls back to the centralized catalog when
-    the API is unreachable or returns no chat-capable models.
+    the API is unreachable, returns no chat-capable models, or does not
+    finish paginating; ``get_last_fetch_status`` reports which case it
+    was.
     """
-    now = time.time()
     fingerprint = _config_fingerprint(api_key, base_url)
-    cached = _model_cache.get(provider_name)
-    if (
-        not force_refresh
-        and cached
-        and cached.get("fingerprint") == fingerprint
-        and (now - cached["timestamp"]) < _CACHE_TTL
-    ):
-        return cached["models"]
 
-    async with _get_lock(provider_name):
+    def _cache_hit() -> bool:
         cached = _model_cache.get(provider_name)
-        if (
+        return bool(
             not force_refresh
             and cached
             and cached.get("fingerprint") == fingerprint
             and (time.time() - cached["timestamp"]) < _CACHE_TTL
-        ):
-            return cached["models"]
+        )
+
+    if _cache_hit():
+        return _remember_cached(provider_name)
+
+    async with _get_lock(provider_name):
+        if _cache_hit():
+            return _remember_cached(provider_name)
 
         if provider_name == "gemini":
-            models = await _fetch_gemini_models(api_key, base_url)
+            models, status = await _fetch_gemini_models(api_key, base_url)
         else:
-            models = await _fetch_openai_compat_models(provider_name, api_key, base_url)
+            models, status = await _fetch_openai_compat_models(provider_name, api_key, base_url)
 
-        if not models:
-            fallback = _build_fallback_models(provider_name)
-            if fallback:
-                logger.info("Model discovery: %s API empty/unreachable — using fallback catalog (%d models)",
-                            provider_name, len(fallback))
-                _last_source[provider_name] = "fallback"
+        # Only a COMPLETE, non-empty API catalog is published as the live one.
+        # A partial page set or a failed request is never cached or published
+        # as "the catalog": the curated offline list is the honest degraded
+        # answer, and the structured status records WHICH state produced it.
+        if models and status == _DISCOVERY_OK:
+            _last_source[provider_name] = "api"
+            _last_status[provider_name] = _DISCOVERY_OK
             _model_cache[provider_name] = {
-                "models": fallback,
+                "models": models,
                 "timestamp": time.time(),
                 "fingerprint": fingerprint,
+                "status": _DISCOVERY_OK,
             }
-            return fallback
+            return models
 
-        _last_source[provider_name] = "api"
+        if status == _DISCOVERY_OK:
+            status = _DISCOVERY_EMPTY
+        fallback = _build_fallback_models(provider_name)
+        _last_status[provider_name] = status
+        if fallback:
+            logger.info(
+                "Model discovery: %s %s — using fallback catalog (%d models)",
+                provider_name, status, len(fallback),
+            )
+            _last_source[provider_name] = "fallback"
+        else:
+            _last_source.pop(provider_name, None)
         _model_cache[provider_name] = {
-            "models": models,
+            "models": fallback,
             "timestamp": time.time(),
             "fingerprint": fingerprint,
+            "status": status,
         }
-        return models
+        return fallback
+
+
+def _remember_cached(provider_name: str) -> list[ModelInfo]:
+    """Serve one cache entry and re-state its provenance consistently."""
+    cached = _model_cache[provider_name]
+    status = str(cached.get("status") or _DISCOVERY_OK)
+    _last_status[provider_name] = status
+    _last_source[provider_name] = "api" if status == _DISCOVERY_OK else "fallback"
+    return cached["models"]
 
 
 async def _fetch_openai_compat_models(
     provider_name: str,
     api_key: str,
     base_url: str,
-) -> list[ModelInfo]:
-    """Fetch models from an OpenAI-compatible /models endpoint."""
+) -> tuple[list[ModelInfo], str]:
+    """Fetch models from an OpenAI-compatible /models endpoint.
+
+    Returns ``(models, status)``. The OpenAI-compatible contract returns the
+    complete catalog in one response, so a non-200 or a transport/parse
+    failure is an ``error`` — never an empty catalog.
+    """
     url = f"{base_url}/models"
     headers = {"Authorization": f"Bearer {api_key}"}
 
@@ -388,7 +443,7 @@ async def _fetch_openai_compat_models(
             resp = await client.get(url, headers=headers)
             if resp.status_code != 200:
                 logger.warning("Model discovery: %s returned %d", provider_name, resp.status_code)
-                return []
+                return [], _DISCOVERY_ERROR
 
             data = resp.json()
             raw_models = data.get("data", [])
@@ -432,14 +487,14 @@ async def _fetch_openai_compat_models(
                 ))
 
             models.sort(key=lambda m: m.name.lower())
-            return models
+            return models, _DISCOVERY_OK
 
     except Exception as exc:
         logger.warning("Model discovery: %s fetch failed: %s", provider_name, exc)
-        return []
+        return [], _DISCOVERY_ERROR
 
 
-async def _fetch_gemini_models(api_key: str, base_url: str) -> list[ModelInfo]:
+async def _fetch_gemini_models(api_key: str, base_url: str) -> tuple[list[ModelInfo], str]:
     """Fetch models from the Gemini API, following ``nextPageToken``.
 
     The Gemini ``/models`` contract paginates: a response may carry a
@@ -447,6 +502,12 @@ async def _fetch_gemini_models(api_key: str, base_url: str) -> list[ModelInfo]:
     remaining models. Reading only the first page silently hides every
     model beyond it, so the full chain is followed (bounded by
     ``_MAX_DISCOVERY_PAGES``).
+
+    A chain that does not finish — a later page fails, or the bound is hit
+    with a token still pending — is ``incomplete`` and its partial page set
+    is DISCARDED. Publishing those models as the catalog silently hides
+    every model on the missing pages; the caller falls back to the curated
+    list and reports the incomplete status instead.
 
     The token is opaque (base64url, may contain ``+``/``/``/``=``), so it is
     passed as an httpx query PARAMETER — raw concatenation let a ``+`` decode
@@ -457,6 +518,8 @@ async def _fetch_gemini_models(api_key: str, base_url: str) -> list[ModelInfo]:
     models: list[ModelInfo] = []
     seen: set[str] = set()
     page_token = ""
+    pages_read = 0
+    complete = False
     url = f"{base_url}/models"
     headers = {"x-goog-api-key": api_key}
 
@@ -465,14 +528,19 @@ async def _fetch_gemini_models(api_key: str, base_url: str) -> list[ModelInfo]:
             timeout=15,
             **egress.async_client_kwargs("ai_discovery", "gemini"),
         ) as client:
-            for _ in range(_MAX_DISCOVERY_PAGES):
+            while pages_read < _MAX_DISCOVERY_PAGES:
                 params: dict[str, Any] = {"pageSize": 100}
                 if page_token:
                     params["pageToken"] = page_token
                 resp = await client.get(url, params=params, headers=headers)
                 if resp.status_code != 200:
-                    logger.warning("Model discovery: gemini returned %d", resp.status_code)
-                    break
+                    logger.warning(
+                        "Model discovery: gemini returned %d on page %d of %d",
+                        resp.status_code, pages_read + 1, _MAX_DISCOVERY_PAGES,
+                    )
+                    return [], (
+                        _DISCOVERY_ERROR if pages_read == 0 else _DISCOVERY_INCOMPLETE
+                    )
 
                 data = resp.json()
                 for m in data.get("models", []):
@@ -501,21 +569,26 @@ async def _fetch_gemini_models(api_key: str, base_url: str) -> list[ModelInfo]:
                         capabilities=list(m.get("supportedGenerationMethods", [])),
                     ))
 
+                pages_read += 1
                 page_token = str(data.get("nextPageToken") or "")
                 if not page_token:
+                    complete = True
                     break
-            else:
-                logger.warning(
-                    "Model discovery: gemini pagination stopped at the %d-page bound",
-                    _MAX_DISCOVERY_PAGES,
-                )
+
+        if not complete:
+            logger.warning(
+                "Model discovery: gemini pagination still had a page token after "
+                "%d pages — discarding the partial catalog",
+                _MAX_DISCOVERY_PAGES,
+            )
+            return [], _DISCOVERY_INCOMPLETE
 
         models.sort(key=lambda m: m.name.lower())
-        return models
+        return models, _DISCOVERY_OK
 
     except Exception as exc:
         logger.warning("Model discovery: gemini fetch failed: %s", exc)
-        return []
+        return [], _DISCOVERY_ERROR
 
 
 def get_cached_models(provider_name: str) -> list[ModelInfo]:
@@ -531,9 +604,11 @@ def clear_cache(provider_name: str | None = None) -> None:
     if provider_name is None:
         _model_cache.clear()
         _last_source.clear()
+        _last_status.clear()
     else:
         _model_cache.pop(provider_name, None)
         _last_source.pop(provider_name, None)
+        _last_status.pop(provider_name, None)
 
 
 def get_api_key_for_provider(provider_name: str) -> str:

@@ -474,6 +474,11 @@ class TaskScheduler:
             delta = (hint - datetime.now(timezone.utc)).total_seconds()
         except TypeError:
             return WAKE_INTERVAL_SECONDS
+        if delta <= 0:
+            # A due task that could not advance must not turn the loop into a
+            # one-second poll. The next wake still re-reads it; invalid state
+            # is retried at the normal poll ceiling, not continuously.
+            return WAKE_INTERVAL_SECONDS
         return max(MIN_WAKE_SECONDS, min(WAKE_INTERVAL_SECONDS, delta))
 
     async def run(self) -> None:
