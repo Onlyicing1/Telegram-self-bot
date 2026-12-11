@@ -729,7 +729,11 @@ def draft_from_task(task: Any, *, step: str = STEP_SCHEDULE) -> TaskDraft:
     raw_routing = getattr(task, "model_routing", None)
     if raw_routing:
         try:
-            stored_routing = task_model_routing.normalize_routing(raw_routing)
+            # Reopening an existing task shows the STORED route even while the
+            # catalog is degraded; the save path re-proves the catalog pair.
+            stored_routing = task_model_routing.normalize_routing(
+                raw_routing, require_catalog=False
+            )
         except task_model_routing.TaskModelRoutingError as exc:
             raise TaskWizardError(
                 f"this task's stored model routing is invalid: {exc}"

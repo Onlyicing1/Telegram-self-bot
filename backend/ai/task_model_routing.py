@@ -38,6 +38,20 @@ FALLBACK_SCOPE_SAME_PROVIDER = "same_provider"
 FALLBACK_SCOPE_CROSS_PROVIDER = "cross_provider"
 FALLBACK_SCOPES = (FALLBACK_SCOPE_SAME_PROVIDER, FALLBACK_SCOPE_CROSS_PROVIDER)
 
+# ── routing failure taxonomy ────────────────────────────────────────────────
+# Every condition that can stop a manual route is named separately. They are
+# persisted as the occurrence's failure reason, so an operator can tell a
+# broken stored route from a degraded catalog, an unregistered provider, a
+# cooling provider, an already-attempted pair, an empty configured fallback
+# list, or a real provider request failure.
+ROUTING_REASON_INVALID = "invalid_model_routing"
+ROUTING_REASON_CATALOG_UNAVAILABLE = "catalog_unavailable"
+ROUTING_REASON_NOT_REGISTERED = "not_registered"
+ROUTING_REASON_COOLING_DOWN = "cooling_down"
+ROUTING_REASON_ATTEMPTED = "attempted_in_this_execution"
+ROUTING_REASON_NO_CANDIDATE = "no_remaining_configured_candidate"
+ROUTING_REASON_REQUEST_FAILED = "provider_request_failed"
+
 #: Bounded, ordered fallback list (the same small bound the action chain has).
 MAX_FALLBACKS = 4
 #: How many models the wizard offers per provider page.
@@ -49,7 +63,17 @@ _FIELDS = frozenset(
 
 
 class TaskModelRoutingError(ValueError):
-    """The selected provider/model/fallback cannot be stored as a definition."""
+    """The selected provider/model/fallback cannot be stored as a definition.
+
+    ``reason`` is the bounded taxonomy value. Structural problems are ALWAYS
+    ``invalid_model_routing``; a definition-time pair that cannot be proven
+    because no authoritative catalog is available is ``catalog_unavailable``
+    (never mislabelled as a malformed definition).
+    """
+
+    def __init__(self, message: str, *, reason: str = ROUTING_REASON_INVALID) -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 def _clean(value: Any, limit: int = 128) -> str:
@@ -98,24 +122,52 @@ def _catalog_ids(items: Any) -> list[str]:
     return unique
 
 
+def catalog_snapshot(provider: str) -> tuple[list[str], bool]:
+    """One provider's chat catalog plus whether it is AUTHORITATIVE.
+
+    The cached live-discovery answer counts as authoritative only when the
+    discovery that produced it completed with status ``ok`` and source
+    ``api``. The curated offline list is still usable for the selector, but it
+    is explicitly non-authoritative: it can never prove that a live-only model
+    does not exist.
+    """
+    from backend.ai.model_discovery import (
+        fallback_models,
+        get_cached_models,
+        get_last_fetch_source,
+        get_last_fetch_status,
+    )
+
+    provider = _clean(provider, 64)
+    if not provider:
+        return [], False
+    try:
+        cached = get_cached_models(provider) or []
+    except Exception:  # noqa: BLE001 — a catalog read never breaks validation
+        cached = []
+    if cached:
+        ids = _catalog_ids(cached)
+        authoritative = (
+            bool(ids)
+            and get_last_fetch_status(provider) == "ok"
+            and get_last_fetch_source(provider) == "api"
+        )
+        return ids, authoritative
+    try:
+        items = fallback_models(provider) or []
+    except Exception:  # noqa: BLE001
+        items = []
+    return _catalog_ids(items), False
+
+
 def catalog_models(provider: str) -> list[str]:
-    """The provider's authoritative chat model list (never invented).
+    """The provider's chat model list from the ONE existing catalog source.
 
     Uses the cached live-discovery catalog when present, else the curated
     offline catalog — the SAME two sources the provider/router already use.
     Non-chat model families are filtered out by the existing classifier.
     """
-    from backend.ai.model_discovery import fallback_models, get_cached_models
-
-    provider = _clean(provider, 64)
-    if not provider:
-        return []
-    try:
-        cached = get_cached_models(provider) or []
-    except Exception:  # noqa: BLE001 — a catalog read never breaks validation
-        cached = []
-    items = list(cached) if cached else list(fallback_models(provider))
-    return _catalog_ids(items)
+    return catalog_snapshot(provider)[0]
 
 
 async def discover_catalog_models(
@@ -180,7 +232,34 @@ def valid_pair(provider: str, model: str) -> bool:
     return model in catalog_models(provider)
 
 
-def _pair(value: Any) -> tuple[str, str]:
+def _pair_problem(provider: str, model: str) -> tuple[str, str]:
+    """``(reason, message)`` for an unverifiable pair (``("", "")`` when OK).
+
+    A model absent from an AUTHORITATIVE catalog is not registered. A model
+    absent from a curated/empty catalog is NOT called invented: the catalog is
+    unavailable for proof, which is its own outcome.
+    """
+    if not known_provider(provider):
+        return (
+            ROUTING_REASON_NOT_REGISTERED,
+            f"'{provider}/{model}' is not an available model in the provider catalog",
+        )
+    ids, authoritative = catalog_snapshot(provider)
+    if model in ids:
+        return "", ""
+    if authoritative:
+        return (
+            ROUTING_REASON_NOT_REGISTERED,
+            f"'{provider}/{model}' is not an available model in the provider catalog",
+        )
+    return (
+        ROUTING_REASON_CATALOG_UNAVAILABLE,
+        f"the provider catalog is unavailable or not authoritative, so "
+        f"'{provider}/{model}' cannot be verified",
+    )
+
+
+def _pair(value: Any, *, require_catalog: bool = True) -> tuple[str, str]:
     if isinstance(value, dict):
         provider = _clean(value.get("provider"), 64)
         model = _clean(value.get("model"), 200)
@@ -191,15 +270,21 @@ def _pair(value: Any) -> tuple[str, str]:
         raise TaskModelRoutingError("each fallback entry must name a provider and a model")
     if not provider or not model:
         raise TaskModelRoutingError("each fallback entry must name a provider and a model")
-    if not valid_pair(provider, model):
-        raise TaskModelRoutingError(
-            f"'{provider}/{model}' is not an available model in the provider catalog"
-        )
+    if require_catalog:
+        reason, message = _pair_problem(provider, model)
+        if reason:
+            raise TaskModelRoutingError(message, reason=reason)
     return provider, model
 
 
-def normalize_routing(value: Any) -> dict[str, Any]:
+def normalize_routing(value: Any, *, require_catalog: bool = True) -> dict[str, Any]:
     """Validate and normalize one routing definition; ``{}`` means auto.
+
+    ``require_catalog=False`` validates the STORED STRUCTURE only. Reading a
+    stored route must never depend on a transient, incomplete, stale or
+    curated catalog: the execution boundary attempts the stored pair and lets
+    the provider answer. Definition-time callers keep the catalog-backed
+    default.
 
     Raises ``TaskModelRoutingError`` for anything unusable. Never invents a
     model or substitutes a different one.
@@ -226,10 +311,10 @@ def normalize_routing(value: Any) -> dict[str, Any]:
     model = _clean(value.get("model"), 200)
     if not provider or not model:
         raise TaskModelRoutingError("manual routing needs a provider and a model")
-    if not valid_pair(provider, model):
-        raise TaskModelRoutingError(
-            f"'{provider}/{model}' is not an available model in the provider catalog"
-        )
+    if require_catalog:
+        reason, message = _pair_problem(provider, model)
+        if reason:
+            raise TaskModelRoutingError(message, reason=reason)
     fallback = value.get("fallback", False)
     if not isinstance(fallback, bool):
         raise TaskModelRoutingError("fallback must be on or off")
@@ -244,7 +329,7 @@ def normalize_routing(value: Any) -> dict[str, Any]:
     fallbacks: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = {(provider, model)}
     for entry in raw_fallbacks:
-        fb_provider, fb_model = _pair(entry)
+        fb_provider, fb_model = _pair(entry, require_catalog=require_catalog)
         if (fb_provider, fb_model) in seen:
             continue
         seen.add((fb_provider, fb_model))
@@ -280,7 +365,7 @@ def routing_from_task(task: Any) -> dict[str, Any]:
     """
     raw = getattr(task, "model_routing", None)
     try:
-        return normalize_routing(raw)
+        return normalize_routing(raw, require_catalog=False)
     except TaskModelRoutingError as exc:
         raise TaskModelRoutingError(
             f"this task's stored model routing is invalid: {exc}"
@@ -290,7 +375,7 @@ def routing_from_task(task: Any) -> dict[str, Any]:
 def routing_for_manager(routing: Any) -> dict[str, Any] | None:
     """The routing the ProviderManager consumes, or ``None`` for auto."""
     try:
-        normalized = normalize_routing(routing)
+        normalized = normalize_routing(routing, require_catalog=False)
     except TaskModelRoutingError:
         return None
     if not normalized:
@@ -314,7 +399,7 @@ def routing_pairs(routing: dict[str, Any]) -> list[tuple[str, str]]:
 def describe(routing: Any) -> str:
     """One short owner-facing label (provider and exact model, never a guess)."""
     try:
-        normalized = normalize_routing(routing)
+        normalized = normalize_routing(routing, require_catalog=False)
     except TaskModelRoutingError:
         return "Invalid model routing"
     if not normalized:

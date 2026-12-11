@@ -337,17 +337,30 @@ def test_auto_routing_keeps_the_existing_behaviour():
     assert probe.calls[0][0] == OPENAI
 
 
-def test_an_invalid_routing_is_an_honest_failure():
+def test_a_structurally_invalid_routing_is_an_honest_failure():
     probe = _Probe()
     manager = _manager(probe, ok_openai={PRIMARY}, ok_gemini={GEMINI_MODEL})
     response = _run(manager.chat(
         [{"role": "user", "content": "hi"}],
         tools=[],
-        routing={"mode": "manual", "provider": OPENAI, "model": "invented-model"},
+        routing={"mode": "manual", "provider": OPENAI},  # no model
     ))
     assert response.success is False
-    assert response.metadata["reason"] == "invalid_task_routing"
+    assert response.metadata["reason"] == "invalid_model_routing"
     assert probe.calls == []
+
+
+def test_a_stored_live_only_model_is_attempted_not_called_invalid():
+    """A stored pair must not need a transient catalog to be routed."""
+    probe = _Probe()
+    manager = _manager(probe, ok_openai={"gpt-live-only"})
+    response = _run(manager.chat(
+        [{"role": "user", "content": "hi"}],
+        tools=[],
+        routing={"mode": "manual", "provider": OPENAI, "model": "gpt-live-only"},
+    ))
+    assert response.success is True
+    assert probe.calls == [(OPENAI, "gpt-live-only")]
 
 
 # ── persistence and the edit -> save -> reopen cycle ───────────────────────

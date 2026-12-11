@@ -175,7 +175,7 @@ class ProviderManager:
                 text=routing_error,
                 provider_name="",
                 success=False,
-                metadata={"reason": "invalid_task_routing"},
+                metadata={"reason": "invalid_model_routing"},
             )
         needs_tools = bool(kwargs.get("tools"))
         needs_json = bool(kwargs.get("response_format"))
@@ -269,9 +269,28 @@ class ProviderManager:
             )
             first = routing["provider"]
             if not eligible:
+                from backend.ai.task_model_routing import (
+                    routing_pairs as _routing_pairs,
+                )
+
+                reason = self._manual_failure_reason(matrix, routing)
+                configured = set(_routing_pairs(routing))
+                fallback_pairs = configured - {(routing["provider"], routing["model"])}
+                # Only a CONFIGURED fallback that was already attempted earlier
+                # in this execution makes the pool exhausted. An empty
+                # configured fallback list is "no remaining candidate", never
+                # a fabricated fallback exhaustion.
+                exhausted = bool(fallback_pairs) and all(
+                    any(
+                        (entry.get("provider"), entry.get("model")) == pair
+                        and entry.get("reason") == "attempted_in_this_execution"
+                        for entry in matrix
+                    )
+                    for pair in fallback_pairs
+                )
                 logger.warning(
-                    "TASK_MODEL_ROUTING_UNAVAILABLE provider=%s model=%s",
-                    routing["provider"], routing["model"],
+                    "TASK_MODEL_ROUTING_UNAVAILABLE provider=%s model=%s reason=%s",
+                    routing["provider"], routing["model"], reason,
                 )
                 response = ProviderResponse(
                     text=(
@@ -281,8 +300,9 @@ class ProviderManager:
                     provider_name="",
                     success=False,
                     metadata={
-                        "reason": "task_model_unavailable",
-                        "fallback_exhausted": True,
+                        "reason": reason,
+                        "failure_reason": reason,
+                        "fallback_exhausted": exhausted,
                         "provider_matrix": matrix,
                     },
                 )
@@ -521,6 +541,7 @@ class ProviderManager:
             retries=total_retries,
             attempted=attempted_detail,
             configured_primary=(primary_provider, primary_model),
+            routing=routing,
             **kwargs,
         )
         if routing is not None:
@@ -1128,7 +1149,10 @@ class ProviderManager:
         )
 
         try:
-            normalized = normalize_routing(value)
+            # STRUCTURE only: a stored manual route must stay usable while the
+            # model catalog is transient, stale or curated. The configured
+            # pair is attempted and the provider's own answer is the evidence.
+            normalized = normalize_routing(value, require_catalog=False)
         except TaskModelRoutingError as exc:
             return None, f"The task's model selection is invalid: {exc}"
         return (normalized or None), ""
@@ -1180,19 +1204,66 @@ class ProviderManager:
                     "outcome": "skipped", "reason": "not_registered",
                 })
                 continue
-            skip = self._skip_reason(provider_name, provider, needs_tools, needs_json)
-            if skip:
+            if self._model_unavailable(provider_name, model):
                 matrix.append({
                     "provider": provider_name, "model": model,
-                    "outcome": "skipped", "reason": skip,
+                    "outcome": "skipped", "reason": "cooling_down",
+                })
+                logger.info(
+                    "PROVIDER_SKIPPED provider=%s model=%s reason=cooling_down",
+                    provider_name, model,
+                )
+                continue
+            skip = self._skip_reason(provider_name, provider, needs_tools, needs_json)
+            if skip:
+                reason = (
+                    "cooling_down"
+                    if skip.startswith("state=") or skip == "unhealthy"
+                    else skip
+                )
+                matrix.append({
+                    "provider": provider_name, "model": model,
+                    "outcome": "skipped", "reason": reason,
                 })
                 logger.info(
                     "PROVIDER_SKIPPED provider=%s model=%s reason=%s",
-                    provider_name, model, skip,
+                    provider_name, model, reason,
                 )
                 continue
             eligible.append((0.0, provider_name, model, provider))
         return eligible, matrix
+
+    @staticmethod
+    def _manual_failure_reason(matrix: list[dict[str, Any]], routing: dict[str, Any]) -> str:
+        """The precise reason NO configured candidate is runnable.
+
+        Only the configured pairs count. Actual request failures are reported
+        by the exhaustion path; here every candidate was skipped before any
+        request, so the most specific skip wins.
+        """
+        from backend.ai.task_model_routing import (
+            ROUTING_REASON_ATTEMPTED,
+            ROUTING_REASON_COOLING_DOWN,
+            ROUTING_REASON_NO_CANDIDATE,
+            ROUTING_REASON_NOT_REGISTERED,
+            routing_pairs,
+        )
+
+        configured = set(routing_pairs(routing))
+        reasons = {
+            entry.get("reason")
+            for entry in matrix
+            if (entry.get("provider"), entry.get("model")) in configured
+            and entry.get("outcome") == "skipped"
+        }
+        for reason in (
+            ROUTING_REASON_ATTEMPTED,
+            ROUTING_REASON_COOLING_DOWN,
+            ROUTING_REASON_NOT_REGISTERED,
+        ):
+            if reason in reasons:
+                return reason
+        return ROUTING_REASON_NO_CANDIDATE
 
     @staticmethod
     def _with_routing_evidence(
@@ -1655,6 +1726,7 @@ class ProviderManager:
         retries: int = 0,
         attempted: list[dict[str, Any]] | None = None,
         configured_primary: tuple[str, str] | None = None,
+        routing: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> ProviderResponse:
         """Terminal exhaustion — honest failure built by the manager.
@@ -1665,8 +1737,30 @@ class ProviderManager:
         per-candidate errors, the exact attempt order, and true retry count.
         Nothing is fabricated, nothing is executed, nothing is persisted.
         """
+        from backend.ai.task_model_routing import (
+            ROUTING_REASON_NO_CANDIDATE,
+            ROUTING_REASON_REQUEST_FAILED,
+        )
+
         errors = list(failures or [])
         matrix = list(matrix or [])
+        configured_fallbacks = bool(
+            routing is not None
+            and routing.get("fallback")
+            and routing.get("fallbacks")
+        )
+        # Manual routing: an empty configured fallback list is NOT exhaustion.
+        # The primary failed and nothing else was configured — report exactly
+        # that. Auto routing keeps its existing exhaustion contract.
+        if routing is not None and not configured_fallbacks:
+            reason = ROUTING_REASON_NO_CANDIDATE
+            exhausted = False
+        elif routing is not None:
+            reason = ROUTING_REASON_REQUEST_FAILED
+            exhausted = True
+        else:
+            reason = "all_providers_failed"
+            exhausted = True
         if errors:
             detail = "; ".join(errors)
         elif any(
@@ -1687,6 +1781,10 @@ class ProviderManager:
             "provider_fallback_exhausted", providers_tried=len(errors),
             final_category="all_providers_failed", final_error=bound_text(detail, 240),
         )
+        manual_failure = (
+            {"reason": reason, "failure_reason": reason}
+            if routing is not None else {}
+        )
         return ProviderResponse(
             text=f"All AI providers failed. Last error: {detail}",
             provider_name="",
@@ -1694,7 +1792,8 @@ class ProviderManager:
             metadata={
                 "fallback": True,
                 "emergency": True,
-                "fallback_exhausted": True,
+                "fallback_exhausted": exhausted,
+                **manual_failure,
                 "errors": errors,
                 "provider_matrix": list(matrix or []),
                 "fallback_chain_tried": list(self._fallback_chain),

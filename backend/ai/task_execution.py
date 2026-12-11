@@ -108,10 +108,10 @@ _DIAGNOSTIC_TOKEN_RE = re.compile(r"[^a-z0-9_]+")
 
 
 def _bounded_provider_diagnostic(
-    value: Any, allowed: frozenset[str] | None = None
+    value: Any, allowed: frozenset[str] | None = None, *, limit: int = 32
 ) -> str:
     """A provider-supplied diagnostic WORD, bounded and content-free."""
-    token = _DIAGNOSTIC_TOKEN_RE.sub("_", str(value or "").strip().lower())[:32]
+    token = _DIAGNOSTIC_TOKEN_RE.sub("_", str(value or "").strip().lower())[:limit]
     if allowed is not None and token not in allowed:
         return ""
     return token.strip("_")
@@ -152,6 +152,47 @@ def _normalize_attempt_entries(value: Any) -> list[dict[str, str]]:
 def _compact_provider_attempts(attempts: Any) -> list[dict[str, str]]:
     """The LAST bounded attempt entries, in the order the router tried them."""
     return _normalize_attempt_entries(attempts)[-_MAX_PERSISTED_PROVIDER_ATTEMPTS:]
+
+
+#: One failed execution persists the manager's routing matrix as bounded,
+#: content-free evidence. The provider's own message is never stored; only its
+#: category and the bounded reason token are.
+_MAX_PERSISTED_PROVIDER_MATRIX = 12
+
+
+def _compact_provider_matrix(matrix: Any) -> list[dict[str, str]]:
+    """Bounded matrix entries (provider, model, outcome, category, reason)."""
+    entries: list[dict[str, str]] = []
+    if not isinstance(matrix, list):
+        return entries
+    for item in matrix[:_MAX_PERSISTED_PROVIDER_MATRIX]:
+        if not isinstance(item, dict):
+            continue
+        provider = _attempt_text(item.get("provider"), 48)
+        outcome = _attempt_text(item.get("outcome"), 32)
+        if not provider or not outcome:
+            continue
+        entry = {
+            "provider": provider,
+            "model": _attempt_text(item.get("model"), 96) or "-",
+            "outcome": outcome,
+        }
+        category = _attempt_text(item.get("category"), 48)
+        # A FAILED candidate's ``reason`` is the provider's own message. The
+        # normalized ``category`` already classifies it, so the message is not
+        # persisted. SKIP reasons are taxonomy tokens and stay, because they
+        # distinguish cooling/not-registered/already-attempted.
+        reason = (
+            ""
+            if outcome == "failed" and category
+            else _attempt_text(item.get("reason"), 120)
+        )
+        if category:
+            entry["category"] = category
+        if reason:
+            entry["reason"] = reason
+        entries.append(entry)
+    return entries
 
 
 def _call_supports_keyword(func: Any, keyword: str) -> bool:
@@ -210,6 +251,9 @@ class TaskPreparationError(ValueError):
         policy_violation: str = "",
         attempts: int = 1,
         provider_attempts: Any = None,
+        routing_evidence: Any = None,
+        provider_matrix: Any = None,
+        routing_reason: str = "",
     ) -> None:
         super().__init__(message)
         self.category = category if category in PREPARATION_FAILURE_CATEGORIES else self.DEFAULT_CATEGORY
@@ -225,6 +269,15 @@ class TaskPreparationError(ValueError):
         )
         self.attempts = max(1, int(attempts)) if isinstance(attempts, int) else 1
         self.provider_attempts = _compact_provider_attempts(provider_attempts)
+        # The manager's decision record travels WITH the failure so a failed
+        # occurrence persists the same evidence a successful one does. Bounded
+        # and content-free: ids, outcomes and categories only.
+        self.routing_evidence = (
+            dict(routing_evidence) if isinstance(routing_evidence, dict) else {}
+        )
+        self.provider_matrix = _compact_provider_matrix(provider_matrix)
+        # The taxonomy names are full words, not 32-char provider tokens.
+        self.routing_reason = _bounded_provider_diagnostic(routing_reason, limit=48)
 
 
 def present_calls(calls: list[dict[str, Any]], instruction: str) -> list[dict[str, Any]]:
@@ -419,6 +472,13 @@ class AIActionPreparator:
                     response_meta.get("failure_origin") or response_meta.get("failure_type") or ""
                 ),
                 provider_finish_reason=str(response_meta.get("finish_reason") or ""),
+                routing_evidence=self.last_routing_evidence,
+                provider_matrix=response_meta.get("provider_matrix"),
+                routing_reason=str(
+                    response_meta.get("failure_reason")
+                    or response_meta.get("reason")
+                    or ""
+                ),
             )
         raw = response.text
         if not isinstance(raw, str) or not raw.strip():
@@ -534,6 +594,11 @@ class AIActionPreparator:
         policy = derive_policy(instruction)
         attempted: list[dict[str, Any]] = []
         last_error: Exception | None = None
+        # The FIRST failure that carried routing evidence is the root cause.
+        # Later regeneration rounds may only report "already attempted in this
+        # execution"; that must not overwrite the real provider failure the
+        # execution record needs to explain.
+        evidence_error: TaskPreparationError | None = None
         for attempt in range(1, MAX_PREPARATION_ATTEMPTS + 1):
             try:
                 return await self.prepare(
@@ -547,6 +612,8 @@ class AIActionPreparator:
                 )
             except TaskPreparationError as exc:
                 last_error = exc
+                if evidence_error is None and (exc.routing_evidence or exc.provider_matrix):
+                    evidence_error = exc
                 # A structural violation that regeneration cannot fix (tool
                 # name swap, wrong action count, renamed argument) must not
                 # burn more rounds: only content/parse rejections are worth
@@ -555,6 +622,7 @@ class AIActionPreparator:
                     raise
             except TimeoutError:
                 raise
+        routed = evidence_error or last_error
         raise TaskPreparationError(
             f"task preparation failed after {attempt} attempts: {last_error}",
             category=getattr(last_error, "category", None),
@@ -564,6 +632,9 @@ class AIActionPreparator:
             policy_violation=getattr(last_error, "policy_violation", ""),
             attempts=attempt,
             provider_attempts=attempted,
+            routing_evidence=getattr(routed, "routing_evidence", {}),
+            provider_matrix=getattr(routed, "provider_matrix", []),
+            routing_reason=getattr(routed, "routing_reason", ""),
         )
 
 
@@ -2113,6 +2184,7 @@ class TaskExecutionCoordinator:
         passes_attempts = _call_supports_keyword(prepare, "attempted_candidates")
         passes_routing = _call_supports_keyword(prepare, "routing")
         last_error: Exception | None = None
+        evidence_error: TaskPreparationError | None = None
         attempt = 0
         for attempt in range(1, MAX_PREPARATION_ATTEMPTS + 1):
             try:
@@ -2135,6 +2207,8 @@ class TaskExecutionCoordinator:
                 if exc.category == "invalid_action_structure":
                     raise  # structural — regeneration cannot fix it
                 last_error = exc
+                if evidence_error is None and (exc.routing_evidence or exc.provider_matrix):
+                    evidence_error = exc
                 continue
             # Structural re-proof for the coordinator (defense-in-depth for
             # preparators that do not validate themselves).
@@ -2152,6 +2226,7 @@ class TaskExecutionCoordinator:
                 continue
             evidence = getattr(preparator, "last_routing_evidence", None)
             return prepared, (dict(evidence) if isinstance(evidence, dict) else {})
+        routed = evidence_error or last_error
         raise TaskPreparationError(
             f"task preparation failed after {attempt} attempts: {last_error}",
             category=getattr(last_error, "category", None),
@@ -2161,6 +2236,9 @@ class TaskExecutionCoordinator:
             policy_violation=getattr(last_error, "policy_violation", ""),
             attempts=attempt,
             provider_attempts=attempted,
+            routing_evidence=getattr(routed, "routing_evidence", {}),
+            provider_matrix=getattr(routed, "provider_matrix", []),
+            routing_reason=getattr(routed, "routing_reason", ""),
         )
 
     @staticmethod
@@ -2220,7 +2298,11 @@ class TaskExecutionCoordinator:
         from backend.ai.task_model_routing import TaskModelRoutingError, normalize_routing
 
         try:
-            normalized = normalize_routing(raw)
+            # STRUCTURE only: execution-time validation must not depend on the
+            # transient discovery cache or the curated offline catalog. A
+            # stored live-only model stays runnable; the provider itself
+            # reports whether the pair exists.
+            normalized = normalize_routing(raw, require_catalog=False)
         except TaskModelRoutingError as exc:
             raise TaskPreparationError(
                 f"this task's stored model routing is invalid: {exc}",
@@ -2381,6 +2463,10 @@ class TaskExecutionCoordinator:
                 "failure_stage": error.stage,
                 "preparation_attempts": error.attempts,
             }
+            if error.routing_reason:
+                # A ROUTING failure persists its precise reason; non-routing
+                # preparation failures keep their existing bounded record.
+                diagnostics["failure_reason"] = error.routing_reason
             if error.provider_origin:
                 diagnostics["provider_failure_origin"] = error.provider_origin
             if error.provider_finish_reason:
@@ -2389,6 +2475,12 @@ class TaskExecutionCoordinator:
                 diagnostics["policy_violation"] = error.policy_violation
             if error.provider_attempts:
                 diagnostics["provider_attempts"] = error.provider_attempts
+            if error.provider_matrix:
+                # A FAILED execution keeps the manager's provider matrix and
+                # routing evidence; they are not success-only diagnostics.
+                diagnostics["provider_matrix"] = error.provider_matrix
+            if error.routing_evidence:
+                diagnostics.update(self._routing_metadata(error.routing_evidence))
             logger.warning(
                 "TASK_PREPARATION_FAILED task_id=%s occurrence_key=%s category=%s "
                 "stage=%s attempts=%s origin=%s violation=%s",
@@ -2396,6 +2488,18 @@ class TaskExecutionCoordinator:
                 error.stage, error.attempts, error.provider_origin or "-",
                 error.policy_violation or "-",
             )
+        # An action failure that happened AFTER a successful model decision
+        # still persists that decision: the execution record must show which
+        # configured/actual pair served the occurrence.
+        if isinstance(metadata, dict):
+            stored_routing = metadata.get("model_routing")
+            if isinstance(stored_routing, dict) and stored_routing:
+                diagnostics.setdefault("model_routing", stored_routing)
+            stored_matrix = metadata.get("provider_matrix")
+            if isinstance(stored_matrix, list) and stored_matrix:
+                diagnostics.setdefault(
+                    "provider_matrix", _compact_provider_matrix(stored_matrix)
+                )
         error_metadata = _bounded_metadata({
             "error_class": failure_class,
             "attempt": occurrence.attempt,
