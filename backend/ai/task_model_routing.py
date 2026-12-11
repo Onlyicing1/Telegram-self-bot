@@ -244,9 +244,18 @@ def _pair_problem(provider: str, model: str) -> tuple[str, str]:
             ROUTING_REASON_NOT_REGISTERED,
             f"'{provider}/{model}' is not an available model in the provider catalog",
         )
-    ids, authoritative = catalog_snapshot(provider)
-    if model in ids:
+    # ``valid_pair`` is the existing single acceptance seam (and the one
+    # definition-time tests already pin). A rejected pair is then classified
+    # against the catalog's authority, so "absent from an authoritative
+    # catalog" and "cannot be verified" stay distinct.
+    if valid_pair(provider, model):
         return "", ""
+    _ids, authoritative = catalog_snapshot(provider)
+    if authoritative:
+        return (
+            ROUTING_REASON_NOT_REGISTERED,
+            f"'{provider}/{model}' is not an available model in the provider catalog",
+        )
     if authoritative:
         return (
             ROUTING_REASON_NOT_REGISTERED,

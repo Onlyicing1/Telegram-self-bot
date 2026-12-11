@@ -79,15 +79,15 @@ def test_every_migration_file_is_classified_in_the_audit_section():
         path.name for path in MIGRATIONS
         if path.name[:14] not in audit and path.name != AUTHORIZED_F1_MIGRATION
     ]
-    assert len(MIGRATIONS) == 43, "the repository's migration count changed"
+    assert len(MIGRATIONS) == 46, "the repository's migration count changed"
     assert missing == [], f"migrations absent from §31: {missing}"
-    assert "all 41 migrations" in audit
+    assert "all 44 migrations" in audit
 
 
 def test_migration_status_states_the_same_count():
     status = section("## 22. Migration Status")
     flat = " ".join(status.split())
-    assert "**42** files" in flat
+    assert "**46** files" in flat
     assert "all **36** files" not in flat
 
 

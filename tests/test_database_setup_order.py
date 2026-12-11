@@ -728,10 +728,10 @@ def test_the_audited_order_is_recorded_in_the_audit_table():
     """
     section = _section_31()
     audit = section[: section.index("### 31.2")]
-    assert "all 41 migrations" in _flat(audit) or "42 files" in audit, (
+    assert "all 44 migrations" in _flat(audit) or "46 files" in audit, (
         "the audit must state that every repository migration was classified"
     )
-    assert len(list(MIGRATIONS_DIR.glob("*.sql"))) == 43, (
+    assert len(list(MIGRATIONS_DIR.glob("*.sql"))) == 46, (
         "the audited count must equal the migrations actually in the repository"
     )
     embedded_table = audit[audit.index("| Order | Migration") :]
@@ -816,8 +816,8 @@ def test_the_waiting_answer_migration_is_absorbed_by_part_one():
     flat = _flat(_section_31())
     assert "20260927020000_add_waiting_answer_status.sql" in flat
     assert "waiting_answer" in flat
-    assert "**42** files" in _flat(_section("## 22. Migration Status")), (
-        "the audited file count must be the current one (42)"
+    assert "**46** files" in _flat(_section("## 22. Migration Status")), (
+        "the audited file count must be the current one (46)"
     )
 
 

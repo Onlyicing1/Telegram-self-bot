@@ -5,29 +5,33 @@
 **Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS), branch `main`
 
 **Starting HEAD:** `f3fee68c093745b9132b14070075fa2fea2023ba`
-(the delivered Taskloom selector catalog fix)
 
 **Implementation commit:** `7b5f80ca35960e31061034ddcfe0758714b36077`
 
-**Status:** implemented, validated offline, committed and pushed. No live
-Telegram action, provider request, SQL statement, Supabase change or Render
-change was made. The report commit is pushed after this file is committed; the
-final remote `main` HEAD is verified with `git fetch` + `git rev-parse
-origin/main` + `git merge-base --is-ancestor` and stated in the task delivery
-summary.
+**Report commit:** `fc868e81e834ce85a2113616caf0c8222f94ab7a`
+
+**Remote integration:** `origin/main` advanced during delivery with
+`270520a` (occurrence model-routing snapshot), `ebb260a` (merge) and
+`9d013cb` (investigation). Those commits are merged, not overwritten. The
+merge commit is recorded in the task delivery summary and must be an ancestor
+of remote `main`.
+
+**Status:** implemented, validated offline, merged with the newer remote work,
+committed and pushed. No live Telegram action, provider request, SQL
+statement, Supabase change or Render change was made.
 
 ---
 
 ## 1. What was wrong
 
-The previous routing implementation claimed three separations that did not
-exist in the code:
+The previous per-task routing implementation claimed three separations that
+did not exist in the code:
 
 1. **Definition validation and catalog validation were not separated.** Every
    read of a stored manual route called `normalize_routing`, which called
    `valid_pair`, which read the process discovery cache or the curated offline
    catalog. A live-only model stored from a complete live catalog was therefore
-   unreadable after a restart, while the discovery cache was empty, stale or
+   unreadable after a restart while the discovery cache was empty, stale or
    curated. It raised `invalid_model_routing` even though the stored structure
    was valid.
 2. **There was no `catalog_unavailable` outcome.** A model missing from a
@@ -48,9 +52,12 @@ exist in the code:
    the in-memory fallback — potentially replacing a successful query answer
    with an empty local one.
 6. **Occurrence snapshots needed explicit proof, not only a comment.** The
-   record copies and the immutable-field guard existed; no test pinned them.
+   newer remote work (`270520a`) added the durable
+   `ai_task_occurrences.model_routing` snapshot. The merged final state keeps
+   that snapshot immutable, and this delivery's structural read applies to it
+   and to the legacy task-row fallback.
 
-## 2. Implemented behaviour
+## 2. Implemented behaviour (merged final state)
 
 ### 2.1 Structural read vs catalog validation
 
@@ -65,17 +72,19 @@ exist in the code:
   explicitly non-authoritative.
 - `_pair_problem()` returns a distinct reason: `not_registered` when an
   authoritative catalog proves the pair absent; `catalog_unavailable` when no
-  authoritative catalog can prove it. A stored route never invents or
-  substitutes a model.
+  authoritative catalog can prove it. The existing `valid_pair` seam remains
+  the acceptance check, so selector/catalog callers keep one contract.
 - `routing_from_task`, `routing_for_manager` and `describe` validate structure
   only, so a live-only stored pair stays readable and displayable.
 - `backend/ai/task_wizard.py::draft_from_task` also reads the stored route
   structurally, so Edit → reopen works with a degraded catalog. Saving still
   re-proves the pair (`routing_problem`).
-- `backend/ai/database/task_repository.py::_validate_task_input` validates the
-  stored/updated routing by structure. The production creation path
-  (`TaskCandidate`, `TaskCreationService`, `TaskManagementService`) remains
-  catalog-backed.
+- `backend/ai/database/task_repository.py` validates stored task AND occurrence
+  routing structurally. The production creation path (`TaskCandidate`,
+  `TaskCreationService`, `TaskManagementService`) remains catalog-backed.
+- `TaskExecutionCoordinator._task_routing(occurrence, task)` prefers the
+  occurrence's immutable snapshot and falls back to the task row only for a
+  legacy empty snapshot — both structurally, without writing the value back.
 
 ### 2.2 The routing failure taxonomy
 
@@ -93,7 +102,8 @@ exist in the code:
 
 The manager still owns candidate selection and fallback order. Execution still
 uses the same `ProviderManager.chat` path and the same `ToolExecutor`; no
-second router, executor, scheduler or execution boundary was added.
+second router, executor, scheduler or execution boundary was added. The
+upstream occurrence snapshot is the routing input, not a second authority.
 
 ### 2.3 Failed executions persist their routing evidence
 
@@ -131,36 +141,36 @@ second router, executor, scheduler or execution boundary was added.
 
 ### 2.5 Immutable occurrence snapshots
 
-The existing deep-copy and immutable-field contract was verified:
+The merged final state copies `ai_tasks.model_routing` into every new
+occurrence ONCE. The snapshot is immutable on transitions (including
+`model_routing`), survives retry/resume/park, and still wins over a later task
+edit. This delivery adds the same structural-read guarantee: a stored live-only
+model is readable and runnable from the snapshot or from a legacy task-row
+fallback while the catalog is empty, stale or curated.
 
-- `InMemoryTaskRepository` deep-copies the caller's `action_snapshot` on create
-  and on every return.
-- `SupabaseTaskRepository` builds a new list from the durable row.
-- `transition_occurrence` rejects `action_snapshot`, `occurrence_key`, `task_id`,
-  `owner_id`, `definition_version` and `scheduled_for` as immutable.
-
-New tests mutate the caller input, the returned record and an `as_dict()` copy,
-then re-read the stored occurrence and attempt a transition; the snapshot never
-changes.
-
-## 3. Files changed
+## 3. Files changed (final tree vs `f3fee68`)
 
 | File | Change |
 |---|---|
 | `backend/ai/task_model_routing.py` | Taxonomy constants and `TaskModelRoutingError.reason`; `catalog_snapshot`; structural vs catalog validation; stored reads no longer catalog-dependent. |
 | `backend/ai/providers/manager/manager.py` | Structural request validation; distinct no-eligible reasons; model-level cooling skip; empty-fallback exhaustion correction; failure metadata; auto-routing visible behaviour preserved. |
 | `backend/ai/task_execution.py` | Bounded provider matrix; routing evidence on `TaskPreparationError`; first-failure preservation; persistence of reason/matrix/routing on failure; structural stored-route read. |
-| `backend/ai/database/task_repository.py` | `TaskRepositoryMappingError`; mapping outside transport try; structural stored-routing validation. |
+| `backend/ai/database/task_repository.py` | `TaskRepositoryMappingError`; mapping outside transport try; structural stored-routing validation; merged occurrence snapshot field/copy/immutability. |
 | `backend/ai/task_wizard.py` | Reopening a stored task validates structure only. |
 | `tests/test_task_routing_reliability.py` | **New**, 15 behavior tests (list below). |
+| `tests/test_task_routing_snapshot.py` | **Merged upstream**, 14 occurrence-snapshot tests, all passing. |
 | `tests/test_taskloom_model_routing.py` | Updated the manager invalid-route test to a structural defect and added a stored live-only model success case. |
 | `tests/test_outbound_bandwidth_policy.py` | Date-independent rollover test (test-only correction). |
 | `tests/test_render_bandwidth_sources_diagnostic.py` | Uptime-independent six-hour test (test-only correction). |
-| `INVESTIGATION.md` | Corrected the two pre-existing test-failure findings from "still failing / environment artifacts" to the verified test defects and their fix. |
+| `IMPLEMENTATION_REPORT.md` | This report. |
+| `INVESTIGATION.md` | The newer remote Task #22 investigation is kept (our older bandwidth-section edit was superseded by that full rewrite). |
+| `DATABASE_ARCHITECTURE.md`, `supabase/migrations/20261210100017_add_occurrence_model_routing.sql` | Merged upstream occurrence-snapshot documentation and applied migration record. NOT authored by this delivery. |
+| `tests/test_database_architecture_doc.py`, `tests/test_database_setup_order.py`, `tests/test_private_message_db_security.py` | Merged upstream migration-inventory updates (46 files). NOT authored by this delivery. |
 
-No change to `DATABASE_ARCHITECTURE.md`, Supabase migrations, Render
-configuration, provider registry membership, `ToolExecutor`, scheduler
-boundaries or the ProviderManager's authority.
+No change to the ProviderManager's routing authority, `ToolExecutor`,
+scheduler/execution boundaries, Supabase schema state beyond the merged
+upstream record, Render configuration, or provider registry membership. This
+delivery did not edit `DATABASE_ARCHITECTURE.md` or any migration.
 
 ## 4. Regression coverage and exact results
 
@@ -184,22 +194,21 @@ genuinely empty one, not the routing decision):
 14. `test_transport_failure_still_uses_the_fallback`
 15. `test_occurrence_snapshot_is_deep_copied_and_immutable`
 
-Existing coverage retained and re-run: the shared execution-scoped attempt log
-(`test_task_model_routing.py`), the Telegram selector/catalog path, the edit
-round trip, repository CAS/fallback, preparation failure diagnosis, provider
-mesh and media failure reporting.
+Commands and results on the merged tree:
 
-Commands and results:
-
-- New file alone: **15 passed**.
-- Focused routing/repository/execution/provider regression set (19 files,
-  including the new file, both previously failing tests' files and the media /
-  preparation failure suites): **347 passed, 0 failed**.
-- The two previously failing tests, individually: **1 passed each** after the
-  correction (both failed before it; see §5).
-- Full suite: **8,397 passed, 27 skipped, 3 failed** in 195.34 s.
+- New reliability file alone: **15 passed**.
+- `tests/test_task_routing_snapshot.py` (merged upstream): **14 passed**.
+- Focused merged set (new file, snapshot, task model routing, Taskloom routing,
+  selector catalog, execution, repository, both corrected tests and the three
+  database-documentation tests): **179 passed, 0 failed**.
+- Full suite: **8,414 passed, 27 skipped, 0 failed** in 159.48 s.
 - `python -m compileall -q backend`: exit 0.
 - `git diff --check`: exit 0.
+
+Existing coverage retained and re-run: the shared execution-scoped attempt log,
+the Telegram selector/catalog path, the edit round trip, repository
+CAS/fallback, preparation failure diagnosis, provider mesh and media failure
+reporting.
 
 ## 5. The two previously failing tests
 
@@ -220,7 +229,7 @@ routing work, and they were genuine TEST defects:
 - Fix (test only): the stored day/month/floor are now derived from the fixed
   rollover instant minus one day, so the previous month is explicit and the
   assertion tests a real rollover.
-- Baseline result at `2a0a4c7`: same failure.
+- Baseline result at `2a0a4c7`: same failure. Current result: **passed**.
 
 ### 5.2 `test_render_bandwidth_sources_diagnostic::test_maybe_run_is_bounded_to_six_hours`
 
@@ -231,24 +240,18 @@ routing work, and they were genuine TEST defects:
   is far below six hours, so the call was correctly `not_due`.
 - Fix (test only): the previous run is placed exactly one interval plus one
   second in the past.
-- Baseline result at `2a0a4c7`: same failure.
+- Baseline result at `2a0a4c7`: same failure. Current result: **passed**.
 
 Neither test was weakened or deleted; both now assert their stated intent
 more precisely.
 
-## 6. Remaining full-suite failures (pre-existing, out of scope)
+## 6. Remaining full-suite failures
 
-The full suite still reports three failures. The same three fail at baseline
-`2a0a4c7` in the isolated worktree, and they concern the documented database
-migration audit, which this task forbids changing:
-
-- `test_database_architecture_doc::test_every_migration_file_is_classified_in_the_audit_section`
-- `test_database_setup_order::test_the_audited_order_is_recorded_in_the_audit_table`
-- `test_private_message_db_security::test_the_documented_counts_match_the_repository`
-  (repository has 45 migration files; the document records 43)
-
-They are not hidden, skipped or masked. Fixing them would require changing
-`DATABASE_ARCHITECTURE.md`, which is explicitly out of scope.
+**None.** The earlier three failures in the database-documentation suites were
+fixed by the merged upstream delivery, which updated the migration inventory to
+the repository's actual 46 files. This delivery did not edit
+`DATABASE_ARCHITECTURE.md` or the migrations; it verified the merged result.
+The full suite is green after the merge.
 
 ## 7. Limitations — what was NOT verified live
 
@@ -260,22 +263,29 @@ They are not hidden, skipped or masked. Fixing them would require changing
 - The tests run in this workspace against Python 3.12 and the pinned
   `backend/requirements.txt`; the owner's Render runtime was not observed.
 - The `.venv/` used for validation is local, gitignored and not committed.
+- The newer remote occurrence-snapshot migration is recorded as applied by its
+  author; this delivery did not query the live database to re-verify it.
 
 ## 8. Remaining blockers
 
-None for this delivery. The three pre-existing database-documentation test
-failures remain outside this task's scope and unchanged.
+None for this delivery. Live acceptance (a real Task #22 occurrence with the
+manual Gemini route and a degraded catalog) remains unverified because live
+providers, SQL and Telegram actions were explicitly out of scope.
 
 ## 9. Delivery
 
 - Branch: `main`
 - Implementation commit: `7b5f80ca35960e31061034ddcfe0758714b36077`
   (`fix: harden stored task routing and failure evidence`)
-- This report is committed separately (one concern per commit).
+- Report commit: `fc868e81e834ce85a2113616caf0c8222f94ab7a`
+  (`docs: record task routing reliability delivery`)
+- Upstream integration: `9d013cbeee29850d683500822ff7f3eebe09f0fd` merged;
+  the merge commit is created after this report and is recorded in the task
+  delivery summary.
 - Push target: the connected repository's `origin/main`, normal fast-forward
   push only. No rebase, force-push or history rewrite.
-- Remote verification, after the report push: `git fetch origin`,
+- Remote verification after the push: `git fetch origin`,
   `git rev-parse origin/main`, and `git merge-base --is-ancestor
-  <implementation-sha> origin/main`. The exact resulting remote HEAD is stated
-  in the task delivery summary; the implementation commit must be an ancestor
-  of it.
+  7b5f80ca35960e31061034ddcfe0758714b36077 origin/main`. The exact resulting
+  remote HEAD is stated in the task delivery summary; the implementation and
+  merge commits must be ancestors of it.

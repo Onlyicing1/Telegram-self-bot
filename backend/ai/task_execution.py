@@ -1135,7 +1135,7 @@ class TaskExecutionCoordinator:
                     prepared, routing_evidence = await self._prepare_calls(
                         calls, instruction, execution_context,
                         attempted_candidates=attempted_candidates,
-                        routing=self._task_routing(task),
+                        routing=self._task_routing(occurrence, task),
                     )
                     self._validate_prepared_calls(calls, prepared)
                     calls = prepared
@@ -2059,7 +2059,7 @@ class TaskExecutionCoordinator:
             templates.append({"name": name, "arguments": arguments})
         try:
             prepared, evidence = await self._prepare_calls(
-                templates, instruction, routing=self._task_routing(task)
+                templates, instruction, routing=self._task_routing(occurrence, task)
             )
             self._validate_prepared_calls(templates, prepared)
         except asyncio.CancelledError:
@@ -2286,17 +2286,22 @@ class TaskExecutionCoordinator:
                 raise TaskPreparationError("prepared action tool name does not match the task definition")
 
     @staticmethod
-    def _task_routing(task: Any) -> dict[str, Any] | None:
-        """The task's stored routing, fail-closed (``None`` = auto).
+    def _task_routing(occurrence: Any, task: Any) -> dict[str, Any] | None:
+        """The occurrence's immutable routing, fail-closed (``None`` = auto).
 
+        The snapshot wins. A historical occurrence created before the column
+        existed carries ``{}`` and reads the task row WITHOUT writing it back.
         A stored value that no longer validates stops the occurrence instead
-        of quietly routing it through the owner-wide default.
+        of quietly routing it through the owner-wide default or a later task
+        edit.
         """
-        raw = getattr(task, "model_routing", None)
+        snapshot = getattr(occurrence, "model_routing", None)
+        raw = snapshot if snapshot else getattr(task, "model_routing", None)
         if not raw:
             return None
         from backend.ai.task_model_routing import TaskModelRoutingError, normalize_routing
 
+        source = "occurrence snapshot" if snapshot else "task"
         try:
             # STRUCTURE only: execution-time validation must not depend on the
             # transient discovery cache or the curated offline catalog. A
@@ -2305,7 +2310,7 @@ class TaskExecutionCoordinator:
             normalized = normalize_routing(raw, require_catalog=False)
         except TaskModelRoutingError as exc:
             raise TaskPreparationError(
-                f"this task's stored model routing is invalid: {exc}",
+                f"this {source}'s stored model routing is invalid: {exc}",
                 category="invalid_model_routing",
                 stage="routing",
             ) from exc

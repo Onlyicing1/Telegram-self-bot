@@ -232,9 +232,12 @@ def _manual(**overrides) -> dict[str, Any]:
 
 def test_stored_live_only_model_reads_without_any_catalog(empty_catalog):
     task = _task_from_row(_row_task())
+    legacy_occurrence = SimpleNamespace(model_routing={})
 
     assert routing.routing_from_task(task)["model"] == LIVE_MODEL
-    assert TaskExecutionCoordinator._task_routing(task)["model"] == LIVE_MODEL
+    assert TaskExecutionCoordinator._task_routing(
+        legacy_occurrence, task
+    )["model"] == LIVE_MODEL
     # The structural read names the pair; it does not substitute or reject it.
     assert routing.routing_for_manager(task.model_routing)["model"] == LIVE_MODEL
 
@@ -252,7 +255,10 @@ async def test_stored_manual_route_survives_restart_and_due_query(empty_catalog)
     )
     assert [item.id for item in due] == [22]
     assert due[0].model_routing["model"] == LIVE_MODEL
-    assert TaskExecutionCoordinator._task_routing(due[0])["model"] == LIVE_MODEL
+    legacy_occurrence = SimpleNamespace(model_routing={})
+    assert TaskExecutionCoordinator._task_routing(
+        legacy_occurrence, due[0]
+    )["model"] == LIVE_MODEL
 
 
 def test_catalog_unavailable_is_distinct_from_invalid_structure(empty_catalog):
