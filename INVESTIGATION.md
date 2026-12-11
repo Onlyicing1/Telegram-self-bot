@@ -29,6 +29,28 @@ Supabase due task query failed; using fallback:
 'gemini/gemini-3.5-flash' is not an available model in the provider catalog
 ```
 
+> **Post-fix status (2026-12-11, routing-reliability delivery).** This report
+> records the PRE-FIX forensic findings. Conclusions 1, 2 and 4 below describe
+> defects that are now corrected, and the original line numbers are
+> historical:
+>
+> - Stored task and occurrence routing is validated **structurally**
+>   (`normalize_routing(..., require_catalog=False)`), so a live-only model no
+>   longer makes the task row unreadable.
+> - Durable row mapping happens **outside** the transport `try`. A
+>   mapping/validation error raises `TaskRepositoryMappingError` and is no
+>   longer reported as a Supabase outage or replaced by the in-memory
+>   fallback.
+> - `TaskExecutionCoordinator._task_routing(occurrence, task)` validates the
+>   occurrence snapshot (or the legacy task fallback) structurally, so
+>   execution does not re-reject an immutable snapshot against a volatile
+>   catalog.
+> - Definition-time validation still consults the catalog and now reports an
+>   unprovable pair as `catalog_unavailable`, distinct from
+>   `invalid_model_routing` and `not_registered`.
+>
+> Sections 3.2 and 7.2 carry the corrected current behaviour inline.
+
 ---
 
 ## 1. Executive conclusion
@@ -273,8 +295,11 @@ Source: `backend/ai/task_execution.py:2211-2236`,
 `backend/ai/providers/manager/manager.py:169-180`, `1116-1204`.
 
 The snapshot preserves the route value. It does not preserve the catalog
-state. Every execution normalizes the snapshot again, so a catalog change can
-still reject an immutable snapshot.
+state. The PRE-FIX execution normalized the snapshot against the catalog again
+and could reject it. The routing-reliability delivery now validates the
+snapshot structurally (`require_catalog=False`) and attempts the stored pair;
+consult the catalog at definition time only, where an unprovable pair is
+reported as `catalog_unavailable` instead of `invalid_model_routing`.
 
 ### 3.3 UI selection and save
 
@@ -463,19 +488,21 @@ controls whether a second configured pair exists.
 - The snapshot is the exact normalized route dict. It is not recomputed from a
   later task edit.
 
-### 7.2 Why it does not prevent this failure
+### 7.2 Why the PRE-FIX design did not prevent this failure
 
-- A new occurrence can only be created after the task row is read. The row read
-  fails first. The snapshot copy is never reached for Task #22 while the
-  catalog is degraded.
-- Execution normalizes the snapshot again. If the catalog later lacks
-  `gemini-3.5-flash`, the snapshot is rejected at `stage="routing"` with
-  `category="invalid_model_routing"` (`task_execution.py:2211-2236`).
-- The snapshot preserves the route, not the catalog. It cannot distinguish
-  "the owner chose this valid model" from "the current process catalog cannot
-  prove it".
-- Any existing Task #22 occurrence that still has `{}` reads the task row.
-  It has the same read dependency.
+- PRE-FIX, a new occurrence could only be created after the task row was read,
+  and that read re-validated the route against the catalog. The row read
+  failed first, so the snapshot copy was never reached while the catalog was
+  degraded.
+- PRE-FIX, execution normalized the snapshot again, so a catalog that later
+  lacked `gemini-3.5-flash` rejected the immutable snapshot at
+  `stage="routing"` with `category="invalid_model_routing"`.
+- **Corrected:** row reads and execution now validate the stored route by
+  structure only, and execution attempts the configured pair. A legacy `{}`
+  occurrence reads the task row without writing it back. The snapshot is
+  therefore enough to keep a live-only model runnable through a degraded
+  catalog; saving a NEW definition still requires an authoritative catalog or
+  reports `catalog_unavailable`.
 
 ### 7.3 Deployment status
 

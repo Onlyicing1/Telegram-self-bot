@@ -163,7 +163,7 @@ fallback while the catalog is empty, stale or curated.
 | `tests/test_outbound_bandwidth_policy.py` | Date-independent rollover test (test-only correction). |
 | `tests/test_render_bandwidth_sources_diagnostic.py` | Uptime-independent six-hour test (test-only correction). |
 | `IMPLEMENTATION_REPORT.md` | This report. |
-| `INVESTIGATION.md` | The newer remote Task #22 investigation is kept (our older bandwidth-section edit was superseded by that full rewrite). |
+| `INVESTIGATION.md` | The newer remote Task #22 investigation is kept, with a post-fix status note and corrected §3.2/§7.2 statements so it no longer describes the fixed catalog-dependent reads as current. |
 | `DATABASE_ARCHITECTURE.md`, `supabase/migrations/20261210100017_add_occurrence_model_routing.sql` | Merged upstream occurrence-snapshot documentation and applied migration record. NOT authored by this delivery. |
 | `tests/test_database_architecture_doc.py`, `tests/test_database_setup_order.py`, `tests/test_private_message_db_security.py` | Merged upstream migration-inventory updates (46 files). NOT authored by this delivery. |
 
