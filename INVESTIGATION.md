@@ -681,8 +681,10 @@ so it can cross 1024. The failure is a caption-limit defect, not a data defect.
   `test_egress_emergency`, `test_render_bandwidth_service`,
   `test_render_bandwidth_sources_diagnostic`, `test_outbound_bandwidth_governor`,
   `test_outbound_bandwidth_policy`, `test_outbound_transfer_concurrency`,
-  `test_outbound_upload_governance`): **318 passed, 2 failed** — both
-  pre-existing and environment/date dependent (see §9).
+  `test_outbound_upload_governance`): **318 passed, 2 failed** at the time of
+  that panel delivery. The two test defects were later corrected (see §9); the
+  routing-reliability delivery's current full-suite result is recorded in
+  `IMPLEMENTATION_REPORT.md`.
 * Full suite: **8,316 passed, 27 skipped, 6 failed** — the same six failures the
   repository already had before this task.
 * `compileall` and `git diff --check`: clean.
@@ -691,12 +693,17 @@ so it can cross 1024. The failure is a caption-limit defect, not a data defect.
 
 * No live Render/Supabase/Telegram/provider data was read; the ~500 MB figure
   remains unattributed.
-* Two failures are pre-existing test-environment artifacts, not regressions:
+* Two failures were genuine, pre-existing TEST defects — not product
+  regressions. Both were reproduced identically at baseline `2a0a4c7` in an
+  isolated worktree, and both were corrected by test-only changes in the
+  routing-reliability delivery:
   `test_render_bandwidth_sources_diagnostic::test_maybe_run_is_bounded_to_six_hours`
-  assumes `time.monotonic()` is larger than the six-hour interval (it is ~794 s
-  in this fresh VM), and
+  assumed `time.monotonic()` was larger than the six-hour interval (it is only
+  process uptime; a fresh host is minutes old), and
   `test_outbound_bandwidth_policy::test_utc_month_rollover_ignores_the_previous_month_floor`
-  hard-codes a following month that is now the current month.
+  derived its stored month from `datetime.now`, so in December the asserted
+  "rollover" instant was the same month and no rollover happened. The tests now
+  use an explicit previous month and an explicit interval in the past.
 * `test_database_architecture_doc`, `test_database_setup_order`,
   `test_private_message_db_security` and the `test_task_scheduler` recovery test
   were already failing at the base commit (documented repository state, not this
