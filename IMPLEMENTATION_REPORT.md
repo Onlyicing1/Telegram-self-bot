@@ -1,291 +1,202 @@
-# Implementation Report — Task Model Routing Reliability: Stored Routes, Failure Taxonomy, Durable Evidence
+# Implementation Report — Incremental AED Archive Persistence
 
-**Date:** 2026-12-11
+**Date:** 2026-12-12
 
 **Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS), branch `main`
 
-**Starting HEAD:** `f3fee68c093745b9132b14070075fa2fea2023ba`
-
-**Implementation commit:** `7b5f80ca35960e31061034ddcfe0758714b36077`
-
-**Report commit:** `fc868e81e834ce85a2113616caf0c8222f94ab7a`
-
-**Remote integration:** `origin/main` advanced during delivery with
-`270520a` (occurrence model-routing snapshot), `ebb260a` (merge) and
-`9d013cb` (investigation). Those commits are merged, not overwritten. The
-merge commit is recorded in the task delivery summary and must be an ancestor
-of remote `main`.
-
-**Status:** implemented, validated offline, merged with the newer remote work,
-committed and pushed. No live Telegram action, provider request, SQL
-statement, Supabase change or Render change was made.
+**Status:** implemented, measured offline, tested and delivered. No Supabase SQL,
+schema change, migration, Render change or live provider/Telegram action was
+made.
 
 ---
 
-## 1. What was wrong
+## 1. Exact root cause
 
-The previous per-task routing implementation claimed three separations that
-did not exist in the code:
+Every Anti-Edit / Anti-Delete capture called
+`backend.services.anti_edit_delete_service._save_rows()` with the owner's
+**complete** bounded archive. In the dedicated store that called
+`backend.db.client.aed_save_entries()`, whose writer did this:
 
-1. **Definition validation and catalog validation were not separated.** Every
-   read of a stored manual route called `normalize_routing`, which called
-   `valid_pair`, which read the process discovery cache or the curated offline
-   catalog. A live-only model stored from a complete live catalog was therefore
-   unreadable after a restart while the discovery cache was empty, stale or
-   curated. It raised `invalid_model_routing` even though the stored structure
-   was valid.
-2. **There was no `catalog_unavailable` outcome.** A model missing from a
-   non-authoritative catalog was mislabelled as an invalid/invented definition.
-3. **A failed execution lost its routing evidence.** `provider_matrix`, the
-   configured/actual pair and the precise reason existed only on a successful
-   response or in logs. `TaskPreparationError` carried only the attempt log, so
-   `handle_failure` persisted `provider_failure` with no matrix and no specific
-   routing reason.
-4. **An empty configured fallback list produced `fallback_exhausted: True`.**
-   `ProviderManager._fallback` always claimed exhaustion, even when the task had
-   configured no fallback at all.
-5. **Repository row-mapping errors were treated as transport failures.** In
-   `SupabaseTaskRepository.get_task`, `list_tasks`, `list_due_tasks`,
-   `list_event_tasks` and the occurrence/step/History reads, the row was mapped
-   inside the same `try` as the request. A `ValueError` from validation was
-   caught by the broad handler, reported as a Supabase outage and replaced by
-   the in-memory fallback — potentially replacing a successful query answer
-   with an empty local one.
-6. **Occurrence snapshots needed explicit proof, not only a comment.** The
-   newer remote work (`270520a`) added the durable
-   `ai_task_occurrences.model_routing` snapshot. The merged final state keeps
-   that snapshot immutable, and this delivery's structural read applies to it
-   and to the legacy task-row fallback.
+1. Build a payload for **every** row (`_aed_entry_payload`), adding a fresh
+   `updated_at` to each payload.
+2. Send ONE `upsert(payloads, on_conflict="id")` containing the whole archive.
+3. Delete the owner's rows whose ids were not in that payload.
 
-## 2. Implemented behaviour (merged final state)
+So one new message rewrote all retained rows. With 441 existing rows and about
+680 bytes per row, one event sent roughly 300 KB. The observed 22 POSTs in five
+minutes therefore sent about 6.67 MB, and PostgreSQL counted one row update per
+rewritten row (about 147,979 updates against 705 inserts). The ids and content
+were unchanged; only `updated_at` differed, and that alone made every row an
+update.
 
-### 2.1 Structural read vs catalog validation
+The in-process idempotency registry only suppresses an exact redelivery for 15
+minutes. It does not suppress the full-archive rewrite for each genuinely new
+snapshot, edit or deletion.
 
-`backend/ai/task_model_routing.py`:
+## 2. Secondary finding — `ai_test_snapshot:v1`
 
-- `normalize_routing(value, *, require_catalog=True)` keeps the catalog-backed
-  definition-time default and supports `require_catalog=False` for structural
-  validation only.
-- `catalog_snapshot(provider) -> (ids, authoritative)` reads the ONE existing
-  discovery source. It reports authoritative only when the cached discovery
-  completed with status `ok` and source `api`. The curated offline list is
-  explicitly non-authoritative.
-- `_pair_problem()` returns a distinct reason: `not_registered` when an
-  authoritative catalog proves the pair absent; `catalog_unavailable` when no
-  authoritative catalog can prove it. The existing `valid_pair` seam remains
-  the acceptance check, so selector/catalog callers keep one contract.
-- `routing_from_task`, `routing_for_manager` and `describe` validate structure
-  only, so a live-only stored pair stays readable and displayable.
-- `backend/ai/task_wizard.py::draft_from_task` also reads the stored route
-  structurally, so Edit → reopen works with a degraded catalog. Saving still
-  re-proves the pair (`routing_problem`).
-- `backend/ai/database/task_repository.py` validates stored task AND occurrence
-  routing structurally. The production creation path (`TaskCandidate`,
-  `TaskCreationService`, `TaskManagementService`) remains catalog-backed.
-- `TaskExecutionCoordinator._task_routing(occurrence, task)` prefers the
-  occurrence's immutable snapshot and falls back to the task row only for a
-  legacy empty snapshot — both structurally, without writing the value back.
+The 289 KB PATCH is a different, bounded path:
 
-### 2.2 The routing failure taxonomy
+- `backend/ai/test_snapshot.py` writes ONE `bot_settings` document after a
+  **completed, non-partial** Test Modules diagnostic
+  (`backend/bot/handlers/ai_test_progress.py::_persist_test_snapshot`).
+- A partial run is explicitly skipped, so it cannot replace a good snapshot.
+- The document is capped at `MAX_DOCUMENT_BYTES = 512 KiB`, with a deterministic
+  truncation marker.
+- The size is the required data: provider metadata, model catalog and one
+  result per tested model, used to restore the panel without a live run.
 
-`ProviderManager.chat` and `TaskExecutionCoordinator` now distinguish:
+The source confirms this is neither an automatic repeated write nor an
+avoidable duplicate. It is one explicit write per completed diagnostic. **No
+change was made**; removing any section would break the cached-results feature.
 
-| Reason | Condition |
-|---|---|
-| `invalid_model_routing` | The stored request structure is invalid (not an object, missing provider/model, unknown fields, bad fallback shape/scope). No provider call is made. |
-| `catalog_unavailable` | Definition-time pair cannot be proven because no authoritative catalog is available (empty, failed, partial or curated). Stored reads are NOT rejected by this condition. |
-| `not_registered` | The configured provider is absent from the manager registry, or an authoritative catalog proves the model absent. |
-| `cooling_down` | The provider or the exact (provider, model) pair is in health cooldown, quarantine or model-level unavailability. |
-| `attempted_in_this_execution` | The exact pair was already attempted by this occurrence's shared attempt log. It is never asked twice. |
-| `no_remaining_configured_candidate` | The configured primary failed (or no candidate is runnable) and the task configured NO fallback. `fallback_exhausted` is `False`. |
-| `provider_request_failed` | At least one configured fallback existed and the request attempt(s) failed; `fallback_exhausted` is `True`. The matrix keeps each candidate's own category. |
+## 3. The fix
 
-The manager still owns candidate selection and fallback order. Execution still
-uses the same `ProviderManager.chat` path and the same `ToolExecutor`; no
-second router, executor, scheduler or execution boundary was added. The
-upstream occurrence snapshot is the routing input, not a second authority.
+One persistence mechanism, changed in place. No second store, table, migration
+or schema change.
 
-### 2.3 Failed executions persist their routing evidence
+### 3.1 Store layer (`backend/db/client.py`)
 
-`backend/ai/task_execution.py`:
+`_save_aed_entries_sync(owner_id, rows, previous=None)` now:
 
-- `TaskPreparationError` now carries `routing_evidence`, a bounded
-  `provider_matrix` and `routing_reason`.
-- `AIActionPreparator.prepare` attaches the manager's failure metadata to the
-  raised error; the successful path is unchanged.
-- `_prepare_calls` and `prepare_validated` preserve the FIRST failure that
-  carried routing evidence. Later regeneration rounds can only report
-  `attempted_in_this_execution`; that must not erase the root provider failure.
-- `handle_failure` persists `failure_reason`, `provider_matrix`,
-  `model_routing` (configured/actual pair, fallback decision, attempt order) and
-  the existing `provider_attempts` in the occurrence's `error_metadata`. It also
-  carries a successful routing decision into an action-failure record.
-- Persisted matrix entries are bounded to 12. A failed candidate's raw provider
-  message is NOT persisted; its normalized `category` is. Skip reasons stay
-  because they are taxonomy tokens (`cooling_down`, `not_registered`,
-  `attempted_in_this_execution`).
+- Compares each candidate row against the last durable row with the same id,
+  using only the persisted archive columns. `updated_at` is excluded from the
+  comparison because it is a write stamp, not content.
+- **Upserts only new or actually changed rows.**
+- **Deletes only ids that disappeared from the candidate set** (manual delete,
+  clear, version trim, retention).
+- Sends nothing when there is no change.
+- Keeps the existing order: changed rows first, then removals, so a retry is
+  idempotent.
+- Chunks removals into groups of 100 ids to keep the request URL bounded.
 
-### 2.4 Repository mapping is a data failure, not an outage
+`aed_save_entries()` keeps the same name and adds an optional
+`previous` argument. Omitting it is still the one-time legacy import, where the
+dedicated archive is empty by contract.
 
-`backend/ai/database/task_repository.py`:
+### 3.2 Service layer (`backend/services/anti_edit_delete_service.py`)
 
-- `TaskRepositoryMappingError(ValueError)` with `reason = "row_mapping_failed"`.
-- `_map_record` / `_map_rows` map rows OUTSIDE the transport `try`.
-- The durable transport try now ends before row mapping in `get_task`,
-  `list_tasks`, `list_due_tasks`, `list_event_tasks`, all occurrence reads, step
-  reads and History reads.
-- A successful query marks Supabase healthy, then a mapping/validation failure
-  raises `TaskRepositoryMappingError`. It does NOT call `_degrade`, does NOT
-  set `fallback_active` and does NOT substitute in-memory rows.
-- A genuine transport failure keeps the existing fallback behaviour.
+`_save_rows()` passes the last durable in-memory set (`_rows`) as `previous`.
+That set is refreshed from the store under the existing lock before each
+mutation. The service still returns the same row objects and preserves all
+existing limits, retention rules and media cleanup.
 
-### 2.5 Immutable occurrence snapshots
+## 4. Correctness preserved
 
-The merged final state copies `ai_tasks.model_routing` into every new
-occurrence ONCE. The snapshot is immutable on transitions (including
-`model_routing`), survives retry/resume/park, and still wins over a later task
-edit. This delivery adds the same structural-read guarantee: a stored live-only
-model is readable and runnable from the snapshot or from a legacy task-row
-fallback while the catalog is empty, stale or curated.
+- **New entries:** inserted with one-row upserts.
+- **Edited entries:** each observed content edit keeps its own version row; the
+  edit path inserts that one version. Unchanged versions are not rewritten.
+- **Changed metadata on an existing row:** updated only when a persisted column
+  actually differs.
+- **Deletion recovery:** unchanged. A deletion still copies the last observed
+  content, marks `recoverable=True` only when that content existed, and now
+  writes only the deletion row.
+- **Duplicates:** the deterministic id, the bounded idempotency registry and the
+  existing-row check still suppress duplicate rows; a suppressed duplicate
+  performs no write.
+- **Restart recovery:** a reset process reloads the rows; the first new write
+  diffs against those loaded rows.
+- **Retention and limits:** `MAX_ARCHIVE_ROWS`, `MAX_VERSIONS_PER_MESSAGE`,
+  media-object cleanup and the existing retention worker are unchanged. A
+  trimmed or expired row is deleted by id, not by rewriting the archive.
+- **Failure behavior:** a failed write leaves the in-memory set unchanged, as
+  before. A later capture retries the same idempotent upsert.
 
-## 3. Files changed (final tree vs `f3fee68`)
+## 5. Measured write and payload reduction
 
-| File | Change |
-|---|---|
-| `backend/ai/task_model_routing.py` | Taxonomy constants and `TaskModelRoutingError.reason`; `catalog_snapshot`; structural vs catalog validation; stored reads no longer catalog-dependent. |
-| `backend/ai/providers/manager/manager.py` | Structural request validation; distinct no-eligible reasons; model-level cooling skip; empty-fallback exhaustion correction; failure metadata; auto-routing visible behaviour preserved. |
-| `backend/ai/task_execution.py` | Bounded provider matrix; routing evidence on `TaskPreparationError`; first-failure preservation; persistence of reason/matrix/routing on failure; structural stored-route read. |
-| `backend/ai/database/task_repository.py` | `TaskRepositoryMappingError`; mapping outside transport try; structural stored-routing validation; merged occurrence snapshot field/copy/immutability. |
-| `backend/ai/task_wizard.py` | Reopening a stored task validates structure only. |
-| `tests/test_task_routing_reliability.py` | **New**, 15 behavior tests (list below). |
-| `tests/test_task_routing_snapshot.py` | **Merged upstream**, 14 occurrence-snapshot tests, all passing. |
-| `tests/test_taskloom_model_routing.py` | Updated the manager invalid-route test to a structural defect and added a stored live-only model success case. |
-| `tests/test_outbound_bandwidth_policy.py` | Date-independent rollover test (test-only correction). |
-| `tests/test_render_bandwidth_sources_diagnostic.py` | Uptime-independent six-hour test (test-only correction). |
-| `IMPLEMENTATION_REPORT.md` | This report. |
-| `INVESTIGATION.md` | The newer remote Task #22 investigation is kept, with a post-fix status note and corrected §3.2/§7.2 statements so it no longer describes the fixed catalog-dependent reads as current. |
-| `DATABASE_ARCHITECTURE.md`, `supabase/migrations/20261210100017_add_occurrence_model_routing.sql` | Merged upstream occurrence-snapshot documentation and applied migration record. NOT authored by this delivery. |
-| `tests/test_database_architecture_doc.py`, `tests/test_database_setup_order.py`, `tests/test_private_message_db_security.py` | Merged upstream migration-inventory updates (46 files). NOT authored by this delivery. |
+These are **test measurements** against the real service and store code, with a
+fake PostgREST client, 441 seeded archive rows and one new captured message.
+They are not live Supabase measurements.
 
-No change to the ProviderManager's routing authority, `ToolExecutor`,
-scheduler/execution boundaries, Supabase schema state beyond the merged
-upstream record, Render configuration, or provider registry membership. This
-delivery did not edit `DATABASE_ARCHITECTURE.md` or any migration.
+| Measure | Before | After | Change |
+|---|---:|---:|---:|
+| Upsert batches for one capture | 1 | 1 | same |
+| Rows in the upsert payload | 442 | 1 | −441 (−99.77%) |
+| Compact JSON payload bytes | 299,445 | 558 | −298,887 (−99.81%) |
+| `updated_at` rows rewritten | 442 | 1 | −441 |
 
-## 4. Regression coverage and exact results
+The permanent regression test
+(`tests/test_anti_edit_delete.py::test_write_volume_tracks_changes_not_archive_size`)
+uses 441 seeded rows and reconstructs the old full-rewrite payload on the same
+fixture:
 
-`tests/test_task_routing_reliability.py` (15 tests, all use the real routing /
-manager / repository code; catalog tests replace the discovery SOURCE with a
-genuinely empty one, not the routing decision):
+```text
+AED_WRITE archive=442 full_rewrite_bytes=307382 incremental_rows=1 incremental_bytes=556
+```
 
-1. `test_stored_live_only_model_reads_without_any_catalog`
-2. `test_stored_manual_route_survives_restart_and_due_query`
-3. `test_catalog_unavailable_is_distinct_from_invalid_structure`
-4. `test_invalid_model_routing_is_reported_without_a_provider_call`
-5. `test_not_registered_configured_provider_is_its_own_reason`
-6. `test_cooling_provider_is_its_own_reason`
-7. `test_attempted_pair_is_its_own_reason`
-8. `test_empty_configured_fallback_list_is_not_exhaustion`
-9. `test_actual_request_failure_is_its_own_reason`
-10. `test_success_metadata_names_the_actual_model`
-11. `test_failed_execution_persists_matrix_and_routing_reason`
-12. `test_coordinator_keeps_manager_evidence_on_preparation_failure`
-13. `test_mapping_error_is_not_a_supabase_transport_failure`
-14. `test_transport_failure_still_uses_the_fallback`
-15. `test_occurrence_snapshot_is_deep_copied_and_immutable`
+The small difference between the two "before" numbers comes from the fixture
+fields; both are about 300 KB, matching the live 310 KB POST payloads.
 
-Commands and results on the merged tree:
+**Extrapolation from the observed live traffic:** 22 similar events would move
+from about 6.67 MB of POST payload to about 12 KB, assuming one new row per
+event. This is an estimate, not a live measurement. The live per-event count
+depends on how many new snapshots, edits and deletions occur.
 
-- New reliability file alone: **15 passed**.
-- `tests/test_task_routing_snapshot.py` (merged upstream): **14 passed**.
-- Focused merged set (new file, snapshot, task model routing, Taskloom routing,
-  selector catalog, execution, repository, both corrected tests and the three
-  database-documentation tests): **179 passed, 0 failed**.
-- Full suite: **8,414 passed, 27 skipped, 0 failed** in 159.48 s.
+What is NOT reduced: each capture still performs the existing full archive
+read (`load_rows_async(force=True)`). Those are reads, not the reported POSTs,
+and changing them would alter restart/retention freshness semantics. The
+reported write amplification is removed.
+
+## 6. Regression tests
+
+Added to `tests/test_anti_edit_delete.py` (the fake database now records the
+exact upsert payloads and delete ids):
+
+1. `test_a_capture_writes_only_the_new_archive_row`
+2. `test_reprocessing_unchanged_archive_rows_writes_nothing`
+3. `test_only_an_actually_changed_row_is_updated`
+4. `test_an_edit_persists_only_its_new_version`
+5. `test_deletion_recovery_persists_only_its_event_row`
+6. `test_deleting_one_row_issues_only_its_delete`
+7. `test_incremental_rows_survive_a_restart`
+8. `test_write_volume_tracks_changes_not_archive_size`
+
+Existing coverage for duplicate suppression, reaction-only updates, retention,
+legacy import, migration transition and panel behaviour is unchanged and still
+passes.
+
+## 7. Test results
+
+- `tests/test_anti_edit_delete.py`: **130 passed**.
+- Focused AED and related suites (AED, AED DB security, AED silent logging,
+  private-message DB security, database architecture documentation, canonical
+  schema reconciliation, restricted-store retry, model-tester snapshot and
+  results): **278 passed, 0 failed**.
+- Full suite: **8,422 passed, 27 skipped, 0 failed** in 196.49 s.
 - `python -m compileall -q backend`: exit 0.
 - `git diff --check`: exit 0.
 
-Existing coverage retained and re-run: the shared execution-scoped attempt log,
-the Telegram selector/catalog path, the edit round trip, repository
-CAS/fallback, preparation failure diagnosis, provider mesh and media failure
-reporting.
+## 8. Files changed
 
-## 5. The two previously failing tests
+| File | Change |
+|---|---|
+| `backend/db/client.py` | Diff-only AED upserts/deletes; no-op when unchanged; chunked removals; optional `previous` for the existing write path. |
+| `backend/services/anti_edit_delete_service.py` | Pass the last durable row set to the existing store call. |
+| `tests/test_anti_edit_delete.py` | Record write payloads; 8 regression tests; 441-row write-volume diagnostic. |
+| `IMPLEMENTATION_REPORT.md` | This report. |
 
-Both were reproduced independently on the implementation tree and on an
-isolated, non-destructive worktree at the pre-implementation baseline
-`2a0a4c7`. Both failed identically in both places. They were NOT caused by the
-routing work, and they were genuine TEST defects:
+No change to `DATABASE_ARCHITECTURE.md`, migrations, schema, Render
+configuration, environment variables, the Telethon client architecture, or the
+`ai_test_snapshot` format.
 
-### 5.1 `test_outbound_bandwidth_policy::test_utc_month_rollover_ignores_the_previous_month_floor`
+## 9. Remaining uncertainties and live verification
 
-- Failure: `assert 100 == 0` for `monthly_used_bytes` (and the floor remained
-  3,600,000,000 instead of `None`).
-- Cause: the test derived `MONTH` from `datetime.now(UTC)` and then asserted a
-  rollover at the fixed instant `2026-12-01`. On 2026-12-11, `MONTH` is
-  `2026-12`, so the "rollover" instant was in the SAME month. The
-  implementation correctly kept the current month's counters and floor. In any
-  month except December the test passed by accident.
-- Fix (test only): the stored day/month/floor are now derived from the fixed
-  rollover instant minus one day, so the previous month is explicit and the
-  assertion tests a real rollover.
-- Baseline result at `2a0a4c7`: same failure. Current result: **passed**.
+- No live Supabase request, SQL statement or data inspection was performed.
+  The reduction is proven on the real code with a fake store, not against the
+  production database.
+- The 22-POST / 6.67 MB and 147,979-update figures are the supplied live
+  observations; this delivery did not reproduce them live.
+- The full-archive read on every event remains. It is outside the reported POST
+  write path; its live bandwidth contribution is not measured here.
+- The legacy `bot_settings` shard store (only used before the dedicated
+  migration) still rewrites its fixed four shard documents. The live project
+  uses the dedicated table, so it is not on this path.
+- Recommended live check after deployment: compare the next five-minute
+  window's AED POST count/payload bytes with the earlier 22 POSTs / 6.67 MB,
+  and confirm unchanged rows no longer receive a new `updated_at`.
 
-### 5.2 `test_render_bandwidth_sources_diagnostic::test_maybe_run_is_bounded_to_six_hours`
+## 10. Delivery
 
-- Failure: `result["ran"]` was `False` for the "due" call.
-- Cause: the test set `_last_run = 0.0` and expected the six-hour interval to
-  have elapsed. The implementation compares `time.monotonic() - _last_run`,
-  and monotonic is PROCESS/HOST uptime, not wall time. On a fresh VM the clock
-  is far below six hours, so the call was correctly `not_due`.
-- Fix (test only): the previous run is placed exactly one interval plus one
-  second in the past.
-- Baseline result at `2a0a4c7`: same failure. Current result: **passed**.
-
-Neither test was weakened or deleted; both now assert their stated intent
-more precisely.
-
-## 6. Remaining full-suite failures
-
-**None.** The earlier three failures in the database-documentation suites were
-fixed by the merged upstream delivery, which updated the migration inventory to
-the repository's actual 46 files. This delivery did not edit
-`DATABASE_ARCHITECTURE.md` or the migrations; it verified the merged result.
-The full suite is green after the merge.
-
-## 7. Limitations — what was NOT verified live
-
-- No live Telegram callback, panel edit or Task #22 execution was triggered.
-- No live AI provider request was made; routing was exercised against real
-  `ProviderManager` code with deterministic provider doubles.
-- No SQL was executed and no Supabase schema, migration or data was changed.
-- No Render service, environment variable or deployment was changed.
-- The tests run in this workspace against Python 3.12 and the pinned
-  `backend/requirements.txt`; the owner's Render runtime was not observed.
-- The `.venv/` used for validation is local, gitignored and not committed.
-- The newer remote occurrence-snapshot migration is recorded as applied by its
-  author; this delivery did not query the live database to re-verify it.
-
-## 8. Remaining blockers
-
-None for this delivery. Live acceptance (a real Task #22 occurrence with the
-manual Gemini route and a degraded catalog) remains unverified because live
-providers, SQL and Telegram actions were explicitly out of scope.
-
-## 9. Delivery
-
-- Branch: `main`
-- Implementation commit: `7b5f80ca35960e31061034ddcfe0758714b36077`
-  (`fix: harden stored task routing and failure evidence`)
-- Report commit: `fc868e81e834ce85a2113616caf0c8222f94ab7a`
-  (`docs: record task routing reliability delivery`)
-- Upstream integration: `9d013cbeee29850d683500822ff7f3eebe09f0fd` merged;
-  the merge commit is created after this report and is recorded in the task
-  delivery summary.
-- Push target: the connected repository's `origin/main`, normal fast-forward
-  push only. No rebase, force-push or history rewrite.
-- Remote verification after the push: `git fetch origin`,
-  `git rev-parse origin/main`, and `git merge-base --is-ancestor
-  7b5f80ca35960e31061034ddcfe0758714b36077 origin/main`. The exact resulting
-  remote HEAD is stated in the task delivery summary; the implementation and
-  merge commits must be ancestors of it.
+- Branch: `main`.
+- Commit and remote SHA are recorded in the final task summary after push.
+- Working tree must be clean; remote `main` must equal the pushed commit.

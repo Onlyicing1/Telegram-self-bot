@@ -3277,27 +3277,63 @@ async def aed_load_all_entries() -> list[dict] | None:
         return None
 
 
-def _save_aed_entries_sync(owner_id: int, rows: list[dict]) -> bool:
-    """Replace THIS owner's archive rows with ``rows`` (the caller always passes
-    the complete bounded set). New rows are written first, then the owner's rows
-    that are no longer present are pruned, so an interrupted write can never
-    leave the store claiming rows the service no longer holds."""
+def _aed_entry_values(row: dict) -> dict:
+    """The persisted columns of one row, without the write-only ``updated_at``."""
+    return {column: row.get(column) for column in _AED_ENTRY_COLUMNS}
+
+
+def _save_aed_entries_sync(
+    owner_id: int, rows: list[dict], previous: list[dict] | None = None,
+) -> bool:
+    """Persist the CHANGED part of THIS owner's archive.
+
+    ``rows`` is the complete bounded archive after the mutation, and
+    ``previous`` is the last known durable set. Only new or actually changed
+    rows are upserted and only rows absent from ``rows`` are deleted, so a new
+    capture writes one row instead of rewriting the whole archive.
+
+    ``previous=None`` is the one-time legacy import: the dedicated archive is
+    empty by contract, so every row is an insert. An interrupted write is
+    retried on the next capture; upserts are idempotent.
+    """
     db = get_db()
     payloads = [_aed_entry_payload(owner_id, row) for row in rows]
+    if previous is None:
+        upserts = payloads
+        deleted_ids: list[str] = []
+    else:
+        previous_by_id = {
+            str(row.get("id")): row for row in previous if row.get("id") not in (None, "")
+        }
+        candidate_ids = {payload["id"] for payload in payloads}
+        upserts = [
+            payload for payload in payloads
+            if (
+                payload["id"] not in previous_by_id
+                or _aed_entry_values(previous_by_id[payload["id"]]) != _aed_entry_values(payload)
+            )
+        ]
+        deleted_ids = [row_id for row_id in previous_by_id if row_id not in candidate_ids]
+
     if db is None:
-        kept = [dict(r) for r in _fallback["aed_archive_entries"] if r.get("owner_id") != owner_id]
-        _fallback["aed_archive_entries"] = kept + payloads
+        kept = [
+            dict(r) for r in _fallback["aed_archive_entries"]
+            if r.get("owner_id") != owner_id or str(r.get("id")) not in deleted_ids
+        ]
+        by_id = {str(r.get("id")): r for r in kept}
+        for payload in upserts:
+            by_id[payload["id"]] = dict(payload)
+        _fallback["aed_archive_entries"] = list(by_id.values())
         return True
     try:
-        if payloads:
+        if upserts:
             db.table("aed_archive_entries").upsert(
-                payloads, on_conflict="id"
+                upserts, on_conflict="id"
             ).execute()
-            db.table("aed_archive_entries").delete().eq("owner_id", owner_id).not_.in_(
-                "id", [p["id"] for p in payloads]
+        for start in range(0, len(deleted_ids), 100):
+            db.table("aed_archive_entries").delete().eq("owner_id", owner_id).in_(
+                "id", deleted_ids[start:start + 100]
             ).execute()
-        else:
-            db.table("aed_archive_entries").delete().eq("owner_id", owner_id).execute()
         return True
     except Exception as exc:
         logger.error("[AED_DB] save aed_archive_entries FAILED: %s", exc)
@@ -3305,11 +3341,20 @@ def _save_aed_entries_sync(owner_id: int, rows: list[dict]) -> bool:
         return False
 
 
-async def aed_save_entries(owner_id: int, rows: list[dict]) -> bool:
-    """Persist THIS owner's complete bounded archive row set. True only when the
-    durable write landed."""
+async def aed_save_entries(
+    owner_id: int, rows: list[dict], *, previous: list[dict] | None = None,
+) -> bool:
+    """Persist the changed part of THIS owner's archive row set.
+
+    ``previous`` is the last known durable set; omit it only for the one-time
+    legacy import, where every row is new. True only when the durable write
+    landed.
+    """
     try:
-        return await _run_sync(_save_aed_entries_sync, owner_id, list(rows))
+        return await _run_sync(
+            _save_aed_entries_sync, owner_id, list(rows),
+            None if previous is None else list(previous),
+        )
     except Exception as exc:
         logger.error("[AED_DB] save aed_archive_entries FAILED: %s", exc)
         return False

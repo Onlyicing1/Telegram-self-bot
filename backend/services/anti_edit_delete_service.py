@@ -971,8 +971,12 @@ async def _save_rows(rows: list[dict[str, Any]]) -> bool:
     from backend.db import client as db_client
 
     bounded = rows[:MAX_ARCHIVE_ROWS]
+    # ``_rows`` is the last durable set and is refreshed under the caller's
+    # lock before every mutation. Passing it lets the store write only the
+    # rows that actually changed, instead of re-upserting the whole archive.
+    previous = [dict(r) for r in _rows]
     if await db_client.aed_store_mode() == "dedicated":
-        ok = await db_client.aed_save_entries(_owner_id, bounded)
+        ok = await db_client.aed_save_entries(_owner_id, bounded, previous=previous)
     else:
         ok = await db_client.aed_save_archive(list(_SHARD_KEYS), _split_shards(bounded))
     if ok:
