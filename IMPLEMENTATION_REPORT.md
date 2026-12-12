@@ -1,202 +1,230 @@
-# Implementation Report — Incremental AED Archive Persistence
+# Implementation Report — Outbound Bandwidth Optimizations (Batch 1)
 
 **Date:** 2026-12-12
 
 **Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS), branch `main`
 
-**Status:** implemented, measured offline, tested and delivered. No Supabase SQL,
-schema change, migration, Render change or live provider/Telegram action was
-made.
+**Baseline commit:** `738cf8d01ef3c738bba6dab30de9b084bf4541c3`
+
+**Status:** implemented, measured offline, reviewed, tested and pushed. No
+Supabase SQL, schema change, migration, Render change, environment-variable
+change or live Telegram/provider action was made. No optimization outside this
+batch was started.
 
 ---
 
-## 1. Exact root cause
+## 1. Scope of the batch
 
-Every Anti-Edit / Anti-Delete capture called
-`backend.services.anti_edit_delete_service._save_rows()` with the owner's
-**complete** bounded archive. In the dedicated store that called
-`backend.db.client.aed_save_entries()`, whose writer did this:
+Six outbound-traffic paths plus one correction found by the review:
 
-1. Build a payload for **every** row (`_aed_entry_payload`), adding a fresh
-   `updated_at` to each payload.
-2. Send ONE `upsert(payloads, on_conflict="id")` containing the whole archive.
-3. Delete the owner's rows whose ids were not in that payload.
+1. Scheduler wake economy (`next_run_hint` skips the due-task query).
+2. Profile engine lifecycle (a stopped engine stops reading its state).
+3. Dashboard log polling (logs are fetched only while the Logs view is open).
+4. Event-task empty cache TTL (30 s → 300 s, write-through invalidated).
+5. Gemini 429 without `Retry-After` (no guessed retry window).
+6. Task model-routing validation (definition-time only).
+7. **Correction:** the scheduler read regression on an idle wake.
 
-So one new message rewrote all retained rows. With 441 existing rows and about
-680 bytes per row, one event sent roughly 300 KB. The observed 22 POSTs in five
-minutes therefore sent about 6.67 MB, and PostgreSQL counted one row update per
-rewritten row (about 147,979 updates against 705 inserts). The ids and content
-were unchanged; only `updated_at` differed, and that alone made every row an
-update.
+All changes are local to the paths below. No second scheduler, executor,
+repository, cache or supervisor was added.
 
-The in-process idempotency registry only suppresses an exact redelivery for 15
-minutes. It does not suppress the full-archive rewrite for each genuinely new
-snapshot, edit or deletion.
+---
 
-## 2. Secondary finding — `ai_test_snapshot:v1`
-
-The 289 KB PATCH is a different, bounded path:
-
-- `backend/ai/test_snapshot.py` writes ONE `bot_settings` document after a
-  **completed, non-partial** Test Modules diagnostic
-  (`backend/bot/handlers/ai_test_progress.py::_persist_test_snapshot`).
-- A partial run is explicitly skipped, so it cannot replace a good snapshot.
-- The document is capped at `MAX_DOCUMENT_BYTES = 512 KiB`, with a deterministic
-  truncation marker.
-- The size is the required data: provider metadata, model catalog and one
-  result per tested model, used to restore the panel without a live run.
-
-The source confirms this is neither an automatic repeated write nor an
-avoidable duplicate. It is one explicit write per completed diagnostic. **No
-change was made**; removing any section would break the cached-results feature.
-
-## 3. The fix
-
-One persistence mechanism, changed in place. No second store, table, migration
-or schema change.
-
-### 3.1 Store layer (`backend/db/client.py`)
-
-`_save_aed_entries_sync(owner_id, rows, previous=None)` now:
-
-- Compares each candidate row against the last durable row with the same id,
-  using only the persisted archive columns. `updated_at` is excluded from the
-  comparison because it is a write stamp, not content.
-- **Upserts only new or actually changed rows.**
-- **Deletes only ids that disappeared from the candidate set** (manual delete,
-  clear, version trim, retention).
-- Sends nothing when there is no change.
-- Keeps the existing order: changed rows first, then removals, so a retry is
-  idempotent.
-- Chunks removals into groups of 100 ids to keep the request URL bounded.
-
-`aed_save_entries()` keeps the same name and adds an optional
-`previous` argument. Omitting it is still the one-time legacy import, where the
-dedicated archive is empty by contract.
-
-### 3.2 Service layer (`backend/services/anti_edit_delete_service.py`)
-
-`_save_rows()` passes the last durable in-memory set (`_rows`) as `previous`.
-That set is refreshed from the store under the existing lock before each
-mutation. The service still returns the same row objects and preserves all
-existing limits, retention rules and media cleanup.
-
-## 4. Correctness preserved
-
-- **New entries:** inserted with one-row upserts.
-- **Edited entries:** each observed content edit keeps its own version row; the
-  edit path inserts that one version. Unchanged versions are not rewritten.
-- **Changed metadata on an existing row:** updated only when a persisted column
-  actually differs.
-- **Deletion recovery:** unchanged. A deletion still copies the last observed
-  content, marks `recoverable=True` only when that content existed, and now
-  writes only the deletion row.
-- **Duplicates:** the deterministic id, the bounded idempotency registry and the
-  existing-row check still suppress duplicate rows; a suppressed duplicate
-  performs no write.
-- **Restart recovery:** a reset process reloads the rows; the first new write
-  diffs against those loaded rows.
-- **Retention and limits:** `MAX_ARCHIVE_ROWS`, `MAX_VERSIONS_PER_MESSAGE`,
-  media-object cleanup and the existing retention worker are unchanged. A
-  trimmed or expired row is deleted by id, not by rewriting the archive.
-- **Failure behavior:** a failed write leaves the in-memory set unchanged, as
-  before. A later capture retries the same idempotent upsert.
-
-## 5. Measured write and payload reduction
-
-These are **test measurements** against the real service and store code, with a
-fake PostgREST client, 441 seeded archive rows and one new captured message.
-They are not live Supabase measurements.
-
-| Measure | Before | After | Change |
-|---|---:|---:|---:|
-| Upsert batches for one capture | 1 | 1 | same |
-| Rows in the upsert payload | 442 | 1 | −441 (−99.77%) |
-| Compact JSON payload bytes | 299,445 | 558 | −298,887 (−99.81%) |
-| `updated_at` rows rewritten | 442 | 1 | −441 |
-
-The permanent regression test
-(`tests/test_anti_edit_delete.py::test_write_volume_tracks_changes_not_archive_size`)
-uses 441 seeded rows and reconstructs the old full-rewrite payload on the same
-fixture:
-
-```text
-AED_WRITE archive=442 full_rewrite_bytes=307382 incremental_rows=1 incremental_bytes=556
-```
-
-The small difference between the two "before" numbers comes from the fixture
-fields; both are about 300 KB, matching the live 310 KB POST payloads.
-
-**Extrapolation from the observed live traffic:** 22 similar events would move
-from about 6.67 MB of POST payload to about 12 KB, assuming one new row per
-event. This is an estimate, not a live measurement. The live per-event count
-depends on how many new snapshots, edits and deletions occur.
-
-What is NOT reduced: each capture still performs the existing full archive
-read (`load_rows_async(force=True)`). Those are reads, not the reported POSTs,
-and changing them would alter restart/retention freshness semantics. The
-reported write amplification is removed.
-
-## 6. Regression tests
-
-Added to `tests/test_anti_edit_delete.py` (the fake database now records the
-exact upsert payloads and delete ids):
-
-1. `test_a_capture_writes_only_the_new_archive_row`
-2. `test_reprocessing_unchanged_archive_rows_writes_nothing`
-3. `test_only_an_actually_changed_row_is_updated`
-4. `test_an_edit_persists_only_its_new_version`
-5. `test_deletion_recovery_persists_only_its_event_row`
-6. `test_deleting_one_row_issues_only_its_delete`
-7. `test_incremental_rows_survive_a_restart`
-8. `test_write_volume_tracks_changes_not_archive_size`
-
-Existing coverage for duplicate suppression, reaction-only updates, retention,
-legacy import, migration transition and panel behaviour is unchanged and still
-passes.
-
-## 7. Test results
-
-- `tests/test_anti_edit_delete.py`: **130 passed**.
-- Focused AED and related suites (AED, AED DB security, AED silent logging,
-  private-message DB security, database architecture documentation, canonical
-  schema reconciliation, restricted-store retry, model-tester snapshot and
-  results): **278 passed, 0 failed**.
-- Full suite: **8,422 passed, 27 skipped, 0 failed** in 196.49 s.
-- `python -m compileall -q backend`: exit 0.
-- `git diff --check`: exit 0.
-
-## 8. Files changed
+## 2. Exact files changed
 
 | File | Change |
 |---|---|
-| `backend/db/client.py` | Diff-only AED upserts/deletes; no-op when unchanged; chunked removals; optional `previous` for the existing write path. |
-| `backend/services/anti_edit_delete_service.py` | Pass the last durable row set to the existing store call. |
-| `tests/test_anti_edit_delete.py` | Record write payloads; 8 regression tests; 441-row write-volume diagnostic. |
-| `IMPLEMENTATION_REPORT.md` | This report. |
+| `backend/ai/task_scheduler.py` | Wake hint reuse and correction; `_run_due_sweeps` now returns `(processed, progressed)`; one `_next_hint()` helper; `_wake_hint_known` flag. |
+| `backend/ai/database/task_repository.py` | `_EVENT_EMPTY_CACHE_TTL_SECONDS` 30 → 300 s; both `next_run_hint` implementations now include a boundary that is already due (the hint can never hide overdue work). |
+| `backend/profile/engine.py` | `stop_cron` unregisters the shared scheduler updater and clears `_registered`. |
+| `backend/ai/providers/gemini.py` | `_retry_after_seconds` returns `int \| None`; `retry_after` metadata is present only when Gemini actually sent the header. |
+| `backend/ai/task_model_routing.py` | `normalize_routing` refuses "fallback on with no alternate" at definition time (`require_catalog=True` only). |
+| `src/App.tsx` | `loadOverview` / `loadLogs` split; the logs effect returns early unless `tab === 'logs'`; `refresh` reloads logs only on the Logs tab. |
+| `tests/test_task_scheduler_next_hint.py` | **New.** Hint contract + read-count tests for all three wake types. |
+| `tests/test_dashboard_log_polling.py` | **New.** Source guard on `src/App.tsx` (not a browser test). |
+| `tests/test_profile_scheduler_inactive.py` | **New.** A stopped engine is unregistered; an active one keeps working. |
+| `tests/test_gemini_rate_limit_no_header.py` | **New.** One 429 without a header issues exactly one request. |
+| `tests/test_task_event_negative_cache.py` | TTL-agnostic boundary assertion (imports the real TTL). |
+| `tests/test_task_routing_snapshot.py` | Stored empty-fallback route stays readable; the same shape is refused for a new write. |
+| `tests/test_taskloom_model_routing.py` | New rejection, legacy-read, and wizard tests. |
+| `IMPLEMENTATION_REPORT.md` | This report (replaced). |
 
-No change to `DATABASE_ARCHITECTURE.md`, migrations, schema, Render
-configuration, environment variables, the Telethon client architecture, or the
-`ai_test_snapshot` format.
+---
 
-## 9. Remaining uncertainties and live verification
+## 3. Scheduler read counts (measured)
 
-- No live Supabase request, SQL statement or data inspection was performed.
-  The reduction is proven on the real code with a fake store, not against the
-  production database.
-- The 22-POST / 6.67 MB and 147,979-update figures are the supplied live
-  observations; this delivery did not reproduce them live.
-- The full-archive read on every event remains. It is outside the reported POST
-  write path; its live bandwidth contribution is not measured here.
-- The legacy `bot_settings` shard store (only used before the dedicated
-  migration) still rewrites its fixed four shard documents. The live project
-  uses the dedicated table, so it is not on this path.
-- Recommended live check after deployment: compare the next five-minute
-  window's AED POST count/payload bytes with the earlier 22 POSTs / 6.67 MB,
-  and confirm unchanged rows no longer receive a new `updated_at`.
+Measured with a counting in-memory repository (`list_due_retry_occurrences`,
+`next_run_hint`, `list_due_tasks` each counted), one `run_once(now)` plus the
+`_sleep_seconds()` that follows it, exactly as `run()` calls them. "Before" is
+the file at baseline commit `738cf8d` executed in the same probe process;
+"after" is the working tree. Nothing here is assumed.
 
-## 10. Delivery
+| Wake type | Before | After | Detail (retries / hint / due) |
+|---|---:|---:|---|
+| Future boundary | 3 | **2** | 1 / 1 / 0 |
+| No active scheduled task (idle) | 3 | **3** | 1 / 1 / 1 |
+| Due task | 4 | **5** | 1 / 2 / 2 |
 
-- Branch: `main`.
-- Commit and remote SHA are recorded in the final task summary after push.
-- Working tree must be clean; remote `main` must equal the pushed commit.
+Probe output:
+
+```text
+future  before=3 {'retries': 1, 'hint': 1, 'due': 1}  after=2 {'retries': 1, 'hint': 1, 'due': 0} processed=0 sleep=60
+idle    before=3 {'retries': 1, 'hint': 1, 'due': 1}  after=3 {'retries': 1, 'hint': 1, 'due': 1} processed=0 sleep=60
+due     before=4 {'retries': 1, 'hint': 1, 'due': 2}  after=5 {'retries': 1, 'hint': 2, 'due': 2} processed=1 sleep=60
+```
+
+### 3.1 What the correction fixed
+
+The batch version read the hint at the start of `run_once` and again inside
+`_sleep_seconds` on every wake that did not skip its due query. That made an
+idle wake cost 4 reads (review measurement) instead of 3. The correction:
+
+- `_run_due_sweeps` returns `(processed, progressed)`; `progressed` is true only
+  when at least one task boundary actually advanced.
+- If nothing advanced, `run_once` hands the pre-sweep hint to the sleep, so the
+  sleep makes no second read. `_wake_hint_known` distinguishes "this wake proved
+  there is no hint" from "no hint stored", so an idle wake (hint `None`) also
+  costs one read instead of two.
+- If the sweep advanced a boundary, the old hint is stale by construction. The
+  sweep had to skip its due query on the strength of that hint, and a fresh
+  read is the only way to know the new nearest boundary, so that path keeps one
+  re-read. This is why a due wake is 5, not 4: the alternative — sleeping the
+  fixed 60 s poll — would delay a boundary that lands a few seconds later, and
+  reusing the old (already-due) hint would do the same. Correctness wins over
+  one extra read on a wake that only happens at a boundary.
+
+### 3.2 Semantics preserved
+
+- Retry processing still runs first, before the hint, on every wake.
+- The hint query and `list_due_tasks` share `status = "active"`, and both
+  repositories' hints now include a boundary that is already due, so a future
+  hint can never hide overdue work.
+- A `TypeError` (naive hint) falls through to the due sweep.
+- A hint failure returns `None`, which also falls through to the due sweep.
+- The sleep stays capped at `WAKE_INTERVAL_SECONDS` (60 s) and floored at
+  `MIN_WAKE_SECONDS`; a non-positive delta returns the poll ceiling.
+- Stale-version rows cannot loop: the sweep stops when nothing advanced.
+
+---
+
+## 4. Other implementation changes
+
+### 4.1 Event-task empty cache
+
+`_EVENT_EMPTY_CACHE_TTL_SECONDS` is now 300 s. Correctness does not rest on the
+window: every mutation that can change "are there active event tasks" goes
+through the repository's `_invalidate_event_tasks` write-through
+(`create_task`, `update_task`, `delete_task` — durable and fallback paths, only
+on a real change), there is one process-wide `RepositoryManager` with one
+repository, and a degraded store or local-resource cooldown bypasses the cache.
+A global generation counter makes a concurrent read lose its cache write, never
+keep a stale answer.
+
+### 4.2 Profile engine lifecycle
+
+`ProfileEngine.stop_cron` unregisters its updater from the shared minute
+scheduler when it was registered, and clears `_registered`, so a stopped engine
+performs no state read while another engine keeps the loop alive. Every restart
+path (`bio_service`, `username_service`, `RuntimeSupervisor._resume_*`) goes
+through `engine.start_cron`, which registers again. No await sits between the
+check and the unregister, so `stop_cron` unregisters at most once.
+
+### 4.3 Dashboard log polling
+
+`/api/logs` is fetched by `loadLogs` only, called from an effect that returns
+early unless the Logs tab is active, and by `refresh` only on that tab. The
+30-second cadence and the overview poll (`/api/saves`, `/api/bio`) are
+unchanged, and the backend `dashboard_reads` gate is untouched.
+
+### 4.4 Gemini 429
+
+A 429 without `Retry-After` now yields `None`, no `retry_after` metadata key,
+and a zero-wait decision inside the `ProviderManager`. The manager stays the
+only retry/cooldown authority: it applies its own bounded cooldown and moves to
+the next candidate instead of resending the same exhausted request. An explicit
+header value is still reported unchanged (bounded 0–3600 s). `gemini.py` has no
+retry loop and no sleep of its own.
+
+### 4.5 Task model-routing validation
+
+"Fallback on with an empty alternate list" is refused when a definition is
+validated (`require_catalog=True`). Every read path passes
+`require_catalog=False` — row mapping, execution snapshot, wizard prefill,
+manager routing — so a route already stored in that shape still loads and still
+executes.
+
+---
+
+## 5. Tests and exact results
+
+| Check | Result |
+|---|---|
+| Focused suites (scheduler ×3, dashboard polling, profile scheduler, Gemini 429, event cache, routing snapshot, Taskloom routing) | **130 passed** |
+| Scheduler-focused run (`test_task_scheduler_next_hint.py`, `test_task_scheduler.py`, `test_task_reliability_repair.py`) | **69 passed** |
+| Full suite (`pytest -q`, `PYTHONPATH=.`) | **8,442 passed, 27 skipped, 3 warnings in 175.68 s** |
+| `npm run build` | exit 0 (`dist/assets/index-Ckk4AK_w.js` 181.04 kB) |
+| `python -m compileall -q backend` | exit 0 |
+| `git diff --check` | exit 0 |
+
+New read-count tests in `tests/test_task_scheduler_next_hint.py`:
+
+- `test_a_future_boundary_wake_costs_two_reads` — 1 retry + 1 hint, no due query.
+- `test_an_idle_wake_with_no_task_costs_three_reads` — 1 retry + 1 hint + 1 due,
+  and the sleep reuses the proven-empty hint.
+- `test_a_due_wake_refreshes_the_hint_it_invalidated` — 2 due queries, exactly
+  one hint re-read after the boundary moved.
+
+---
+
+## 6. Known limitations and unverified behavior
+
+- **The dashboard was not viewed in a browser.** No backend run with real
+  credentials was authorized in this batch. The logs change is verified at
+  source level only (`tests/test_dashboard_log_polling.py` pins the
+  `src/App.tsx` text, so it is sensitive to formatting). Unverified: the actual
+  request count while the tab is closed and reopened.
+- **The bandwidth reduction is not measured live.** The read counts in §3 are
+  in-process measurements against the real scheduler code. No Render, Supabase
+  or Telegram traffic was observed before/after.
+- **A due wake costs one read more than the baseline** (5 vs 4), because the
+  boundary it served invalidated the hint it used. See §3.1.
+- **A stored `fallback: true` with an empty list cannot be re-saved** in that
+  shape: editing such a task fails at save until an alternate model is added or
+  fallback is turned off. It is readable, executable and recoverable from the
+  model page. This is intentional (definition-time validation only).
+- **Cosmetic:** the Logs tab badge shows 0 until the tab is first opened.
+- **Pre-existing, unchanged:** `profile_scheduler.start_cron` returns early
+  while `_task` is set, so a start that lands inside `stop_cron`'s await can
+  leave an engine active with no interval. Not touched by this batch.
+- `tests/test_profile_scheduler_inactive.py` must import `backend.db.client`
+  before the profile package; the circular import
+  (`diagnostics → helper → panels → db.client → diagnostics`) is pre-existing.
+
+---
+
+## 7. Files intentionally left untouched
+
+- `backend/web/app.py` and the optional-traffic gates (`dashboard_reads` and the
+  rest) — unchanged; the backend can still disable these reads entirely.
+- `DATABASE_ARCHITECTURE.md`, `INVESTIGATION.md`, `ROADMAP.md`,
+  `supabase/migrations/`, `AGENTS.md` — no schema, migration or policy change.
+- `backend/ai/providers/manager/manager.py` — the manager is already the only
+  retry authority; no change was needed.
+- `package.json`, `package-lock.json`, `backend/requirements.txt` — no
+  dependency change.
+- Render configuration, environment variables, the Telethon client
+  architecture — untouched. No deploy, no Supabase modification.
+
+---
+
+## 8. Delivery
+
+| Item | Value |
+|---|---|
+| Branch | `main` |
+| Implementation commit (code + tests) | `f5cb660242233f6fa3b41e92f50ee235ed2bd115` — `perf: cut redundant outbound reads in scheduler, profile and dashboard` |
+| Report commit | The commit that adds this report. It is the tip of `main`; its literal SHA is printed by `git log -1 --format=%H` (a report cannot contain the hash of the commit that carries it, so it is not embedded here). |
+| Push | `git push` through the connected GitHub repository to `origin/main` — normal push, no force, no rebase, no history rewrite |
+| `origin/main` after push | Equal to local `HEAD` of `main` (the report commit). Verified with `git fetch origin`, `git rev-parse origin/main`, `git rev-parse HEAD` and `git merge-base --is-ancestor HEAD origin/main` (exit 0). |
+| Files in the implementation commit | exactly the 13 code/test files listed in §2 — this report is the only file in the report commit |
+| Final working tree | clean — no modified, staged or untracked files |
