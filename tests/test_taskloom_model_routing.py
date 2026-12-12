@@ -88,6 +88,36 @@ def test_fallback_entries_require_fallback_on():
         })
 
 
+def test_fallback_on_without_an_alternate_model_is_rejected_for_new_writes():
+    with pytest.raises(routing.TaskModelRoutingError, match="alternate"):
+        routing.normalize_routing({
+            "mode": "manual", "provider": OPENAI, "model": PRIMARY,
+            "fallback": True, "fallback_scope": "same_provider", "fallbacks": [],
+        })
+
+
+def test_an_already_stored_empty_fallback_route_stays_readable():
+    from types import SimpleNamespace
+
+    stored = {
+        "mode": "manual", "provider": OPENAI, "model": PRIMARY,
+        "fallback": True, "fallback_scope": "same_provider", "fallbacks": [],
+    }
+    assert routing.normalize_routing(stored, require_catalog=False)["fallback"] is True
+    assert routing.routing_from_task(SimpleNamespace(model_routing=stored))["fallback"] is True
+    assert routing.routing_for_manager(stored)["fallback"] is True
+    assert routing.routing_pairs(stored) == [(OPENAI, PRIMARY)]
+
+
+def test_the_wizard_refuses_to_save_fallback_on_with_no_entries():
+    draft = _bio_draft(
+        model_mode="manual", model_provider=OPENAI, model_name=PRIMARY,
+        fallback_enabled=True, fallback_entries=(),
+    )
+    with pytest.raises(TaskWizardError, match="alternate"):
+        build_candidate(draft)
+
+
 def test_fallback_order_is_preserved_and_deduplicated():
     value = routing.normalize_routing({
         "mode": "manual", "provider": OPENAI, "model": PRIMARY,

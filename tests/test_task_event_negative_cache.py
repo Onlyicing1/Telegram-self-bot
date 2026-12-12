@@ -107,14 +107,16 @@ async def test_repeated_events_without_event_tasks_issue_one_query(labels):
 
 
 async def test_expired_entry_forces_a_fresh_durable_query(labels, clock):
+    from backend.ai.database.task_repository import _EVENT_EMPTY_CACHE_TTL_SECONDS
+
     repo = _repo(FakeClient([]))
 
     assert await repo.list_event_tasks(OWNER, 20) == []
-    clock[0] += 29.0
+    clock[0] += _EVENT_EMPTY_CACHE_TTL_SECONDS - 1.0
     assert await repo.list_event_tasks(OWNER, 20) == []
     assert labels.count("task_event_query") == 1
 
-    clock[0] += 2.0  # past the 30s TTL
+    clock[0] += 2.0  # past the bounded TTL
     assert await repo.list_event_tasks(OWNER, 20) == []
     assert labels.count("task_event_query") == 2
 

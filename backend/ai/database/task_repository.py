@@ -208,8 +208,12 @@ _LOCAL_RESOURCE_COOLDOWN_SECONDS = 5.0
 # write-through, and an in-flight empty read is discarded when a mutation
 # intervened. Only durable empty reads are cached — a fallback/memory answer
 # never is, and the cache is not consulted while the store is degraded or in
-# the local-resource cooldown.
-_EVENT_EMPTY_CACHE_TTL_SECONDS = 30.0
+# the local-resource cooldown. The window can be longer than the poll-scale
+# TTLs because correctness does not rest on it: the process-wide
+# RepositoryManager holds ONE repository, so every write that can make an
+# event task active or inactive passes through ``_invalidate_event_tasks``
+# before any reader can observe a stale empty answer.
+_EVENT_EMPTY_CACHE_TTL_SECONDS = 300.0
 _EVENT_EMPTY_CACHE_MAX_OWNERS = 32
 
 
@@ -720,13 +724,14 @@ class InMemoryTaskRepository(TaskRepository):
     async def list_due_tasks(self, owner_id, now, limit=10):
         ref=_parse_dt(now); return sorted([_copy(r) for r in self._tasks.values() if r.owner_id==owner_id and r.status=="active" and r.next_run_at is not None and r.next_run_at<=ref], key=lambda r:(r.next_run_at,r.id))[:max(0,limit)]
     async def next_run_hint(self, owner_id):
-        """Earliest FUTURE boundary among the owner's active tasks, or None.
+        """Earliest boundary among the owner's active tasks, or None.
 
-        Advisory only (the wake loop bounds its own sleep): it lets the
-        scheduler sleep until the nearest boundary instead of a fixed poll,
-        so a task is neither late nor polled every minute forever.
+        Advisory only (the wake loop bounds its own sleep), but it must never
+        HIDE a due task: a boundary already in the past is returned too, so a
+        scheduler that skips its due-task query on a future hint can never
+        skip over overdue work. This matches the durable query.
         """
-        ref=_now(); upcoming=[r.next_run_at for r in self._tasks.values() if r.owner_id==owner_id and r.status=="active" and r.next_run_at is not None and r.next_run_at>ref]
+        upcoming=[r.next_run_at for r in self._tasks.values() if r.owner_id==owner_id and r.status=="active" and r.next_run_at is not None]
         return min(upcoming) if upcoming else None
     async def discard_unstarted_occurrences(self, owner_id, task_id, reference):
         """Remove the task's FUTURE, never-started occurrences.
@@ -1434,7 +1439,11 @@ class SupabaseTaskRepository(TaskRepository):
         self._mark_supabase_ok()
         return _map_rows(getattr(result,"data",None),_task_from_row,"list_due_tasks")
     async def next_run_hint(self, owner_id):
-        """Earliest future boundary (advisory). Never degrades the store."""
+        """Earliest active boundary (advisory). Never degrades the store.
+
+        A boundary already due is returned too — the hint must never hide a
+        due task.
+        """
         try:
             result=await self._run(lambda:self._client.table("ai_tasks").select("next_run_at").eq("owner_id",owner_id).eq("status","active").order("next_run_at").limit(1).execute(),label="scheduler_wake")
         except asyncio.CancelledError:raise

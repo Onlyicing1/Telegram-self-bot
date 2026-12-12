@@ -345,6 +345,11 @@ def normalize_routing(value: Any, *, require_catalog: bool = True) -> dict[str, 
         fallbacks.append({"provider": fb_provider, "model": fb_model})
     if fallbacks and not fallback:
         raise TaskModelRoutingError("fallback models require fallback on")
+    if require_catalog and fallback and not fallbacks:
+        # Definition time: "fallback on" with nothing to fall back to is a
+        # configuration the owner cannot have meant. Stored records keep
+        # loading (``require_catalog=False``) so nothing already saved breaks.
+        raise TaskModelRoutingError("fallback on needs at least one alternate model")
     if scope == FALLBACK_SCOPE_SAME_PROVIDER:
         foreign = [item for item in fallbacks if item["provider"] != provider]
         if foreign:

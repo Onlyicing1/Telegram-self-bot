@@ -78,19 +78,26 @@ def _occurrence(task_id: int, key: str = "k1") -> dict[str, Any]:
 
 
 def _normalized() -> dict[str, Any]:
-    return routing_contract.normalize_routing(_routing())
+    # Reading a STORED route never depends on definition-time validation: the
+    # empty fallback list is preserved for every existing record.
+    return routing_contract.normalize_routing(_routing(), require_catalog=False)
 
 
 # ── Definition and occurrence lifecycle ──────────────────────────────────────
 
 
-def test_manual_route_and_empty_fallback_are_preserved():
+def test_a_stored_empty_fallback_route_stays_readable_but_not_a_new_definition():
     normalized = _normalized()
     assert normalized["provider"] == "gemini"
     assert normalized["model"] == "gemini-3.5-flash"
     assert normalized["fallback"] is True
     assert normalized["fallback_scope"] == "same_provider"
     assert normalized["fallbacks"] == []
+
+    # The same shape cannot be SAVED again: fallback on with nothing to fall
+    # back to is refused at definition time.
+    with pytest.raises(routing_contract.TaskModelRoutingError, match="alternate"):
+        routing_contract.normalize_routing(_routing())
 
 
 @pytest.mark.asyncio
@@ -181,7 +188,7 @@ async def test_snapshot_wins_over_a_changed_task_route():
     occurrence = await repo.create_occurrence(OWNER, _occurrence(task.id), task=task)
 
     task.model_routing = routing_contract.normalize_routing(
-        _routing(provider="openai", model="gpt-x")
+        _routing(provider="openai", model="gpt-x"), require_catalog=False
     )
     resolved = TaskExecutionCoordinator._task_routing(occurrence, task)
     assert resolved["provider"] == "gemini"
