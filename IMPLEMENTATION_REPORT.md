@@ -1,3 +1,102 @@
+# Implementation Report — AI provider fallback traffic (2026-12-13)
+
+**Status:** IMPLEMENTED · TESTED OFFLINE · NOT LIVE VERIFIED.
+
+No live provider, Telegram, Supabase or Render request was made from this
+workspace, and Render was not deployed or restarted. The numbers below are
+request COUNTS produced by the real `ProviderManager` with scripted provider
+doubles. No byte or bandwidth figure is claimed.
+
+## Root cause (verified in the source)
+
+1. **Capability was declared per PROVIDER, routing happens per MODEL.**
+   `ProviderManager._skip_reason` skips a provider only when
+   `provider.capabilities.supports_tools` is false. Every provider adapter
+   declares `supports_tools=True`, and `_candidate_models` adds every
+   discovery-fed model id from the Test Modules pool. A tool-bearing request
+   was therefore sent to models that reject tool calling.
+   `_apply_failure` classified that rejection as `request` and returned
+   WITHOUT recording anything — no cooldown, no unavailable mark, no memory.
+   The same incompatible model received the same large request on EVERY
+   subsequent request.
+2. **A token-per-minute rejection was treated as a temporary window.**
+   A provider 429 that proves `Requested` is above `Limit` (the observed
+   Groq 19,868 vs 8,000) cooled the pair briefly or not at all, and the router
+   then sent the IDENTICAL oversized request to the next model of the SAME
+   provider. With a large discovery pool that is one large upload per model.
+3. **Retired ids answered with 400/422 were not recognized.** The
+   OpenAI-compatible classifier returned `request` for any 4xx other than
+   401/403/404, so a provider that answers a retired model with 400 (rather
+   than 404) was never marked unavailable.
+
+## Implementation (3 files, no new router or authority)
+
+- `backend/ai/providers/manager/health.py` — two pure evidence helpers:
+  `is_tool_capability_rejection` (only real tool/function rejections; a
+  contradictory `tool_choice` or an invalid parameter is not a missing
+  capability) and `request_exceeds_rate_limit` (only the provider's own
+  `Limit`/`Requested` numbers, only for token limits, only when
+  `Requested > Limit`).
+- `backend/ai/providers/manager/manager.py` — bounded per-pair memory
+  `_tool_incompatible_models` (TTL 1 h, max 256 pairs), consulted ONLY for
+  requests that need tools, so a model stays usable for plain chat;
+  `_candidate_models(..., needs_tools=)` and `_model_unavailable(...)`
+  honor it; `_remember_rejection_evidence` records what a failure proved.
+  For a request larger than the provider's own token-per-minute limit it marks
+  that pair unavailable AND blocks the remaining models of that provider for
+  the current `chat()` call only (`request_exceeds_provider_limit` in the
+  matrix). No provider-wide cooldown is created, so a later request still
+  reaches its other models. HTTP 413 (context window) marks only the pair and
+  keeps siblings eligible — the two limits stay separate categories.
+- `backend/ai/providers/openai_compat.py` — a 400/422 whose own message names
+  a missing/retired model now classifies as `model_not_found`, so the existing
+  pair-unavailable rule applies instead of a silent repeat.
+
+Retry, cooldown, quarantine, health ownership, provider order, fallback chain,
+task #22, its schedule and every stored setting are unchanged. No provider was
+removed and fallback is not disabled.
+
+## Request counts (scripted provider doubles)
+
+| Scenario | Before | After |
+|---|---|---|
+| Tool request, 5 pool models reject tools | 1 request to each, every call | 1 probe each, then **0** (skipped) |
+| TPM 429 with `Requested > Limit`, 3 sibling models | 1 oversized upload **per model** | **1** per provider per call |
+| TPM 429 with `Requested <= Limit` (window used up) | siblings tried | siblings tried (unchanged) |
+| 413 context-window rejection | pair retried on every call | **0** after the first (pair marked) |
+| Retired id answered with 400/422 | retried on every call | **0** after the first (pair marked) |
+| Valid compatible fallback | served | served (unchanged) |
+| Transient 5xx (retry + failover) | 1 retry, then failover | unchanged |
+
+## Tests
+
+New `tests/test_provider_fallback_traffic.py` (14 tests): tool-incompatible
+model skipped on the next request and still usable without tools; an ordinary
+400 does not blacklist a model; the capability memory is bounded; 400/422
+retired-id classification; `Requested > Limit` stops same-provider fan-out and
+is not repeated; an exhausted window still tries siblings; 413 marks one pair;
+repeated rejections end in an honest failure with no further calls; compatible
+fallback still serves; transient retry and cooldown unchanged.
+
+Focused provider group: 155 passed (`provider_fallback_traffic`,
+`dynamic_model_fallback`, `23_provider_mesh`, `ai_fallback_logging`,
+`provider_tool_boundary`, `provider_structured_output`, `17_providers`,
+`model_candidate_pool`).
+
+## Remaining limitations
+
+- The model list still comes from Test Modules results, which probe a simple
+  completion. A model that answers plain chat but rejects tools can only be
+  learned about from a real rejection; the first tool request of a process
+  still reaches it once per pair.
+- Token-per-minute evidence is read from the provider's error text
+  (`Limit`/`Requested`). A provider that does not include those numbers keeps
+  the previous cooldown/failover behaviour.
+- No production measurement of outbound bytes exists here; only request counts
+  from transport doubles were observed.
+
+---
+
 # Implementation Report — Recurring-task request efficiency (2026-12-02)
 
 **Base:** `main` `cac17e3` (2026-12-02), integrated by merge before delivery.

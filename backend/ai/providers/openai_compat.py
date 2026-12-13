@@ -296,6 +296,27 @@ class OpenAICompatProvider(BaseProvider):
             fields["message"] = response.text[:200]
         return fields
 
+    #: What a provider's own error text says when the requested MODEL does not
+    #: exist any more. Several providers answer a retired id with 400/422, not
+    #: 404, so the status alone cannot carry this.
+    _MODEL_LOOKUP_MARKERS: tuple[str, ...] = (
+        "not found",
+        "not_found",
+        "does not exist",
+        "no such model",
+        "unknown",
+        "unsupported",
+        "invalid",
+        "not a valid",
+        "is not available",
+        "unavailable",
+        "has been deprecated",
+        "is deprecated",
+        "has been retired",
+        "decommissioned",
+        "no longer available",
+    )
+
     def _failure_type_for(self, status_code: int, fields: dict[str, str]) -> str:
         """Classify an HTTP failure into the manager's existing taxonomy."""
         if status_code in (401, 403):
@@ -304,7 +325,21 @@ class OpenAICompatProvider(BaseProvider):
             return "model_not_found"
         if status_code >= 500:
             return "server"
+        if self._is_model_lookup_error(fields):
+            # A retired/unavailable model id is a permanent configuration
+            # error for THAT model: the manager marks the pair unavailable
+            # instead of sending every later request to it again.
+            return "model_not_found"
         return "request"
+
+    def _is_model_lookup_error(self, fields: dict[str, str]) -> bool:
+        """True when the provider's own text names a missing/retired model."""
+        text = " ".join(
+            str(fields.get(key) or "") for key in ("message", "code", "type")
+        ).lower()
+        if "model" not in text:
+            return False
+        return any(marker in text for marker in self._MODEL_LOOKUP_MARKERS)
 
     async def vision(self, messages: list[dict[str, Any]], images: list[bytes], **kwargs: Any) -> ProviderResponse:
         return ProviderResponse(
