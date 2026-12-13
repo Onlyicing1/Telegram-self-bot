@@ -34,8 +34,9 @@ logger = logging.getLogger(__name__)
 
 #: Failures eligible for ONE immediate retry before cooldown.
 RETRYABLE_FAILURES = frozenset({"network", "timeout", "server"})
-#: Auth failures are terminal for the provider until configuration changes.
-AUTH_FAILURES = frozenset({"auth"})
+#: Auth and billing failures are terminal for the provider until
+#: configuration changes — retrying them only spends traffic on a wall.
+AUTH_FAILURES = frozenset({"auth", "billing"})
 
 DEFAULT_COOLDOWN_SECONDS = 60.0
 MAX_COOLDOWN_SECONDS = 300.0
@@ -67,6 +68,7 @@ FAILURE_PENALTIES: dict[str, float] = {
 #: this layer — the rest of LifeOS reasons about these categories only.
 FAILURE_CATEGORIES: frozenset[str] = frozenset({
     "auth",              # 401/403 — disabled until configuration changes
+    "billing",           # 402 — disabled; credits/budget must be restored
     "rate_limited",      # 429 / quota — cooldown, honor Retry-After
     "model_not_found",   # 404 dead/retired model — (provider, model) unavailable
     "timeout",           # request timeout — retry once, then fail over

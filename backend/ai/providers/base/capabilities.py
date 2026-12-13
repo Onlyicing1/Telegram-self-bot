@@ -25,7 +25,7 @@ class ProviderCapabilities:
     supports_function_call: bool = False
     supports_long_context: bool = False
     # Non-LLM capability: the provider retrieves web search results instead
-    # of generating chat completions (You.com Search). Never set alongside
+    # of generating chat completions (Exa Search). Never set alongside
     # streaming/tools — a provider is either a reasoning engine or a
     # retrieval source, never both.
     supports_web_search: bool = False

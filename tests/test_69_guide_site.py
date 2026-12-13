@@ -240,7 +240,7 @@ class TestContentContract:
     def test_no_credentials_or_backend_calls_in_assets(self):
         secrets_pattern = re.compile(
             r"(API_ID|API_HASH|SESSION_STRING|BOT_OWNER_ID|BOT_TOKEN|SUPABASE_URL|"
-            r"SUPABASE_SERVICE_ROLE_KEY|YDC_API_KEY|AI_[A-Z_]*API_KEY)\s*[:=]\s*"
+            r"SUPABASE_SERVICE_ROLE_KEY|EXA_API_KEY|AI_[A-Z_]*API_KEY)\s*[:=]\s*"
             r"[\"']?[A-Za-z0-9_\-.:]{6,}"
         )
         network_pattern = re.compile(

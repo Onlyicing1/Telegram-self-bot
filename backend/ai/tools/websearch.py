@@ -3,7 +3,7 @@ Web search tool — lets the AI fetch fresh web/news results.
 
 The AI invokes this when a request needs current information. The tool is
 a thin wrapper over ``web_search_service`` which routes through the
-existing ProviderManager retrieval capability (You.com Search). The
+existing ProviderManager retrieval capability (Exa Search). The
 model reasons over the returned sources; the Self Bot remains the only
 execution authority.
 """
@@ -42,7 +42,7 @@ def _top_result_projection(data: dict[str, Any]) -> dict[str, str]:
 
 
 class WebSearchTool(Tool):
-    """Search the live web for current information via You.com."""
+    """Search the live web for current information via Exa."""
 
     def __init__(self, context: ToolContext) -> None:
         self._context = context

@@ -246,6 +246,6 @@ def test_every_chat_provider_uses_a_verified_instruction_path():
     assert GeminiProvider.CAPABILITY_KIND == "chat"
 
     # The retrieval capability is not a chat engine and never receives prompts.
-    from backend.ai.providers.you_search import YouSearchProvider
+    from backend.ai.providers.exa_search import ExaSearchProvider
 
-    assert YouSearchProvider.CAPABILITY_KIND == "web_search"
+    assert ExaSearchProvider.CAPABILITY_KIND == "web_search"

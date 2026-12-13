@@ -1,3 +1,95 @@
+# Implementation Report — AI web search restored on Exa (2026-12-13)
+
+**Status:** IMPLEMENTED · TESTED OFFLINE · NOT LIVE VERIFIED.
+
+No live Exa, Telegram, Supabase or Render request was made from this
+workspace, and Render was not deployed or restarted. Every provider test
+below uses a scripted HTTP client, so no result claims a real search answer.
+
+## Previous provider and root cause (source-verified)
+
+The previous search backend was **You.com** (`backend/ai/providers/you_search.py`,
+provider name `you`, `POST https://ydc-index.io/v1/search`, header
+`X-API-Key`, env `YDC_API_KEY`).
+
+`YouSearchProvider.search()` handled 401/403, 422, 429 and 5xx but had **no
+402 branch**. An HTTP 402 (payment required / credits exhausted) fell through
+to `unexpected HTTP 402` and was classified `failure_type="request"`. The
+manager's `_apply_failure` treats `request` as a permanent config error that
+is "not cooled down", and it does not disable the provider — so the same
+billing-failing provider stayed available and every `web_search` call spent
+another request on it. There was no other search provider to fall back to.
+
+## Implementation
+
+- **`backend/ai/providers/exa_search.py`** (new) — `ExaSearchProvider`,
+  `PROVIDER_NAME="exa"`, `CAPABILITY_KIND="web_search"`. Calls the official
+  REST endpoint `POST https://api.exa.ai/search` with the `x-api-key` header,
+  `type="auto"`, `numResults` (1–100, default 10) and bounded
+  `contents.highlights` (`highlightsPerUrl=2`, `numSentences=2`).
+  `includeDomains` is cleaned and capped at 20; `freshness` maps to
+  `startPublishedDate`. The Contents endpoint is not used — the existing tool
+  contract never fetches a specific page.
+- **Normalization** keeps the existing result contract exactly:
+  `kind/title/url/description/snippets/page_age`. Exa `highlights` become the
+  description plus at most 2 snippets, each clipped to 400 characters;
+  `publishedDate` becomes `page_age`; unknown fields are dropped. Metadata
+  carries `latency` and `request_id` only.
+- **Failure categories are distinct**: 400 `request`, 401/403 `auth`,
+  402 `billing`, 429 `rate_limited` (+ `retry_after` only when present),
+  timeout `timeout`, connection `network`, 5xx `server`, bad JSON `malformed`,
+  missing key `auth` with no network call.
+- **Permanent failures are never repeated.** 402/401/403 are latched in the
+  adapter (one HTTP request total, even for direct calls) and `billing` was
+  added to `AUTH_FAILURES` in `backend/ai/providers/manager/health.py`, so the
+  existing health tracker disables the provider. No new router, retry loop,
+  executor or scheduler was added; retry/cooldown ownership stays with
+  `ProviderManager`.
+- **Registration**: `backend/ai/providers/factory.py` (`exa` → `EXA_API_KEY`),
+  `backend/ai/providers/base/defaults.py` (`https://api.exa.ai`, timeout 20,
+  retry_count 1), `backend/ai/discovery.py` (status panel). The failing You.com
+  adapter, its defaults, factory map and discovery entry were **removed**; it
+  is never called again. `ICON_P_YOU` was renamed to `ICON_P_EXA`.
+- Unchanged: the `web_search` tool schema (`query`, `count`, `freshness`,
+  `include_domains`), `backend/ai/tools/websearch.py`,
+  `backend/services/web_search_service.py` formatting, Task #22, the model
+  `ProviderManager` fallback rules, Supabase and Render.
+
+## Tests
+
+New `tests/test_52_exa_search.py` (27 tests): factory/discovery registration
+and key absence; endpoint, headers and bounded payload; normalization of
+title/URL/highlights/publication date; 400/401/402/403/429/5xx, timeout and
+network; empty, junk and malformed responses; content/result bounds; missing
+key and empty query without a network call; one-request latch for 402/401;
+manager disables on billing and does not call the provider again; success and
+rate-limit health behavior; secret-free logs; unchanged tool schema, argument
+forwarding, formatting and `top_title`/`top_url` projection.
+
+Focused: `tests/test_52_exa_search.py` **27 passed**. Full suite:
+**8453 passed, 27 skipped, 0 failed** (164 s). `py_compile` OK for every
+changed Python file; `git diff --check` clean.
+
+## Required environment variable
+
+`EXA_API_KEY` — set it on the host to register the search capability. When it
+is empty the provider is not registered and `web_search` reports that search
+is unavailable; no secret is logged.
+
+## Remaining limitations
+
+- Not live-verified: no Exa account call was made here, so real credits,
+  quotas and response latency are unmeasured. A 402 is proven only from
+  scripted responses.
+- A latched billing/auth failure stays disabled for the process lifetime
+  (matching existing auth semantics). After topping up credits or changing the
+  key, restart the process to re-enable search.
+- Exa results are mapped as `kind="web"`; the provider does not invent a news
+  category. Live excerpts come from Exa highlights, so a page without usable
+  highlights can return title/URL only.
+
+---
+
 # Implementation Report — AI provider fallback traffic (2026-12-13)
 
 **Status:** IMPLEMENTED · TESTED OFFLINE · NOT LIVE VERIFIED.

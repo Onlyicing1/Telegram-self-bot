@@ -37,7 +37,7 @@ from backend.ai.providers.openrouter import OpenRouterProvider
 from backend.ai.providers.registry.registry import ProviderRegistry
 from backend.ai.providers.sambanova import SambaNovaProvider
 from backend.ai.providers.siliconflow import SiliconFlowProvider
-from backend.ai.providers.you_search import YouSearchProvider
+from backend.ai.providers.exa_search import ExaSearchProvider
 from backend.ai.providers.zai import ZaiProvider
 
 logger = logging.getLogger(__name__)
@@ -58,7 +58,7 @@ _PROVIDER_CLASSES: dict[str, Type[BaseProvider]] = {
     "fireworks": FireworksProvider,
     "nararouter": NaraRouterProvider,
     "cloudflare": CloudflareProvider,
-    "you": YouSearchProvider,
+    "exa": ExaSearchProvider,
 }
 
 _ENV_KEY_MAP: dict[str, list[str]] = {
@@ -78,8 +78,8 @@ _ENV_KEY_MAP: dict[str, list[str]] = {
     # Cloudflare calls the credential an API token (a legacy "global API key"
     # is not a Bearer token and is deliberately not accepted).
     "cloudflare": ["AI_CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_TOKEN"],
-    # Web-search capability (You.com Search API) — never an LLM key.
-    "you": ["YDC_API_KEY"],
+    # Web-search capability (Exa Search API) — never an LLM key.
+    "exa": ["EXA_API_KEY"],
 }
 
 #: Providers whose endpoint embeds an account id that is not part of the key.

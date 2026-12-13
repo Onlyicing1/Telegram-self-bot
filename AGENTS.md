@@ -561,10 +561,13 @@ error.
   HTTP 413 (context window) marks only the pair and keeps siblings eligible: a
   token budget and a context window are separate categories. Retry, cooldown,
   quarantine and fallback order stay owned by `ProviderManager`.
-- **Web search capability**: the `you` provider (You.com Search API,
-  env `YDC_API_KEY`) is a retrieval capability, not a chat LLM — it is
-  never selected as a reasoning engine and serves results only through
-  the `web_search` tool (`backend/ai/tools/websearch.py`).
+- **Web search capability**: the `exa` provider (Exa Search API,
+  `POST https://api.exa.ai/search`, env `EXA_API_KEY`) is a retrieval
+  capability, not a chat LLM — it is never selected as a reasoning engine
+  and serves results only through the `web_search` tool
+  (`backend/ai/tools/websearch.py`). A confirmed billing (402) or
+  authentication (401/403) failure disables it through the shared health
+  tracker and is latched in the adapter, so it is never retried.
 - **Intent boundary**: natural-language intent is decided by the AI alone.
   Immediate workflow vs durable task is a prompt-contract distinction
   (`backend/ai/prompt/template.py`), not a keyword detector — `weekly`,
@@ -757,7 +760,7 @@ treated as a disconnect or trigger recovery.
 | `AI_CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_API_TOKEN` | `""` | Cloudflare API token (Workers AI Read). Empty → provider unregistered |
 | `AI_CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_ACCOUNT_ID` | `""` | Cloudflare account id for the account-scoped Workers AI endpoint. Empty → provider unregistered (or set `AI_CLOUDFLARE_BASE_URL` explicitly) |
 | `AI_CLOUDFLARE_MODEL` | `@cf/meta/llama-3.3-70b-instruct-fp8-fast` | Workers AI model override (full `@cf/...` id) |
-| `YDC_API_KEY` | `""` | You.com Web Search API key; empty → search capability unregistered |
+| `EXA_API_KEY` | `""` | Exa Search API key (`POST https://api.exa.ai/search`); empty → search capability unregistered |
 | `RENDER_API_KEY` | `""` | Workspace-scoped, read-only Render API key for this service outbound-bandwidth metrics; empty → Render metrics unavailable |
 | `SAVE_TRACE` | `""` | `1/true/yes/on` enables bounded `[SAVE_TRACE]` instrumentation of one Save attempt; empty → tracing fully off |
 | `RENDER_EGRESS_ATTRIBUTION` | `""` | Exactly `1` enables bounded `[RENDER_EGRESS]` payload attribution (process-local counters, a summary at most every 5 minutes) plus fixed-vocabulary Supabase call-site labels, HTTP method counts and Telegram new-message/update-constructor counts; any other value → measurement fully off |
