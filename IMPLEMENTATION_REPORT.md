@@ -228,3 +228,37 @@ New read-count tests in `tests/test_task_scheduler_next_hint.py`:
 | `origin/main` after push | Equal to local `HEAD` of `main` (the report commit). Verified with `git fetch origin`, `git rev-parse origin/main`, `git rev-parse HEAD` and `git merge-base --is-ancestor HEAD origin/main` (exit 0). |
 | Files in the implementation commit | exactly the 13 code/test files listed in §2 — this report is the only file in the report commit |
 | Final working tree | clean — no modified, staged or untracked files |
+
+## 9. Telethon traffic instrumentation
+
+Changed files:
+- `backend/runtime/telethon_traffic.py` (new)
+- `tests/test_telethon_traffic.py` (new)
+- `backend/bot/client.py`
+- `backend/helper/client.py`
+- `backend/runtime/diagnostics.py`
+- `IMPLEMENTATION_REPORT.md`
+
+Implementation:
+- `backend/bot/client.py` and `backend/helper/client.py` call `telethon_traffic.instrument_client` before connecting.
+- `backend/runtime/telethon_traffic.py` wraps each client's existing `_connection` factory. That covers the main sender, exported senders, and CDN connections.
+- Each created connection has `Connection.send` and `Connection.recv` wrapped. Separate self and helper outbound/inbound counters are kept.
+- Outbound bytes are counted after `Connection.send` accepts a frame into its queue.
+- Inbound bytes are counted after `Connection.recv` successfully returns data.
+- TCPFull framing headers and TCP/IP/TLS headers are excluded.
+- One aggregate `TELETHON_TRAFFIC` line is emitted every 300 seconds by the existing diagnostics loop.
+- No payload, message content, ID, session data, or credential is logged.
+- No new client, connection, task, listener, scheduler, or update loop is created.
+
+Tests:
+- `tests/test_telethon_traffic.py` → **10 passed**.
+- `tests/test_telethon_traffic.py tests/test_07_diagnostics.py tests/test_runtime_diagnostics_classification.py tests/test_bandwidth_panel.py` → **67 passed**.
+- `py_compile` on every changed Python file and `git diff --check` → exit 0.
+
+Limitations:
+- Outbound counts are enqueue-time, not confirmed socket-write time.
+- Inbound counts are recv-return time, not confirmed application delivery.
+- The known Telethon `set_proxy()` incompatibility remains: replacing `client._connection` with a callable breaks `issubclass(self._connection, TcpMTProxy)`. No `set_proxy` call site exists in the repository.
+- Counters are in-memory and reset after each 300-second report.
+- No `RENDER_EGRESS` identifier exists; the existing Render bandwidth diagnostics use `OUTBOUND_BANDWIDTH_*`.
+- The counters do not match Render-billed egress.

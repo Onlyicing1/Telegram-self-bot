@@ -20,6 +20,7 @@ from telethon.network.connection.tcpfull import ConnectionTcpFull
 from telethon.sessions import StringSession
 
 from backend.observability import egress_attribution as egress
+from backend.runtime import telethon_traffic
 from backend.runtime.tracer import trace, trace_exception
 
 logger = logging.getLogger(__name__)
@@ -48,6 +49,7 @@ async def build_client(
             ConnectionTcpFull, egress.TELEGRAM_SELF_TRANSPORT
         ),
     )
+    telethon_traffic.instrument_client(telethon_traffic.ROLE_SELF, client)
 
     try:
         await asyncio.wait_for(client.connect(), timeout=_CONNECT_TIMEOUT)
