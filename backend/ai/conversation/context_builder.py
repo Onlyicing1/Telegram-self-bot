@@ -32,6 +32,30 @@ from backend.ai.conversation.telegram_context import TelegramChatContext
 
 
 @dataclass(frozen=True)
+class ReplyChainMessage:
+    """One ancestor message of a replied-to message.
+
+    The chain holds the messages the replied-to message was itself a reply to,
+    already bounded and ordered oldest → newest. It is built by the handler
+    from at most one bounded Telegram read per hop; nothing here is fetched by
+    a later layer.
+
+    Attributes:
+        message_id:  Telegram message ID of the ancestor.
+        sender_name: Display name when it was already attached, else empty.
+        media_type:  Media type label (e.g. ``"Photo"``) or empty.
+        text:        Bounded text of the ancestor.
+        timestamp:   ISO string of the message timestamp, or empty.
+    """
+
+    message_id: int = 0
+    sender_name: str = ""
+    media_type: str = ""
+    text: str = ""
+    timestamp: str = ""
+
+
+@dataclass(frozen=True)
 class ReplyContext:
     """Metadata about the message the owner replied to.
 
@@ -46,8 +70,19 @@ class ReplyContext:
         chat_id:       Chat ID where the replied message lives.
         chat_title:    Human-readable chat title.
         media_type:    Media type label (e.g. ``"Photo"``) or empty.
-        text_preview:  First 200 characters of the message text.
+        text_preview:  Bounded text of the replied-to message (up to 2000
+                       characters), not a 200-character snippet.
         timestamp:     ISO string of the message timestamp, or empty.
+        parent_message_id:  Telegram ID of the message the replied-to message
+                            itself replied to, or 0. This is the NEAREST
+                            ancestor (``reply_chain[-1]``).
+        parent_media_type:  Media type label of that parent, or empty.
+        parent_text_preview: Bounded text of that parent.
+        parent_timestamp:   ISO string of the parent's timestamp, or empty.
+        reply_chain:        The replied-to message's own reply_to chain,
+                            oldest → newest, bounded by the handler (at most
+                            15 messages total per request, the replied-to
+                            message included). Empty for no chain.
         is_ai_message:   True when the replied message is a known AI response.
         ai_session_id:   Session ID that produced the AI message (when known).
         ai_role:         Role of the AI message (``"assistant"``).
@@ -66,6 +101,11 @@ class ReplyContext:
     media_type: str = ""
     text_preview: str = ""
     timestamp: str = ""
+    parent_message_id: int = 0
+    parent_media_type: str = ""
+    parent_text_preview: str = ""
+    parent_timestamp: str = ""
+    reply_chain: tuple[ReplyChainMessage, ...] = ()
     is_ai_message: bool = False
     ai_session_id: str = ""
     ai_role: str = ""

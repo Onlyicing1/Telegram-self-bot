@@ -193,6 +193,12 @@ async def add_message(session_id: str, owner_id: int, role: str, content: str,
 
 
 def _get_messages_sync(session_id: str, limit: int = 20) -> list[dict]:
+    """The session's NEWEST ``limit`` messages, returned oldest first.
+
+    The query takes the newest page (descending ``created_at``) so a bounded
+    limit can never discard the recent turns, then the page is reversed so
+    every caller still receives chronological order.
+    """
     db = _get_db()
     if not db:
         return []
@@ -201,17 +207,18 @@ def _get_messages_sync(session_id: str, limit: int = 20) -> list[dict]:
             db.table("ai_messages")
             .select("*")
             .eq("session_id", session_id)
-            .order("created_at", desc=False)
+            .order("created_at", desc=True)
             .limit(limit)
             .execute()
         )
-        return result.data or []
+        return list(reversed(result.data or []))
     except Exception as exc:
         logger.warning("AI get_messages failed: %s", exc)
         return []
 
 
 async def get_messages(session_id: str, limit: int = 20) -> list[dict]:
+    """Return the session's newest ``limit`` messages in chronological order."""
     try:
         return await _run_sync(_get_messages_sync, session_id, limit)
     except Exception as exc:

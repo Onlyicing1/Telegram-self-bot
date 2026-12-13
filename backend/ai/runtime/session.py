@@ -26,8 +26,11 @@ class RuntimeSession:
     """A single conversation session as seen by an AI provider.
 
     Attributes:
-        session_id:          Unique identifier (UUID4 string).
+        session_id:          Unique identifier (UUID4 string, or the stable
+                             owner-and-chat id the AI handler supplies).
         owner_id:            Telegram user ID of the bot owner.
+        chat_id:             Telegram chat this conversation belongs to (0
+                             when the caller has no chat context).
         started_at:          UTC datetime when the session was created.
         last_activity:       UTC datetime of the most recent activity.
         active_provider:     Name of the active provider (e.g. ``"dummy"``).
@@ -41,6 +44,7 @@ class RuntimeSession:
 
     session_id: str
     owner_id: int
+    chat_id: int = 0
     started_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     last_activity: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     active_provider: str = "dummy"
@@ -52,10 +56,15 @@ class RuntimeSession:
     token_estimate: int = 0
 
     @classmethod
-    def create(cls, owner_id: int, session_id: Optional[str] = None) -> "RuntimeSession":
+    def create(
+        cls,
+        owner_id: int,
+        session_id: Optional[str] = None,
+        chat_id: int = 0,
+    ) -> "RuntimeSession":
         """Build a fresh session. A UUID4 is generated when id is omitted."""
         sid = session_id or str(uuid.uuid4())
-        return cls(session_id=sid, owner_id=owner_id)
+        return cls(session_id=sid, owner_id=owner_id, chat_id=int(chat_id or 0))
 
     def touch(self) -> None:
         """Mark this session as active now (UTC)."""

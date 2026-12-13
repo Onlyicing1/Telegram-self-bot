@@ -781,7 +781,10 @@ async def _ai_details_panel_handler(event, extra: str) -> tuple[str, str, list] 
     msg_id = _parse_msg_id(extra)
     if msg_id is not None:
         from backend.ai.context.reply_resolver import get_resolver
-        resolved = get_resolver().resolve(msg_id)
+        # Message ids are chat-scoped: resolve with the panel's chat so the
+        # same id in a different chat can never show another chat's facts.
+        panel_chat_id = int(getattr(event, "chat_id", 0) or 0) if event is not None else 0
+        resolved = get_resolver().resolve(msg_id, chat_id=panel_chat_id)
         if resolved is not None:
             return _render_per_message_details(resolved)
 

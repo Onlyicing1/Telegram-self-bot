@@ -459,18 +459,29 @@ class Dispatcher:
         )
 
         # ── Stage 1: Conversation Runtime ──
+        # The conversation is scoped to the request's own Telegram chat, so
+        # two chats of the same owner can never read each other's history.
+        conversation_chat_id = int(request.chat_id or 0)
         try:
-            session = self._conversation.get_session(request.owner_id)
+            session = self._conversation.get_session(
+                request.owner_id, chat_id=conversation_chat_id
+            )
             if session is None:
                 session = self._conversation.create_session(
-                    owner_id=request.owner_id, session_id=request.session_id or None
+                    owner_id=request.owner_id,
+                    session_id=request.session_id or None,
+                    chat_id=conversation_chat_id,
                 )
             await self._conversation.restore_history(
-                owner_id=request.owner_id, session_id=session.session_id
+                owner_id=request.owner_id,
+                session_id=session.session_id,
+                chat_id=conversation_chat_id,
             )
             if request.user_message:
                 self._conversation.add_user_message(
-                    owner_id=request.owner_id, content=request.user_message
+                    owner_id=request.owner_id,
+                    content=request.user_message,
+                    chat_id=conversation_chat_id,
                 )
             metadata["stages"].append("conversation_runtime")
         except Exception as exc:  # noqa: BLE001
@@ -976,6 +987,7 @@ class Dispatcher:
                             owner_id=request.owner_id,
                             tool_name=er.tool_name,
                             result=f"{marker} {detail}",
+                            chat_id=conversation_chat_id,
                         )
                     except Exception as exc:  # noqa: BLE001
                         # The tool RAN; only recording its outcome failed. A
@@ -1239,6 +1251,7 @@ class Dispatcher:
                                 owner_id=request.owner_id,
                                 tool_name=er.tool_name,
                                 result=f"{marker} {detail}",
+                                chat_id=conversation_chat_id,
                             )
                         except Exception as exc:  # noqa: BLE001
                             # Executed, but not recorded: a distinct state from
@@ -1351,7 +1364,9 @@ class Dispatcher:
         try:
             if response.success and response.text:
                 self._conversation.add_assistant_message(
-                    owner_id=request.owner_id, content=response.text
+                    owner_id=request.owner_id,
+                    content=response.text,
+                    chat_id=conversation_chat_id,
                 )
             metadata["stages"].append("conversation_update")
         except Exception as exc:  # noqa: BLE001
@@ -1741,9 +1756,12 @@ class Dispatcher:
             owner_id=request.owner_id,
             tool_name=er.tool_name,
             result=f"{marker} {detail}",
+            chat_id=int(request.chat_id or 0),
         )
         self._conversation.add_assistant_message(
-            owner_id=request.owner_id, content=detail,
+            owner_id=request.owner_id,
+            content=detail,
+            chat_id=int(request.chat_id or 0),
         )
         logger.info(
             "AI_CONFIRMATION_RESULT id=%s tool=%s success=%s",
@@ -2401,7 +2419,9 @@ class Dispatcher:
                 runtime_model = ""
 
         history_items = self._conversation.get_history(
-            owner_id=request.owner_id, n=20
+            owner_id=request.owner_id,
+            n=20,
+            chat_id=int(request.chat_id or 0),
         )
         # Stage 1 already appended THIS turn's message to the session history
         # (it is persisted there), and the same text travels as the

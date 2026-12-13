@@ -490,6 +490,156 @@ def _humanize_error(error: str) -> str:
     return error[:200] if error else "Unknown error."
 
 
+def _conversation_session_id(owner_id: int, chat_id: Any) -> str:
+    """Stable conversation identity for one owner in one Telegram chat.
+
+    The id is deterministic across restarts, so persisted history restores
+    into the same chat-scoped session. Different chats of the same owner
+    always produce different ids and can never share history.
+    """
+    return f"owner-{int(owner_id)}-chat-{int(chat_id or 0)}"
+
+
+# How much replied-to text reaches the prompt. This is the ACTUAL message
+# (bounded), not the old 200-character snippet.
+_REPLY_TEXT_LIMIT = 2000
+# Recursive reply chain: at most 15 messages TOTAL, counting the message the
+# owner replied to, read one bounded hop at a time inside that same chat.
+_REPLY_CHAIN_MESSAGES = 15
+# Per-ancestor text and whole-chain text bounds, so a long chain cannot
+# outgrow the reply context it belongs to.
+_REPLY_CHAIN_TEXT_LIMIT = 700
+_REPLY_CHAIN_TOTAL_CHARS = 7000
+# Wall-clock bounds for the whole chain walk and for one hop. A slow or
+# missing message degrades to the chain read so far; it never blocks the
+# request and it never reads chat history.
+_REPLY_CHAIN_DEADLINE_S = 6.0
+_REPLY_HOP_TIMEOUT_S = 3.0
+
+
+def _reply_message_text(message: Any) -> str:
+    text = getattr(message, "message", None)
+    if text is None:
+        text = getattr(message, "text", None)
+    return text.strip() if isinstance(text, str) else ""
+
+
+def _reply_message_timestamp(message: Any) -> str:
+    from datetime import timezone
+
+    try:
+        dt = getattr(message, "date", None)
+        if not dt:
+            return ""
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.isoformat()
+    except Exception:
+        return ""
+
+
+async def _fetch_reply_chain(
+    client: Any,
+    chat_id: int,
+    first_parent_id: int,
+    *,
+    stop_ids: tuple[int, ...] = (),
+    max_messages: int = _REPLY_CHAIN_MESSAGES - 1,
+) -> list[Any]:
+    """Read the replied-to message's ``reply_to`` chain, oldest first.
+
+    One bounded ``get_messages(chat_id, ids=...)`` call per hop, never a
+    history scan. The walk stops at the first of: no parent, the per-request
+    message limit, an unavailable message, a hop whose message belongs to
+    another chat, a repeated/cyclic id, a failed read, or the deadline. The
+    returned list is chronological (oldest ancestor first) and each entry is
+    a real Telegram message object.
+    """
+    chain: list[Any] = []
+    seen = {int(value) for value in stop_ids if value}
+    current_id = int(first_parent_id or 0)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _REPLY_CHAIN_DEADLINE_S
+
+    while current_id > 0 and len(chain) < max_messages:
+        if current_id in seen:
+            logger.debug("AI handler: reply chain cycle at %s", current_id)
+            break
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            logger.debug("AI handler: reply chain deadline reached")
+            break
+        seen.add(current_id)
+        try:
+            fetched = await asyncio.wait_for(
+                client.get_messages(chat_id, ids=current_id),
+                timeout=min(_REPLY_HOP_TIMEOUT_S, remaining),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — optional context
+            logger.debug("AI handler: reply chain hop %s failed: %s", current_id, exc)
+            break
+        message = fetched[0] if isinstance(fetched, list) else fetched
+        if message is None:
+            break
+        message_chat = getattr(message, "chat_id", None)
+        if message_chat is not None and int(message_chat or 0) != int(chat_id):
+            logger.debug(
+                "AI handler: reply chain hop %s left chat %s", current_id, chat_id
+            )
+            break
+        if int(getattr(message, "id", 0) or 0) != current_id:
+            # A read that returns a different message is not this hop: stop
+            # rather than attach content to the wrong id.
+            logger.debug(
+                "AI handler: reply chain hop %s returned another message",
+                current_id,
+            )
+            break
+        chain.append(message)
+        next_id = getattr(message, "reply_to_msg_id", None)
+        current_id = int(next_id) if isinstance(next_id, int) and next_id > 0 else 0
+
+    chain.reverse()
+    return chain
+
+
+def _build_reply_chain(messages: list[Any]) -> tuple[Any, ...]:
+    """Bound the fetched chain into model-facing records (oldest → newest)."""
+    from backend.ai.conversation.context_builder import ReplyChainMessage
+    from backend.ai.media import classify_message
+
+    records: list[Any] = []
+    for message in messages:
+        try:
+            info = classify_message(message)
+            media_type = info.media_type or ""
+            text = (info.text or info.caption or "")[:_REPLY_CHAIN_TEXT_LIMIT]
+        except Exception:
+            media_type = ""
+            text = _reply_message_text(message)[:_REPLY_CHAIN_TEXT_LIMIT]
+        sender = getattr(message, "sender", None)
+        first = getattr(sender, "first_name", "") or ""
+        last = getattr(sender, "last_name", "") or ""
+        sender_name = (f"{first} {last}").strip()
+        records.append(ReplyChainMessage(
+            message_id=int(getattr(message, "id", 0) or 0),
+            sender_name=sender_name,
+            media_type=media_type,
+            text=text,
+            timestamp=_reply_message_timestamp(message),
+        ))
+
+    # Drop the OLDEST ancestors first when the whole chain is too long: the
+    # nearest messages are what the replied-to message was answering.
+    total = sum(len(record.text) for record in records)
+    while len(records) > 1 and total > _REPLY_CHAIN_TOTAL_CHARS:
+        total -= len(records[0].text)
+        records.pop(0)
+    return tuple(records)
+
+
 async def _extract_reply_context(
     event, client, user_text: str, reply_msg: Any = _REPLY_UNFETCHED,
 ) -> tuple[str, "ReplyContext", str]:
@@ -567,9 +717,46 @@ async def _extract_reply_context(
         pass
 
     # ── Resolve AI message if the replied-to message is a known AI response ──
+    # The lookup is chat-scoped: Telegram message ids are only unique inside
+    # one chat, so the same id in another chat must resolve independently.
     from backend.ai.context.reply_resolver import get_resolver
 
-    resolved = get_resolver().resolve(reply_msg.id or 0)
+    resolved = get_resolver().resolve(reply_msg.id or 0, chat_id=chat_id or 0)
+
+    # ── Recursive reply chain for a NON-AI reply ──
+    # The replied-to message may itself be a reply. Walk its reply_to chain
+    # once, strictly inside THIS chat, and read at most 15 messages total
+    # (the replied-to message included) with one bounded fetch per hop.
+    chain_messages: list[Any] = []
+    if resolved is None and client is not None and chat_id:
+        raw_parent_id = getattr(reply_msg, "reply_to_msg_id", None)
+        if (
+            isinstance(raw_parent_id, int)
+            and raw_parent_id > 0
+            and raw_parent_id != (reply_msg.id or 0)
+        ):
+            chain_messages = await _fetch_reply_chain(
+                client,
+                chat_id,
+                raw_parent_id,
+                stop_ids=(int(reply_msg.id or 0),),
+                max_messages=_REPLY_CHAIN_MESSAGES - 1,
+            )
+
+    reply_chain = _build_reply_chain(chain_messages)
+
+    # The nearest ancestor keeps the existing single-parent fields, so every
+    # caller that reads only ``parent_*`` keeps working.
+    parent_message_id = 0
+    parent_media_type = ""
+    parent_text_preview = ""
+    parent_timestamp = ""
+    if reply_chain:
+        nearest = reply_chain[-1]
+        parent_message_id = nearest.message_id
+        parent_media_type = nearest.media_type
+        parent_text_preview = nearest.text
+        parent_timestamp = nearest.timestamp
 
     # ── Determine the user's actual message ──
     # The user_text is what the owner typed after the trigger word.
@@ -599,8 +786,13 @@ async def _extract_reply_context(
         chat_id=chat_id,
         chat_title=chat_title,
         media_type=media_info.media_type,
-        text_preview=(media_info.text or media_info.caption or "")[:200],
+        text_preview=(media_info.text or media_info.caption or "")[:_REPLY_TEXT_LIMIT],
         timestamp=msg_timestamp,
+        parent_message_id=parent_message_id,
+        parent_media_type=parent_media_type,
+        parent_text_preview=parent_text_preview,
+        parent_timestamp=parent_timestamp,
+        reply_chain=reply_chain,
         is_ai_message=resolved is not None,
         ai_session_id=resolved.session_id if resolved else "",
         ai_role=resolved.role if resolved else "",
@@ -632,7 +824,15 @@ async def _load_telegram_chat_context(client, chat_id, message_id, reply_context
 
     exclude: tuple[int, ...] = ()
     if reply_context is not None and getattr(reply_context, "exists", False):
-        exclude = (int(getattr(reply_context, "message_id", 0) or 0),)
+        ids = [int(getattr(reply_context, "message_id", 0) or 0)]
+        parent_id = int(getattr(reply_context, "parent_message_id", 0) or 0)
+        if parent_id:
+            ids.append(parent_id)
+        for ancestor in getattr(reply_context, "reply_chain", ()) or ():
+            ancestor_id = int(getattr(ancestor, "message_id", 0) or 0)
+            if ancestor_id:
+                ids.append(ancestor_id)
+        exclude = tuple(dict.fromkeys(ids))
 
     snapshot = await fetch_telegram_chat_context(
         client, chat_id, message_id, tz_str=tz_str, exclude_message_ids=exclude,
@@ -747,7 +947,9 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
         except Exception as exc:
             logger.debug("AI handler: provider resolve log failed: %s", exc)
 
-        session_id = f"owner-{owner_id}"
+        # Stable owner-and-chat identity: one conversation per Telegram chat,
+        # so messages from different chats can never share a history.
+        session_id = _conversation_session_id(owner_id, request_chat_id)
         # One bounded Telegram read per request, threaded forward as a snapshot;
         # no later layer (ContextBuilder, PromptBuilder, dispatcher, tools,
         # delivery) reads these messages again.
@@ -907,6 +1109,7 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
             meta = result.metadata or {}
             get_resolver().register(
                 telegram_msg_id=event.message.id,
+                chat_id=getattr(event, "chat_id", 0) or 0,
                 session_id=session_id,
                 role="assistant",
                 content=result.response,
@@ -1054,7 +1257,10 @@ def register(client, owner_id: int, tz_str: str):
             try:
                 reply_message = await event.get_reply_message()
                 if reply_message is not None:
-                    resolved = get_resolver().resolve(reply_message.id or 0)
+                    resolved = get_resolver().resolve(
+                        reply_message.id or 0,
+                        chat_id=getattr(reply_message, "chat_id", 0) or 0,
+                    )
                     if resolved is not None:
                         reply_to_ai = True
             except Exception as exc:

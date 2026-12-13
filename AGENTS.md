@@ -535,6 +535,19 @@ error.
 
 - **Entry point**: trigger/reply activation (via `ai_unified.py`), which
   delegates to `_execute_ai`. Default English trigger word is `Nova`.
+- **Conversation scope**: one runtime session per `(owner, chat)`, persisted
+  as `owner-<id>-chat-<chat_id>`. Two chats of one owner never share history.
+  The reply resolver keys on `(chat_id, message_id)` for the same reason:
+  Telegram message ids are unique only inside one chat. A reply to a non-AI
+  message carries the actual bounded text (2000 chars) plus its `reply_to`
+  chain: at most 15 messages TOTAL (the replied-to one included), read one
+  bounded `get_messages(chat_id, ids=…)` per hop inside the same chat (3 s per
+  hop, 6 s whole walk, no history scan), rendered oldest → newest. The walk
+  stops at no parent, the limit, an unavailable message, a hop that belongs to
+  another chat or another id, a repeated/cyclic id, a failed read, or the
+  deadline. History written before this scope under `owner-<id>` has no
+  chat attribution, so it stays in the database and is never restored or
+  misattributed to a chat.
 - **Native tools**: the dispatcher passes OpenAI-format tool definitions to
   providers (Gemini translates them to `functionDeclarations`), so the model
   emits real function calls that the `ToolExecutor` runs.
@@ -707,7 +720,11 @@ error.
   replanning, no chat history ever enters the execution context).
 - **Persistence**: `backend/ai/persistence.py` + `backend/ai/database/`
   record config, sessions, usage, tool history, and provider stats with the
-  same Supabase-or-fallback pattern. **Scheduled History state is the one
+  same Supabase-or-fallback pattern. Message-history restoration reads a
+  bounded window of a session's NEWEST messages (descending `created_at`,
+  then reversed to chronological order), so a restart or the idle reap
+  restores the recent turns instead of the oldest page.
+  **Scheduled History state is the one
   durable-only exception** (Phase 3B): `history_schedules` is written through
   owner-scoped CAS repository primitives that raise `HistoryStorageUnavailable`
   when Supabase is unavailable or the migration is unapplied. There is no

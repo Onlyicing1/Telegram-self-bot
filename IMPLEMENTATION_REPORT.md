@@ -1,3 +1,174 @@
+# Implementation Report — Chat-scoped conversation history and reply context (2026-12-13)
+
+**Status:** IMPLEMENTED · TESTED OFFLINE · NOT LIVE VERIFIED.
+
+No live Telegram, Supabase, provider or Render request was made from this
+workspace. The tests use in-process fakes.
+
+## Root causes (source-verified)
+
+- `backend/bot/handlers/ai_unified.py` built one session id for every chat:
+  `owner-<owner_id>`. `ConversationRegistry` was keyed by owner only, so two
+  Telegram chats of the same owner shared one history in RAM and in
+  `ai_messages`.
+- `ReplyResolver` keyed only by Telegram `message_id`. Telegram ids are unique
+  only inside one chat, so the same id in another chat could resolve to the
+  wrong AI content.
+- A reply to a non-AI message carried only a 200-character preview, and the
+  replied-to message's own parent was never read.
+
+## Reply-chain extension (same day, follow-up)
+
+- **Recursive reply chain**: a reply to a NON-AI message now follows that
+  message's `reply_to` chain in the SAME chat and hands the model up to 15
+  messages total, the replied-to message included. Reads are one bounded
+  `get_messages(chat_id, ids=<id>)` per hop — never a history scan — with a
+  3 s per-hop timeout inside a 6 s whole-walk deadline. The walk stops at no
+  parent, the 15-message limit, an unavailable message, a hop whose message
+  belongs to another chat or another id, a repeated/cyclic id, a failed read,
+  or the deadline.
+- **Order**: `ReplyContext.reply_chain` is oldest → newest. The prompt renders
+  `[Reply Chain]` before `[Reply Context]`, so the whole sequence reads
+  chronologically end to end. The nearest ancestor still fills
+  `parent_message_id` / `parent_media_type` / `parent_text_preview` /
+  `parent_timestamp`, so every existing caller keeps working; a context built
+  with only those fields still renders `[Parent Message]`.
+- **Bounds**: the replied-to text keeps its existing 2000-character limit.
+  Each ancestor text is bounded to 700 characters and the whole chain to 7000
+  characters; when the chain is longer, the OLDEST ancestors are dropped
+  first, because the nearest messages are what the reply was answering.
+- **Isolation**: every hop is read with the request's own `chat_id`; a
+  message whose `chat_id` differs is not attached, and a returned message
+  whose id differs from the requested id stops the walk. The whole chain is
+  excluded from the surrounding Telegram window, so nothing is rendered
+  twice. Media Analysis and Saved Items still resolve at zero Telegram
+  context — no chain field is read by either.
+- **Audit**: every `ConversationManager` / registry call site was inspected.
+  The dispatcher passes `int(request.chat_id or 0)` to session create, restore,
+  user/assistant/tool writes and `get_history`; the confirmation path uses
+  `request.chat_id`. `chat_id=0` remains only for the owner-level persisted
+  config sync (`apply_persisted_config` → `create_session(owner_id)` /
+  `set_provider(owner_id, ...)`), which is not a Telegram conversation.
+
+## Change
+
+- **Session identity**: `_execute_ai` uses the stable id
+  `owner-<owner_id>-chat-<chat_id>` (`_conversation_session_id`). The runtime
+  registry keys on `(owner_id, chat_id)`, and `RuntimeSession` carries
+  `chat_id`. Manager methods take `chat_id=0` by default, so owner-level
+  callers still work and can never be mistaken for a Telegram chat.
+  The dispatcher passes `request.chat_id` to every conversation call: create,
+  restore, user/assistant/tool messages, and `get_history`.
+- **Reply resolver**: the map key is `(chat_id, message_id)`; `register` takes
+  `chat_id` and `resolve` requires it. All call sites pass the real chat:
+  activation sniff, reply-context extraction, and the per-message Details
+  panel.
+- **Reply context**: `text_preview` now carries the actual replied-to text
+  bounded to 2000 characters instead of a 200-character snippet. For a NON-AI
+  reply, the reply chain is read and bounded as described above (initially one
+  parent hop, extended to the recursive chain). The replied-to message and its
+  whole chain are excluded from the surrounding Telegram window so nothing is
+  rendered twice. A failed hop degrades to the chain read so far; the reply
+  itself still works.
+- **Legacy history**: rows under `owner-<id>` have no chat attribution. They
+  are retained untouched in the database and never restored into any chat
+  session (restoring them would misattribute other chats' messages). A bounded
+  probe logs `AI_HISTORY_LEGACY_RETAINED` so the state is not silent.
+- Unchanged: the newest-50 restoration order, message roles/content/token
+  counts, media analysis and Saved Items isolation (no Telegram context is
+  added anywhere), provider routing, Exa, tasks, and the Supabase schema.
+
+## Tests
+
+- New `tests/test_ai_chat_scoped_history.py` (10 tests): two chats of one
+  owner never share history; the handler id is stable and chat-scoped; the
+  same message id resolves independently per chat and never across chats; a
+  non-AI reply carries 500 characters unclipped; the parent chain is read in
+  order; an AI-message reply makes no parent fetch; a failed parent fetch
+  degrades safely; legacy owner-wide history is retained and not restored
+  (warning logged); per-chat restore keeps the newest 50 in chronological
+  order.
+- New `tests/test_ai_reply_chain.py` (14 tests): multi-level chain order; the
+  15-message total limit; missing parent; cycle and self-reference; a hop in
+  another chat; a failed hop keeps the partial chain; no parent means no read;
+  an AI reply never walks a chain; per-ancestor and whole-chain text bounds
+  keep the nearest ancestors; the prompt renders the chain oldest first before
+  the replied-to message and keeps the single-parent fallback.
+- Updated `tests/test_09_reply_to_ai.py` (register with `chat_id=123`) and
+  `tests/test_context_architecture.py` (tool-result writes and session lookup
+  now use the request's chat scope).
+
+## Migration behavior
+
+No schema change and no data migration. New messages are written under the
+chat-scoped session id. Old `owner-<id>` rows remain exactly where they are:
+they are not deleted, copied, or attributed to a chat.
+
+## Limitations
+
+- Chat-scoped history starts empty for every chat at the first request after
+  this change: pre-change context is retained in the database but not
+  restored, because it has no chat information.
+- The 50-message window still bounds restoration.
+- `apply_persisted_config` still creates an owner-level (`chat_id=0`) session
+  for provider/model sync; it holds no Telegram conversation.
+- The reply chain is a live Telegram read, bounded to one read per hop, a 3 s
+  hop timeout and a 6 s whole-walk deadline, and was exercised only against a
+  fake client. A very long chain can therefore cost up to 14 sequential RPCs
+  (about 6 s worst case) before the reply is answered.
+
+---
+
+# Implementation Report — Conversation history restores the newest messages (2026-12-13)
+
+**Status:** IMPLEMENTED · TESTED OFFLINE · NOT LIVE VERIFIED.
+
+No live Supabase, Telegram, Exa or Render request was made from this
+workspace. The tests use an in-process fake database.
+
+## Root cause (source-verified)
+
+`backend/ai/persistence.py::_get_messages_sync` ordered `ai_messages` by
+`created_at` **ascending** and then applied `limit`. `ConversationManager`
+(`backend/ai/runtime/manager.py::restore_history`) calls it with `limit=50`
+whenever a session is rebuilt – on process restart and, more often, after the
+30-minute idle reap. The bounded ascending read therefore returned the
+**first** 50 messages a session ever wrote. Recent turns were never restored,
+which matches the reported loss of conversational context.
+
+## Change
+
+- `_get_messages_sync` now queries the newest page
+  (`.order("created_at", desc=True).limit(limit)`) and reverses the returned
+  page (`list(reversed(...))`). Callers keep receiving chronological order;
+  only which page is bounded changed.
+- `get_messages` and `restore_history` docstrings state the newest-window
+  contract.
+- Unchanged: message roles, content, token counts, session identity, the
+  `limit=50` call site, the Supabase-or-fallback behavior, every schema, and
+  the media/Saved Items isolation boundaries.
+
+## Tests
+
+New `tests/test_ai_history_restore.py` (6 tests): the query requests the
+newest page and returns it oldest first; `get_messages` returns the newest 50
+of 120 in chronological order; a short history is returned whole; an empty
+session returns nothing; `restore_history` restores the newest 50 with roles,
+content and token counts preserved; another session's rows never leak in.
+
+## Limitations
+
+- The read is still one bounded page of 50; a conversation longer than that
+  still loses messages older than the window.
+- Messages still live in one `owner-<id>` session shared by every chat, so the
+  restored window can contain turns from another chat. That scope was
+  deliberately out of scope here.
+- Restored `HistoryItem`s do not carry the stored `created_at` into the item
+  (the row value is only used for ordering). This is unchanged behavior.
+- The database path was exercised against a fake client, not live Supabase.
+
+---
+
 # Implementation Report — AI web search restored on Exa (2026-12-13)
 
 **Status:** IMPLEMENTED · TESTED OFFLINE · NOT LIVE VERIFIED.

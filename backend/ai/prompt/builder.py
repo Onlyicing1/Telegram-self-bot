@@ -319,6 +319,28 @@ class PromptBuilder:
                 lines.append("[AI Message Content]")
                 lines.append(ctx.reply.ai_content or "(empty)")
             else:
+                # The replied-to message's own reply_to chain, oldest first,
+                # before the replied-to message itself, so the whole sequence
+                # reads chronologically.
+                if ctx.reply.reply_chain:
+                    lines.append("[Reply Chain]")
+                    lines.append(
+                        "Earlier messages in this reply chain, oldest first. "
+                        "The replied-to message below is the newest."
+                    )
+                    for index, ancestor in enumerate(ctx.reply.reply_chain, 1):
+                        body = ancestor.text or (
+                            f"[{ancestor.media_type}]" if ancestor.media_type else ""
+                        )
+                        if ancestor.media_type and ancestor.text:
+                            body = f"[{ancestor.media_type}] {ancestor.text}"
+                        who = f"{ancestor.sender_name}: " if ancestor.sender_name else ""
+                        stamp = (
+                            f" ({ancestor.timestamp})" if ancestor.timestamp else ""
+                        )
+                        lines.append(
+                            f"  {index}. [{ancestor.message_id}] {who}{body}{stamp}"
+                        )
                 lines.append("[Reply Context]")
                 lines.append(f"Message ID: {ctx.reply.message_id}")
                 lines.append(f"Sender: {ctx.reply.sender_name or 'Unknown'}")
@@ -329,6 +351,17 @@ class PromptBuilder:
                     lines.append(f"Text: {ctx.reply.text_preview}")
                 if ctx.reply.timestamp:
                     lines.append(f"Timestamp: {ctx.reply.timestamp}")
+                # Backward-compatible single parent block for callers that
+                # supply only the nearest parent and no chain.
+                if not ctx.reply.reply_chain and ctx.reply.parent_message_id:
+                    lines.append("[Parent Message]")
+                    lines.append(f"Message ID: {ctx.reply.parent_message_id}")
+                    if ctx.reply.parent_media_type:
+                        lines.append(f"Media: {ctx.reply.parent_media_type}")
+                    if ctx.reply.parent_text_preview:
+                        lines.append(f"Text: {ctx.reply.parent_text_preview}")
+                    if ctx.reply.parent_timestamp:
+                        lines.append(f"Timestamp: {ctx.reply.parent_timestamp}")
         else:
             lines.append("Reply: None")
 
