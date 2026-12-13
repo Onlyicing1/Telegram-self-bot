@@ -204,6 +204,18 @@ the existing service layer and return a ``ToolResult``.
         ...
 
     @property
+    def non_idempotent(self) -> bool:
+        """True when repeating this action could duplicate a real side effect.
+
+        A durable chain persists each action's result before the next one
+        runs. If that write is lost (or a timeout leaves the outcome unknown),
+        the action must never be silently re-executed. Sending a message or a
+        question are the canonical cases: a second attempt can deliver a
+        second Telegram message. Optional — defaults to False (safe to retry).
+        """
+        ...
+
+    @property
     def consumable_output_fields(self) -> tuple[str, ...]:
         """``ToolResult.data`` keys a LATER action may reference (optional).
 
@@ -276,6 +288,11 @@ def declared_provider_required_arguments(tool: Tool) -> tuple[str, ...]:
 def requires_reply_context(tool: Tool) -> bool:
     """True when ``tool`` declares an immediate replied-message dependency."""
     return bool(getattr(tool, "requires_reply_context", False))
+
+
+def declared_non_idempotent(tool: Tool) -> bool:
+    """True when ``tool`` declares that a repeat could duplicate a side effect."""
+    return bool(getattr(tool, "non_idempotent", False))
 
 
 def declared_consumable_output_fields(tool: Tool) -> tuple[str, ...]:

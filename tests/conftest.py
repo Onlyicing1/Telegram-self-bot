@@ -84,6 +84,21 @@ def _reset_stt_fallback_state():
     credential_service.clear_tests()
 
 
+@pytest.fixture(autouse=True)
+def _reset_supabase_restriction_state():
+    """The quota-restriction breaker is process-global runtime posture.
+
+    A test that confirms a restriction must never change a later test's
+    requests, so the state is cleared around every test exactly like the
+    credential/STT posture above.
+    """
+    from backend.db import restriction
+
+    restriction.reset_for_tests()
+    yield
+    restriction.reset_for_tests()
+
+
 @pytest.fixture
 def memory_manager():
     from backend.ai.memory.manager import MemoryManager

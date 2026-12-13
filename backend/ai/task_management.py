@@ -771,6 +771,14 @@ class TaskManagementService:
             "actions": [dict(action) for action in candidate["actions"]],
             "ai_instruction": candidate.get("ai_instruction"),
         }
+        # Routing is written ONLY when the edit spoke about it: a caller that
+        # never exposed model selection must not clear a stored preference.
+        if "model_routing" in candidate:
+            from backend.ai.task_model_routing import TaskModelRoutingError, normalize_routing
+            try:
+                updates["model_routing"] = normalize_routing(candidate.get("model_routing"))
+            except TaskModelRoutingError as exc:
+                raise ValueError(str(exc)) from exc
         destination = dict(candidate.get("notification_destination") or {})
         if destination.get("chat_id"):
             # The destination is replaced only when the edit explicitly chose

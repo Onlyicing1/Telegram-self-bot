@@ -892,10 +892,19 @@ async def ensure_loaded_async() -> None:
     A FAILED read does not count as a load: ``_loaded`` stays False (so the
     policy is retried, bounded by ``_LOAD_RETRY_SECONDS``) and every mutation is
     refused until the stored state is actually known.
+
+    A confirmed provider restriction is the one failure that must not be
+    retried on that timer: it cannot succeed until the restriction's own
+    recovery probe clears it, while the incoming-message gate re-enters here
+    for every eligible message.
     """
     global _load_task, _load_task_loop
     loop = asyncio.get_running_loop()
     if _loaded and _load_task_loop is loop:
+        return
+    from backend.db import client as db_client
+
+    if db_client.store_reads_blocked():
         return
     if time.monotonic() < _load_retry_at:
         return

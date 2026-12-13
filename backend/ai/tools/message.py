@@ -19,9 +19,11 @@ existing ``TaskExecutionCoordinator`` retry boundary — it is never reported
 as a success and never silently swallowed.
 """
 from __future__ import annotations
-from backend.helper import symbols as sym
 
+import asyncio
 from typing import Any
+
+from backend.helper import symbols as sym
 
 from backend.ai.tools.base import PermissionLevel, Tool, ToolResult
 from backend.ai.tools.context import ToolContext
@@ -86,11 +88,26 @@ class SendMessageTool(Tool):
 
     @property
     def return_type(self) -> str:
-        return "ToolResult with the sent text and the fixed destination chat"
+        return (
+            "ToolResult with the sent message's message_id and the fixed "
+            "destination chat_id"
+        )
 
     @property
     def timeout_seconds(self) -> int:
         return int(SEND_TIMEOUT_SECONDS)
+
+    @property
+    def non_idempotent(self) -> bool:
+        return True
+
+    @property
+    def consumable_output_fields(self) -> tuple[str, ...]:
+        # The EXACT message the send produced: a later delete action targets
+        # this id and nothing else. chat_id travels with it because a message
+        # id is only meaningful in its chat. Nothing else is persisted — never
+        # a Telethon Message, its entities, media or text.
+        return ("message_id", "chat_id")
 
     async def execute(self, context: ToolContext, arguments: dict[str, Any]) -> ToolResult:
         text = arguments.get("text")
@@ -131,15 +148,47 @@ class SendMessageTool(Tool):
             from backend.telegram_api import TelegramAPI
             telegram = TelegramAPI(client)
         try:
-            await telegram.send_message(chat_id, text)
+            sent = await telegram.send_message(chat_id, text)
         except Exception as exc:  # noqa: BLE001 — surfaced to the retry boundary
+            # A timeout is NOT a proven failure: Telegram may have delivered
+            # the message before the deadline expired. It is reported as an
+            # uncertain outcome so the coordinator never repeats a send it
+            # cannot prove did not happen.
+            timed_out = isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or (
+                "timeout" in type(exc).__name__.lower()
+                or "timed out" in str(exc).lower()
+            )
             return ToolResult(
                 success=False,
-                message=f"Telegram send failed: {type(exc).__name__}: {exc}",
-                data={"error_class": type(exc).__name__},
+                message=(
+                    f"Telegram send timed out; delivery is unknown: {exc}"
+                    if timed_out else
+                    f"Telegram send failed: {type(exc).__name__}: {exc}"
+                ),
+                data={
+                    "error_class": type(exc).__name__,
+                    **({"uncertain": True} if timed_out else {}),
+                },
             )
+        message_id = sent.get("id") if isinstance(sent, dict) else getattr(sent, "id", None)
+        sent_chat = sent.get("chat_id") if isinstance(sent, dict) else getattr(sent, "chat_id", None)
+        if not isinstance(sent_chat, int) or sent_chat == 0:
+            sent_chat = int(chat_id)
+        data: dict[str, Any] = {"chat_id": int(sent_chat)}
+        if isinstance(message_id, int) and message_id > 0:
+            data["message_id"] = int(message_id)
+            return ToolResult(
+                success=True,
+                message=f"{sym.ICON_SEND} Sent to chat {chat_id} as message {message_id}.",
+                data=data,
+            )
+        # The message WAS sent but its identity is unavailable: never invent an
+        # id, and never let a later reference resolve to a guess.
         return ToolResult(
             success=True,
-            message=f"{sym.ICON_SEND} Sent to chat {chat_id}.",
-            data={"text": text, "chat_id": int(chat_id)},
+            message=(
+                f"{sym.ICON_SEND} Sent to chat {chat_id}, but Telegram did not "
+                "return its message id; a later step cannot target it."
+            ),
+            data=data,
         )

@@ -343,6 +343,11 @@ async def test_test_all_models_partial_on_overall_timeout():
     # present an untested model as a real response.
     assert any(r["status"] == "NOT_ATTEMPTED" for r in data["results"])
     assert all(r["status"] != "TIMEOUT" for r in data["results"])
+    assert all(
+        r["error_type"] == "not_attempted"
+        for r in data["results"]
+        if r["status"] == "NOT_ATTEMPTED"
+    )
     assert data["summary"]["not_attempted"] >= 1
     assert data["summary"]["timeout"] == 0
     assert data["summary"]["tested"] + data["summary"]["not_configured"] + data["summary"]["not_attempted"] == data["summary"]["total"]

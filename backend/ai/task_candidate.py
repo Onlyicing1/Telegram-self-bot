@@ -12,8 +12,10 @@ from backend.ai.task_contract import (
     BRANCH_KEY,
     BRANCH_VALUES,
     CONDITION_KEY,
+    MAX_WAIT_SECONDS,
     QUESTION_TOOL,
     WAIT_KEY,
+    WAIT_SECONDS_KEY,
     TaskContractError,
     validate_ai_instruction,
     validate_condition,
@@ -229,20 +231,35 @@ _SEND_TEXT_ALIASES = frozenset({"text", "content", "message", "body"})
 def _reserved_contract_fields(action: dict[str, Any]) -> dict[str, Any]:
     """The bounded reserved fields an action may carry besides its tool call.
 
-    Two, and only two: the optional wait boundary of that action and the
-    optional branch label that ties it to the chain's ONE condition. Only their
-    SHAPES are checked here — the creation boundary resolves and bounds the
-    instant against the task's timezone and proves the branch structure over the
-    whole action list. Dropping either silently would turn a requested wait into
-    an immediate execution, or a branch action into an unconditional one, so
-    both are preserved verbatim.
+    Three: the optional ABSOLUTE wait boundary of that action, its optional
+    RELATIVE wait, and the optional branch label that ties it to the chain's
+    ONE condition. Only their SHAPES are checked here — the creation boundary
+    resolves and bounds the instant against the task's timezone and proves the
+    branch structure over the whole action list. Dropping any of them silently
+    would turn a requested wait into an immediate execution, or a branch action
+    into an unconditional one, so all are preserved verbatim.
     """
     reserved: dict[str, Any] = {}
+    if WAIT_KEY in action and WAIT_SECONDS_KEY in action:
+        raise TaskCandidateError(
+            "an action wait must be absolute or relative, not both"
+        )
     if WAIT_KEY in action:
         boundary = action[WAIT_KEY]
         if not isinstance(boundary, str) or not boundary.strip():
             raise TaskCandidateError("an action wait boundary must be a nonblank timestamp string")
         reserved[WAIT_KEY] = boundary
+    if WAIT_SECONDS_KEY in action:
+        seconds = action[WAIT_SECONDS_KEY]
+        if (
+            isinstance(seconds, bool)
+            or not isinstance(seconds, int)
+            or not 1 <= seconds <= MAX_WAIT_SECONDS
+        ):
+            raise TaskCandidateError(
+                f"a relative action wait must be 1–{MAX_WAIT_SECONDS} seconds"
+            )
+        reserved[WAIT_SECONDS_KEY] = seconds
     if BRANCH_KEY in action:
         branch = action[BRANCH_KEY]
         if not isinstance(branch, str) or branch.strip() not in BRANCH_VALUES:
@@ -323,6 +340,10 @@ class TaskCandidate:
     actions: list[dict[str, Any]]
     notification_destination: dict[str, Any]
     ai_instruction: str | None = None
+    #: Per-task AI model routing (``{}`` = auto/default). ``None`` means the
+    #: caller did not speak about routing at all, so an edit never clears a
+    #: stored preference behind the owner's back.
+    model_routing: dict[str, Any] | None = None
 
     @classmethod
     def from_untrusted(cls, value: Any) -> "TaskCandidate":
@@ -335,7 +356,7 @@ class TaskCandidate:
             value = dict(value)
             value["actions"] = value.pop("action")
         required = {"label", "schedule_type", "schedule", "timezone", "actions", "notification_destination"}
-        allowed = required | {"ai_instruction"}
+        allowed = required | {"ai_instruction", "model_routing"}
         if set(value) - allowed or required - set(value):
             raise TaskCandidateError("candidate fields are incomplete or unsupported")
         label = value["label"]
@@ -348,6 +369,17 @@ class TaskCandidate:
             try:
                 ai_instruction = validate_ai_instruction(ai_instruction)
             except ValueError as exc:
+                raise TaskCandidateError(str(exc)) from exc
+        model_routing: dict[str, Any] | None = None
+        if "model_routing" in value:
+            from backend.ai.task_model_routing import (
+                TaskModelRoutingError,
+                normalize_routing,
+            )
+
+            try:
+                model_routing = normalize_routing(value["model_routing"])
+            except TaskModelRoutingError as exc:
                 raise TaskCandidateError(str(exc)) from exc
         if not isinstance(label, str) or not label.strip() or len(label) > MAX_LABEL_CHARS:
             raise TaskCandidateError("label is invalid")
@@ -424,7 +456,7 @@ class TaskCandidate:
                 raise TaskCandidateError(f"{flag_key} must be a boolean")
         return cls(
             label.strip(), value["schedule_type"], dict(schedule), timezone.strip(),
-            canonical, dict(destination), ai_instruction,
+            canonical, dict(destination), ai_instruction, model_routing,
         )
 
     def as_creation_candidate(self) -> dict[str, Any]:
@@ -438,6 +470,8 @@ class TaskCandidate:
         }
         if self.ai_instruction is not None:
             candidate["ai_instruction"] = self.ai_instruction
+        if self.model_routing is not None:
+            candidate["model_routing"] = dict(self.model_routing)
         return candidate
 
 

@@ -47,6 +47,7 @@ from backend.ai.task_trigger import (
     validate_resolved_trigger,
     validate_trigger_spec,
 )
+from backend.ai.tools.base import PermissionLevel
 from backend.ai.tools.context import ToolContext
 from backend.ai.tools.executor import ToolExecutor
 from backend.ai.tools.registry import create_default_registry
@@ -357,11 +358,29 @@ async def test_event_task_creation_persists_trigger_and_no_next_run():
 # ── Dispatcher: real registry -> executor -> coordinator chain ──────────────
 
 
-def _dispatcher_and_repo(telegram, *, notifier=None, repo=None):
+class _FlakyIdempotentTool:
+    """A registered READ-ONLY action whose transient failure is safe to retry."""
+
+    name = "flaky_read"
+    permission_level = PermissionLevel.READ_ONLY
+    long_running = False
+    safe = True
+    description = "flaky read"
+    parameters = {}
+    return_type = "none"
+    non_idempotent = False
+
+    async def execute(self, context, arguments):
+        raise TimeoutError("temporarily unavailable")
+
+
+def _dispatcher_and_repo(telegram, *, notifier=None, repo=None, tools=()):
     context = ToolContext(
         telegram=telegram, owner_id=OWNER, tz_str="Asia/Tehran", client=None
     )
     registry = create_default_registry(context)
+    for tool in tools:
+        registry.register(tool)
     executor = ToolExecutor(registry, context)
     repo = repo or InMemoryTaskRepository()
     coordinator = TaskExecutionCoordinator(repo, executor, OWNER, context)
@@ -464,11 +483,30 @@ async def test_dispatcher_fails_closed_on_unregistered_action():
 
 
 @pytest.mark.asyncio
-async def test_dispatcher_retry_semantics_preserved():
+async def test_dispatcher_send_timeout_is_uncertain_and_not_retried():
+    """A timed-out send may have been delivered; it must never run twice."""
     telegram = MagicMock()
     telegram.send_message = AsyncMock(side_effect=TimeoutError("temporarily unavailable"))
     dispatcher, repo = _dispatcher_and_repo(telegram)
     await repo.create_task(OWNER, event_task_data())
+
+    assert await dispatcher.handle_event(event_context()) == 1
+    occurrence = (await repo.list_occurrences(OWNER))[0]
+    assert occurrence.status == "failed"
+    assert occurrence.error_metadata.get("error_class") == "action_side_effect_uncertain"
+    assert occurrence.attempt == 1
+    telegram.send_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_retry_semantics_preserved_for_an_idempotent_action():
+    """The existing retry contract is unchanged for actions safe to repeat."""
+    telegram = MagicMock()
+    telegram.send_message = AsyncMock(return_value={"id": 1})
+    dispatcher, repo = _dispatcher_and_repo(telegram, tools=(_FlakyIdempotentTool(),))
+    await repo.create_task(OWNER, event_task_data(
+        actions=[{"name": "flaky_read", "arguments": {}}]
+    ))
 
     assert await dispatcher.handle_event(event_context()) == 1
     occurrence = (await repo.list_occurrences(OWNER))[0]

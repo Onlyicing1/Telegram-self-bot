@@ -317,6 +317,24 @@ an event task exists (unchanged); one immediately after a mutation
 No byte or bandwidth saving was measured, and the migration/runtime were not
 deployed. Detail: `INVESTIGATION.md` §6 and `IMPLEMENTATION_REPORT.md`.
 
+### Supabase quota-restriction breaker (2026-12-03)
+
+**Status:** **IMPLEMENTED · TESTED OFFLINE · NOT LIVE VERIFIED.**
+
+After Supabase answered `exceed_egress_quota` (2026-12-02/03) the application
+issued one event-task query per incoming message — 58,423 attempts, 99.8%
+failed — because the negative cache is only filled by a confirmed healthy empty
+answer and is bypassed while the repository is degraded. The new
+`backend/db/restriction.py` records the provider's explicit marker at the shared
+PostgREST transport and at `run_sync_db`: requests fail fast inside a bounded
+window (60 s doubling to a 900 s cap) with exactly one recovery probe per
+expiry, and any verified response clears it. Task surfaces report `restricted`
+(never "Supabase unavailable"). No schema, scheduler, cache TTL, fallback or
+environment change. Source-derived bound for the observed 145-minute window: at
+most 16 Supabase requests (up to four in flight at detection plus 12 probes)
+instead of 59,275 attempts; no bandwidth measurement was made. Detail:
+`INVESTIGATION.md` Part 5 and `IMPLEMENTATION_REPORT.md`.
+
 ## Current delivery: G4-A / F1 — Single-source evidence foundation
 
 Status: **G4-A/F1 database schema and privilege hardening are applied to the

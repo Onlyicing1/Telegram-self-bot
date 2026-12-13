@@ -40,6 +40,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from backend.ai import language as language_ai
+from backend.ai import task_model_routing
 from backend.ai.preparation_policy import derive_policy
 from backend.helper.symbols import (
     SCHEDULE_ONCE,
@@ -53,18 +54,46 @@ MAX_SOURCE_CHARS = 64
 MAX_LABEL_CHARS = 256
 MAX_INTERVAL_MINUTES = 7 * 24 * 60
 MAX_LENGTH_VALUE = 1000
+#: The bounded post-send delete delay this wizard can express (one day, the
+#: same cap the relative wait contract enforces).
+MAX_DELETE_AFTER_MINUTES = 24 * 60
+#: The ONE registered single-message delete action a wizard workflow may use.
+DELETE_MESSAGE_ACTION = "delete_message_by_id"
 
 STEP_ACTION = "action"
 STEP_CONTENT = "content"
 STEP_DETAILS = "details"
 STEP_SCHEDULE = "schedule"
 STEP_REVIEW = "review"
+# Per-task model routing pages. Auto needs no page; manual walks provider ->
+# model, and the fallback list walks the same two pages per added entry.
+STEP_MODEL = "model"
+STEP_MODEL_PROVIDER = "model_provider"
+STEP_MODEL_NAME = "model_name"
+STEP_MODEL_FB_PROVIDER = "model_fb_provider"
+STEP_MODEL_FB_NAME = "model_fb_name"
 # EDIT-mode hub: the entry step of the editor, where each row jumps straight to
 # the field it names (never used by the creation flow).
 STEP_EDIT = "edit"
 
 STATIC_MODE = "static"
 AI_MODE = "ai"
+
+#: What happens to a message this task sends. The default keeps it; the other
+#: two build the SAME durable chain: send -> relative wait -> exact delete.
+POST_SEND_KEEP = "keep"
+POST_SEND_INSTANT = "instant"
+POST_SEND_DELAY = "delay"
+POST_SEND_VALUES = (POST_SEND_KEEP, POST_SEND_INSTANT, POST_SEND_DELAY)
+POST_SEND_LABELS = {
+    POST_SEND_KEEP: "Keep Message",
+    POST_SEND_INSTANT: "Delete Instantly",
+    POST_SEND_DELAY: "Delete After Delay",
+}
+#: "Instantly" still uses the durable path: two seconds is enough for Telegram
+#: to return the sent message's identity, and the wait still begins only after
+#: the send action completed.
+INSTANT_DELETE_SECONDS = 2
 
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 
@@ -172,6 +201,28 @@ class TaskDraft:
     # Display-font key for a static message action (the canonical
     # ``backend.helper.font_style`` allow-list; no second Unicode system).
     font: str = "default"
+    # The post-send choice. A custom delay is stored in whole minutes; the
+    # fixed instant delete is two seconds. Both use the ONE deterministic
+    # two-step workflow, which uses only registered actions.
+    post_send: str = POST_SEND_KEEP
+    delete_after_minutes: int = 0
+    # Per-task AI model routing. ``auto`` keeps the existing default routing;
+    # ``manual`` names one provider/model and an optional ordered fallback.
+    # Every value is validated against the provider catalog before it can be
+    # stored — nothing is hardcoded here.
+    model_mode: str = task_model_routing.ROUTING_AUTO
+    model_provider: str = ""
+    model_name: str = ""
+    fallback_enabled: bool = False
+    fallback_scope: str = task_model_routing.FALLBACK_SCOPE_SAME_PROVIDER
+    fallback_entries: tuple[tuple[str, str], ...] = ()
+    #: Provider chosen on the "Add fallback" provider page, waiting for its
+    #: model page. UI state only — never persisted.
+    fallback_pick_provider: str = ""
+    #: Page of the provider's complete model list currently shown. UI state
+    #: only: the catalog is never truncated, and pagination makes every model
+    #: reachable inside Telegram's bounded keyboard.
+    model_page: int = 0
     # Non-zero when this draft is EDITING an existing task: the same draft
     # contract and the same CAS update path, never a second task definition.
     editing_task_id: int = 0
@@ -243,6 +294,67 @@ def parse_max_length(text: str) -> int | None:
     if not 1 <= value <= MAX_LENGTH_VALUE:
         raise TaskWizardError(f"the maximum length must be 1–{MAX_LENGTH_VALUE} characters")
     return value
+
+
+def post_send_label(behavior: str, delay_minutes: int = 0) -> str:
+    """The selected behavior in one short review line."""
+    if behavior == POST_SEND_INSTANT:
+        return f"Delete after {INSTANT_DELETE_SECONDS} seconds"
+    if behavior == POST_SEND_DELAY:
+        if isinstance(delay_minutes, int) and not isinstance(delay_minutes, bool) and delay_minutes > 0:
+            return f"Delete after {delay_minutes} minutes"
+        return POST_SEND_LABELS[POST_SEND_DELAY]
+    return POST_SEND_LABELS[POST_SEND_KEEP]
+
+
+def parse_delete_after(text: str) -> int:
+    """A bounded post-send delete delay in minutes (0 clears it)."""
+    raw = " ".join((text or "").split()).lower()
+    if raw in {"none", "never", "off", "clear", "-", "0"}:
+        return 0
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise TaskWizardError("enter the delete delay as a whole number of minutes") from exc
+    if not 1 <= value <= MAX_DELETE_AFTER_MINUTES:
+        raise TaskWizardError(
+            f"the delete delay must be 1–{MAX_DELETE_AFTER_MINUTES} minutes, or 0 to keep the message"
+        )
+    return value
+
+
+def draft_routing(draft: TaskDraft) -> dict[str, Any]:
+    """The routing payload this draft would store (``{}`` = auto/default).
+
+    A static task uses no model, so it never carries routing data.
+    """
+    if draft.content_mode != AI_MODE or draft.model_mode != task_model_routing.ROUTING_MANUAL:
+        return {}
+    return {
+        "mode": task_model_routing.ROUTING_MANUAL,
+        "provider": draft.model_provider,
+        "model": draft.model_name,
+        "fallback": bool(draft.fallback_enabled),
+        "fallback_scope": draft.fallback_scope,
+        "fallbacks": [
+            {"provider": provider, "model": model}
+            for provider, model in draft.fallback_entries
+        ],
+    }
+
+
+def routing_label(draft: TaskDraft) -> str:
+    """The selected routing in one owner-facing line (never a guess)."""
+    return task_model_routing.describe(draft_routing(draft))
+
+
+def routing_problem(draft: TaskDraft) -> str | None:
+    """Why the selected routing cannot be stored, or ``None``."""
+    try:
+        task_model_routing.normalize_routing(draft_routing(draft))
+    except task_model_routing.TaskModelRoutingError as exc:
+        return str(exc)
+    return None
 
 
 def parse_once_at(text: str) -> str:
@@ -420,12 +532,56 @@ def build_candidate(
         font = normalize_font_key(draft.font)
         if font != DEFAULT_FONT_KEY:
             arguments["font"] = font
+    actions = [{"name": definition.tool, "arguments": arguments}]
+    behavior = draft.post_send
+    # Existing callers/tests set only the custom delay; it still means
+    # "Delete After Delay" unless the owner explicitly chose another behavior.
+    if behavior == POST_SEND_KEEP and draft.delete_after_minutes:
+        behavior = POST_SEND_DELAY
+    if definition.key != "message":
+        if behavior != POST_SEND_KEEP:
+            raise TaskWizardError(
+                "post-send deletion requires a static message task"
+            )
+    elif behavior not in POST_SEND_VALUES:
+        raise TaskWizardError("choose what happens to the sent message")
+    elif behavior != POST_SEND_KEEP:
+        if mode != STATIC_MODE:
+            raise TaskWizardError(
+                "deleting the sent message requires a static message task"
+            )
+        minutes = draft.delete_after_minutes
+        if behavior == POST_SEND_INSTANT:
+            seconds = INSTANT_DELETE_SECONDS
+        else:
+            if (
+                isinstance(minutes, bool)
+                or not isinstance(minutes, int)
+                or not 1 <= minutes <= MAX_DELETE_AFTER_MINUTES
+            ):
+                raise TaskWizardError(
+                    f"the delete delay must be 1–{MAX_DELETE_AFTER_MINUTES} minutes"
+                )
+            seconds = minutes * 60
+        # The EXACT id and chat the send produced: bounded references to action
+        # 1's declared output. The wait is RELATIVE, so every recurrence waits
+        # its own delay. No chat history is searched.
+        actions.append(
+            {
+                "name": DELETE_MESSAGE_ACTION,
+                "arguments": {
+                    "message_id": {"$ref": {"action": 1, "field": "message_id"}},
+                    "chat_id": {"$ref": {"action": 1, "field": "chat_id"}},
+                },
+                "not_before_seconds": seconds,
+            }
+        )
     candidate: dict[str, Any] = {
         "label": _label(draft, definition),
         "schedule_type": draft.schedule_type,
         "schedule": schedule,
         "timezone": timezone,
-        "actions": [{"name": definition.tool, "arguments": arguments}],
+        "actions": actions,
         "notification_destination": (
             {"chat_id": int(chat_id)}
             if definition.key == "message" and isinstance(chat_id, int) and chat_id != 0
@@ -438,6 +594,15 @@ def build_candidate(
         if problem:
             raise TaskWizardError(problem)
         candidate["ai_instruction"] = instruction
+        problem = routing_problem(draft)
+        if problem:
+            raise TaskWizardError(problem)
+        candidate["model_routing"] = draft_routing(draft)
+    else:
+        # A static task runs no model, so it never stores routing data. The
+        # key is still present on an EDIT so switching to a static task clears
+        # a previously stored preference instead of leaving it behind.
+        candidate["model_routing"] = {}
     return candidate
 
 
@@ -473,6 +638,41 @@ def draft_from_task(task: Any, *, step: str = STEP_SCHEDULE) -> TaskDraft:
     if key is None:
         raise TaskWizardError("this task's action cannot be edited here")
     definition = ACTION_DEFINITIONS[key]
+    # A chain this editor cannot FAITHFULLY reproduce is refused instead of
+    # being silently reduced to its first action (which would delete a real
+    # part of the owner's definition on save).
+    post_send = POST_SEND_KEEP
+    delete_after_minutes = 0
+    if len(actions) > 2:
+        raise TaskWizardError("this task's action chain cannot be edited here")
+    if len(actions) == 2:
+        follow = actions[1] if isinstance(actions[1], dict) else {}
+        follow_args = follow.get("arguments") if isinstance(follow.get("arguments"), dict) else {}
+        seconds = follow.get("not_before_seconds")
+        expected_message = {"$ref": {"action": 1, "field": "message_id"}}
+        expected_chat = {"$ref": {"action": 1, "field": "chat_id"}}
+        if (
+            key != "message"
+            or follow.get("name") != DELETE_MESSAGE_ACTION
+            or follow_args.get("message_id") != expected_message
+            or (
+                follow_args.get("chat_id") is not None
+                and follow_args.get("chat_id") != expected_chat
+            )
+            or isinstance(seconds, bool)
+            or not isinstance(seconds, int)
+        ):
+            raise TaskWizardError("this task's action chain cannot be edited here")
+        if seconds == INSTANT_DELETE_SECONDS:
+            post_send = POST_SEND_INSTANT
+        elif (
+            seconds % 60 == 0
+            and 1 <= seconds // 60 <= MAX_DELETE_AFTER_MINUTES
+        ):
+            post_send = POST_SEND_DELAY
+            delete_after_minutes = seconds // 60
+        else:
+            raise TaskWizardError("this task's delete delay cannot be edited here")
     arguments = first.get("arguments") if isinstance(first.get("arguments"), dict) else {}
     instruction = getattr(task, "ai_instruction", None)
     if isinstance(instruction, str) and instruction.strip():
@@ -525,6 +725,20 @@ def draft_from_task(task: Any, *, step: str = STEP_SCHEDULE) -> TaskDraft:
         once_at = str(schedule.get("at") or "")
     from backend.helper.font_style import DEFAULT_FONT_KEY, normalize_font_key
 
+    stored_routing: dict[str, Any] = {}
+    raw_routing = getattr(task, "model_routing", None)
+    if raw_routing:
+        try:
+            # Reopening an existing task shows the STORED route even while the
+            # catalog is degraded; the save path re-proves the catalog pair.
+            stored_routing = task_model_routing.normalize_routing(
+                raw_routing, require_catalog=False
+            )
+        except task_model_routing.TaskModelRoutingError as exc:
+            raise TaskWizardError(
+                f"this task's stored model routing is invalid: {exc}"
+            ) from exc
+
     return TaskDraft(
         action=key,
         step=step,
@@ -532,6 +746,8 @@ def draft_from_task(task: Any, *, step: str = STEP_SCHEDULE) -> TaskDraft:
         label=str(getattr(task, "label", "") or ""),
         text=str(arguments.get("text") or ""),
         font=normalize_font_key(arguments.get("font")) if arguments.get("font") else DEFAULT_FONT_KEY,
+        post_send=post_send,
+        delete_after_minutes=delete_after_minutes,
         source=source,
         language=language,
         max_length=max_length,
@@ -542,6 +758,17 @@ def draft_from_task(task: Any, *, step: str = STEP_SCHEDULE) -> TaskDraft:
         weekday=weekday,
         once_at=once_at,
         timezone=str(getattr(task, "timezone", "") or "UTC"),
+        model_mode=stored_routing.get("mode", task_model_routing.ROUTING_AUTO),
+        model_provider=stored_routing.get("provider", ""),
+        model_name=stored_routing.get("model", ""),
+        fallback_enabled=bool(stored_routing.get("fallback")),
+        fallback_scope=stored_routing.get(
+            "fallback_scope", task_model_routing.FALLBACK_SCOPE_SAME_PROVIDER
+        ),
+        fallback_entries=tuple(
+            (item["provider"], item["model"])
+            for item in stored_routing.get("fallbacks") or []
+        ),
         editing_task_id=int(getattr(task, "id", 0) or 0),
         editing_version=int(getattr(task, "version", 1) or 1),
     )
@@ -613,11 +840,29 @@ def review_lines(
         ))
         if policy.source:
             lines.append(("Show source", "Yes" if policy.show_source else "No"))
+        lines.append(("Model", routing_label(draft)))
+        routing = draft_routing(draft)
+        if routing:
+            lines.append((
+                "Fallback",
+                "On" if routing["fallback"] else "Off",
+            ))
     else:
         lines.append(("Content", f'Static text: "{candidate["actions"][0]["arguments"]["text"]}"'))
         font = candidate["actions"][0]["arguments"].get("font")
         if font:
             lines.append(("Font", f"{font_label(font)} · {font_preview(font)}"))
+        sent_actions = candidate["actions"]
+        if len(sent_actions) > 1:
+            seconds = int(sent_actions[1].get("not_before_seconds") or 0)
+            after_send = (
+                f"Delete after {INSTANT_DELETE_SECONDS} seconds"
+                if seconds == INSTANT_DELETE_SECONDS
+                else f"Delete after {seconds // 60} minutes"
+            )
+        else:
+            after_send = POST_SEND_LABELS[POST_SEND_KEEP]
+        lines.append(("After send", after_send))
     lines.append(("Schedule", schedule_summary(candidate["schedule_type"], candidate["schedule"])))
     lines.append(("Timezone", candidate["timezone"]))
     lines.append(("First run", first_run_summary(candidate["schedule_type"], candidate["schedule"])))

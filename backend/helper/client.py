@@ -19,6 +19,7 @@ from telethon.network.connection.tcpfull import ConnectionTcpFull
 from telethon.sessions import StringSession
 
 from backend.observability import egress_attribution as egress
+from backend.runtime import telethon_traffic
 from backend.runtime.tracer import trace, trace_exception
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,7 @@ async def build_helper(bot_token: str) -> TelegramClient | None:
             ConnectionTcpFull, egress.TELEGRAM_HELPER_TRANSPORT
         ),
     )
+    telethon_traffic.instrument_client(telethon_traffic.ROLE_HELPER, client)
 
     try:
         await asyncio.wait_for(client.connect(), timeout=_CONNECT_TIMEOUT)

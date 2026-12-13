@@ -33,17 +33,32 @@ FALLBACK_RESOURCE_NOTE = (
 )
 
 
+# Truthful counterpart for a PROVIDER RESTRICTION: the project itself is
+# reachable but refuses every request while its egress quota is exceeded, so
+# the surface must neither claim a local error nor a generic outage.
+FALLBACK_RESTRICTED_NOTE = (
+    f"{_sym.STATE_WARNING} Memory fallback — Supabase restricted this project's "
+    "egress quota, so it refused the durable request (tasks may be missing, "
+    "and anything created now is not durable)."
+)
+
+
 def fallback_note(reason: str) -> str:
     """The truthful degraded-store note for a repository fallback reason.
 
-    Only a real durable-store failure may claim "Supabase unavailable"; any
-    other recorded reason (a local OS resource error) keeps the same
+    Only a real durable-store failure may claim "Supabase unavailable"; a
+    local OS resource error and a provider quota restriction keep the same
     non-durable warning without the false attribution.
     """
-    from backend.ai.database.task_repository import FALLBACK_REASON_LOCAL_RESOURCE
+    from backend.ai.database.task_repository import (
+        FALLBACK_REASON_LOCAL_RESOURCE,
+        FALLBACK_REASON_RESTRICTED,
+    )
 
     if reason == FALLBACK_REASON_LOCAL_RESOURCE:
         return FALLBACK_RESOURCE_NOTE
+    if reason == FALLBACK_REASON_RESTRICTED:
+        return FALLBACK_RESTRICTED_NOTE
     return FALLBACK_NOTE
 
 _STATUS_LABELS = {

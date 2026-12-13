@@ -342,11 +342,21 @@ async def ensure_loaded_async() -> None:
 
     A failed read leaves ``_loaded`` False (the feature fails closed) and is
     retried no more often than ``_LOAD_RETRY_SECONDS``.
+
+    A confirmed provider restriction is not a transient failure: the read
+    cannot succeed until the restriction's own recovery probe clears it, and
+    the three capture handlers re-enter here on every incoming update. Retrying
+    on this timer while restricted therefore produced work and logs that could
+    never change the outcome, so it is skipped until the window closes.
     """
     global _loaded, _load_task, _load_task_loop, _load_retry_at
     owner = _owner_id
     loop = _running_loop()
     if _loaded and _state:
+        return
+    from backend.db import client as db_client
+
+    if db_client.store_reads_blocked():
         return
     if time.monotonic() < _load_retry_at:
         return
@@ -961,8 +971,12 @@ async def _save_rows(rows: list[dict[str, Any]]) -> bool:
     from backend.db import client as db_client
 
     bounded = rows[:MAX_ARCHIVE_ROWS]
+    # ``_rows`` is the last durable set and is refreshed under the caller's
+    # lock before every mutation. Passing it lets the store write only the
+    # rows that actually changed, instead of re-upserting the whole archive.
+    previous = [dict(r) for r in _rows]
     if await db_client.aed_store_mode() == "dedicated":
-        ok = await db_client.aed_save_entries(_owner_id, bounded)
+        ok = await db_client.aed_save_entries(_owner_id, bounded, previous=previous)
     else:
         ok = await db_client.aed_save_archive(list(_SHARD_KEYS), _split_shards(bounded))
     if ok:

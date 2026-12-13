@@ -129,9 +129,7 @@ def next_occurrence(schedule: Schedule, reference: datetime, previous: datetime 
         value = schedule.occurrence(); return value if value >= ref else value
     if isinstance(schedule, IntervalSchedule):
         if previous is None: raise ScheduleError("interval requires previous scheduled occurrence")
-        anchor = _utc(previous)
-        while anchor <= ref: anchor += schedule.interval
-        return anchor
+        return advance_interval(previous, schedule.interval, ref)
     zone = _tz(schedule.timezone); local_ref = ref.astimezone(zone)
     target_day = local_ref.date()
     if isinstance(schedule, WeeklySchedule):
@@ -143,13 +141,25 @@ def next_occurrence(schedule: Schedule, reference: datetime, previous: datetime 
     return candidate.astimezone(timezone.utc)
 
 
-def advance_interval(previous: datetime, interval: timedelta, reference: datetime, max_steps: int = 1000) -> datetime:
+def advance_interval(previous: datetime, interval: timedelta, reference: datetime, max_steps: int | None = None) -> datetime:
+    """Return the first interval boundary strictly after ``reference``.
+
+    The step count is computed directly instead of walking the interval. A
+    long-overdue task therefore advances in constant time and cannot turn the
+    scheduler into a one-second retry loop. ``max_steps`` remains available
+    for callers that explicitly need a bound; the scheduler does not impose
+    one, because a valid positive interval always has a finite next boundary.
+    """
     if interval <= timedelta(0): raise ScheduleError("interval must be positive")
     candidate = _utc(previous); ref = _utc(reference)
-    for _ in range(max_steps):
-        if candidate > ref: return candidate
-        candidate += interval
-    raise ScheduleError("interval advancement exceeded bound")
+    if candidate > ref: return candidate
+    steps = (ref - candidate) // interval + 1
+    if max_steps is not None and steps > max_steps:
+        raise ScheduleError("interval advancement exceeded bound")
+    try:
+        return candidate + interval * steps
+    except OverflowError as exc:
+        raise ScheduleError("interval advancement overflowed") from exc
 
 
 def recurring_due(schedule: Schedule, scheduled_for: datetime, reference: datetime) -> bool:

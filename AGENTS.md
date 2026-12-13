@@ -520,6 +520,14 @@ error.
   `S####` format.
 - Heavy Supabase calls run via `asyncio.to_thread` with a bounded timeout so
   they cannot block the event loop.
+- A confirmed provider restriction (`exceed_egress_quota`) is handled by ONE
+  process-wide breaker (`backend/db/restriction.py`) at the shared PostgREST
+  transport and at `run_sync_db`: requests fail fast with `SupabaseRestricted`
+  inside a bounded window (60 s, doubling to a 900 s cap) with exactly ONE
+  recovery probe when it expires. A verified response clears it; a straggler
+  success never does. Repositories keep their existing fallback, and
+  `FALLBACK_REASON_RESTRICTED` keeps a quota refusal distinct from an outage in
+  the task surfaces.
 
 ---
 
@@ -540,6 +548,19 @@ error.
   required before the factory registers it), and `you` (web-search
   capability, never a chat engine). Provider selection and fallback live
   in `backend/ai/providers/`.
+- **Per-model fallback evidence**: capability flags are provider-wide, but a
+  discovery-fed pool is per model. `ProviderManager` therefore remembers two
+  pieces of per-pair evidence, both bounded and both about ONE model: a model
+  that rejected tool/function calling leaves only tool-requiring pools for 1 h
+  (plain chat keeps it), and a model whose id is missing/retired (404, or a
+  400/422 whose own message names it) is unavailable for 1 h. When a 429 proves
+  the REQUEST itself is above the provider's own token-per-minute limit
+  (`Requested > Limit`), that pair is marked and the remaining models of the
+  SAME provider are skipped for that one `chat()` call only — never a
+  provider-wide cooldown, so a later request still reaches its other models. An
+  HTTP 413 (context window) marks only the pair and keeps siblings eligible: a
+  token budget and a context window are separate categories. Retry, cooldown,
+  quarantine and fallback order stay owned by `ProviderManager`.
 - **Web search capability**: the `you` provider (You.com Search API,
   env `YDC_API_KEY`) is a retrieval capability, not a chat LLM — it is
   never selected as a reasoning engine and serves results only through
@@ -616,7 +637,17 @@ error.
   waiting action left `pending` and no attempt consumed; the single scheduler
   claims it when due and the chain resumes at that action. A restart leaves a
   parked wait untouched (it is excluded from recovery), and a running
-  occurrence keeps its `restart_side_effect_uncertain` contract.
+  occurrence keeps its `restart_side_effect_uncertain` contract. The SAME
+  action may instead carry `not_before_seconds` (1–86400) for a RELATIVE wait:
+  the absolute instant is resolved once when the chain reaches it — after the
+  preceding action completed, never from the occurrence's start time — and
+  stored on that action's run record (`wait_until`), so a restart serves the
+  remainder of the SAME wait instead of starting a new one. **Uncertain side effects**: a
+  `send_message` or `ask_owner` action is non-idempotent; a Telegram
+  timeout, an interrupted `running` action, or a lost progress write for such
+  an action is recorded `uncertain` and the occurrence fails as
+  `action_side_effect_uncertain` — it is NEVER retried, so a message cannot be
+  delivered twice. A proven refusal keeps the ordinary terminal-failure path.
   **Bounded conditional branching**: at most ONE action of a chain may be a
   condition — `{"condition": {"source": {"action": <earlier action>,
   "field": <a field that action's tool declares chainable>}, "operator":

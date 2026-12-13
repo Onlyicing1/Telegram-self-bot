@@ -64,6 +64,12 @@ class TaskScheduler:
         self._stop = asyncio.Event()
         self._recovery_lock = asyncio.Lock()
         self._preparations: dict[str, asyncio.Task] = {}
+        # The boundary this wake proved to be in the future. It is consumed by
+        # the sleep that follows the same wake, never by a later one.
+        self._wake_hint: datetime | None = None
+        # True when ``_wake_hint`` is this wake's own reading — including a
+        # proven ``None`` (no active task), which the sleep must not re-read.
+        self._wake_hint_known = False
 
     @property
     def running(self) -> bool:
@@ -407,7 +413,7 @@ class TaskScheduler:
                 logger.warning("Task %s was not scheduled: %s", task.id, exc)
                 return 0, False
 
-    async def _run_due_sweeps(self, reference: datetime) -> int:
+    async def _run_due_sweeps(self, reference: datetime) -> tuple[int, bool]:
         """Serve EVERY due task in this wake, bounded but not serialized.
 
         Each sweep takes up to ``MAX_TASKS_PER_WAKE`` due tasks and runs them
@@ -417,8 +423,12 @@ class TaskScheduler:
         Sweeps repeat until no task is due or nothing advanced (a stale
         version), bounded by ``MAX_SWEEPS_PER_WAKE``: more due tasks than one
         batch no longer have to wait for the next wake (starvation).
+
+        Returns ``(processed, progressed)``; ``progressed`` is False only when
+        no boundary moved, so the wake's earlier hint still stands.
         """
         processed = 0
+        progressed_any = False
         for _sweep in range(MAX_SWEEPS_PER_WAKE):
             due = await self.repository.list_due_tasks(self.owner_id, reference, MAX_TASKS_PER_WAKE)
             logger.debug(
@@ -444,14 +454,56 @@ class TaskScheduler:
             for counted, advanced in outcomes:
                 processed += counted
                 progressed = progressed or advanced
+            progressed_any = progressed_any or progressed
             if not progressed:
                 break
-        return processed
+        return processed, progressed_any
+
+    async def _next_hint(self) -> datetime | None:
+        """The repository's advisory next boundary; ``None`` when unknown."""
+        try:
+            return await self.repository.next_run_hint(self.owner_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None
 
     async def run_once(self, now: datetime | None = None) -> int:
         reference = now or datetime.now(timezone.utc)
+        # A hint belongs to the wake that read it; never let an earlier one
+        # survive into this wake's sleep.
+        self._wake_hint = None
+        self._wake_hint_known = False
         processed = await self._run_due_retries(reference)
-        processed += await self._run_due_sweeps(reference)
+        hint = await self._next_hint()
+        try:
+            boundary_ahead = hint is not None and hint > reference
+        except TypeError:
+            boundary_ahead = False
+        if boundary_ahead:
+            # No task boundary has arrived, so the due-task query cannot match
+            # a row. The hint was read at this wake, so the following sleep is
+            # unchanged — it just no longer costs a second read.
+            self._wake_hint = hint
+            self._wake_hint_known = True
+            return processed
+        due_processed, progressed = await self._run_due_sweeps(reference)
+        processed += due_processed
+        # Only an advanced boundary makes the pre-sweep hint stale. When the
+        # sweep advanced nothing (no due row, a stale version, or a schedule
+        # the loop cannot advance) the nearest boundary cannot have moved
+        # closer than the hint already says, and the sleep is bounded by the
+        # poll interval anyway — so the sleep reuses this reading instead of
+        # asking the same question twice in one wake.
+        if progressed:
+            # The sweep moved the boundary this hint described, so the sleep
+            # must read the new nearest one. This is the only path that pays a
+            # second hint read, and it pays it because the value changed.
+            self._wake_hint = None
+            self._wake_hint_known = False
+        else:
+            self._wake_hint = hint
+            self._wake_hint_known = True
         return processed
 
     async def _sleep_seconds(self) -> float:
@@ -462,17 +514,20 @@ class TaskScheduler:
         loop sleep longer than ``WAKE_INTERVAL_SECONDS`` nor starve due
         retries.
         """
-        try:
-            hint = await self.repository.next_run_hint(self.owner_id)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            hint = None
+        hint, self._wake_hint = self._wake_hint, None
+        known, self._wake_hint_known = self._wake_hint_known, False
+        if not known:
+            hint = await self._next_hint()
         if hint is None:
             return WAKE_INTERVAL_SECONDS
         try:
             delta = (hint - datetime.now(timezone.utc)).total_seconds()
         except TypeError:
+            return WAKE_INTERVAL_SECONDS
+        if delta <= 0:
+            # A due task that could not advance must not turn the loop into a
+            # one-second poll. The next wake still re-reads it; invalid state
+            # is retried at the normal poll ceiling, not continuously.
             return WAKE_INTERVAL_SECONDS
         return max(MIN_WAKE_SECONDS, min(WAKE_INTERVAL_SECONDS, delta))
 

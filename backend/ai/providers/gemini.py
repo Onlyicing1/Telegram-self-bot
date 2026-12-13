@@ -42,14 +42,21 @@ def _gemini_diagnostics(model: str) -> dict[str, str]:
     }
 
 
-def _retry_after_seconds(headers: Any, default: int = 5) -> int:
+def _retry_after_seconds(headers: Any) -> int | None:
+    """Gemini's advertised Retry-After, or ``None`` when it did not send one.
+
+    A missing header is NOT a short retry window. Retries belong to the
+    ProviderManager, and resending the identical quota-limited request after a
+    guessed delay spends the same exhausted quota again. ``None`` lets the
+    manager keep its own cooldown and fail over to another candidate.
+    """
     try:
         raw = str(headers.get("retry-after") or "").strip()
     except Exception:
-        return default
+        return None
     if raw.isdigit():
         return max(0, min(int(raw), 3600))
-    return default
+    return None
 
 
 def _error_fields(resp: Any) -> tuple[str, str, str, list[str]]:
@@ -315,24 +322,28 @@ class GeminiProvider(BaseProvider):
                 code, provider_status, message, reasons = _error_fields(resp)
                 retry_after = _retry_after_seconds(resp.headers)
                 logger.warning(
-                    "Gemini rate limited (retry_after=%ds code=%s status=%s)",
-                    retry_after, code or "-", provider_status or "-",
+                    "Gemini rate limited (retry_after=%s code=%s status=%s)",
+                    "none" if retry_after is None else f"{retry_after}s",
+                    code or "-", provider_status or "-",
                 )
+                rate_limit_metadata: dict[str, Any] = {
+                    **_gemini_diagnostics(model),
+                    "http_status": 429,
+                    "provider_error_code": code,
+                    "provider_error_type": provider_status,
+                    "provider_error_message": message,
+                    "provider_error_reasons": reasons,
+                    "failure_type": "rate_limited",
+                    "failure_origin": "rate_limit",
+                }
+                if retry_after is not None:
+                    # Only a value Gemini actually sent — never a guessed window.
+                    rate_limit_metadata["retry_after"] = retry_after
                 return ProviderResponse(
                     text=f"Rate limited. {message}".strip(),
                     provider_name=self.name,
                     success=False,
-                    metadata={
-                        **_gemini_diagnostics(model),
-                        "http_status": 429,
-                        "retry_after": retry_after,
-                        "provider_error_code": code,
-                        "provider_error_type": provider_status,
-                        "provider_error_message": message,
-                        "provider_error_reasons": reasons,
-                        "failure_type": "rate_limited",
-                        "failure_origin": "rate_limit",
-                    },
+                    metadata=rate_limit_metadata,
                 )
 
             if resp.status_code >= 400:

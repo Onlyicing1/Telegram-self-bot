@@ -276,7 +276,9 @@ async def test_scheduler_executes_scheduled_message_and_persists_success():
 
 
 @pytest.mark.asyncio
-async def test_send_failure_reaches_retry_boundary_then_terminal_failure():
+async def test_a_send_timeout_is_uncertain_and_never_retried():
+    """A timed-out send may have been delivered: repeating it could duplicate
+    the message, so the occurrence stops as explicitly uncertain."""
     from backend.ai.task_execution import TaskExecutionCoordinator
     from backend.ai.tools.executor import ToolExecutor
     from backend.ai.tools.registry import ToolRegistry
@@ -301,32 +303,61 @@ async def test_send_failure_reaches_retry_boundary_then_terminal_failure():
     executor = ToolExecutor(registry, ctx)
     coordinator = TaskExecutionCoordinator(repo, executor, OWNER, ctx)
 
-    # occurrence 1: claimed -> running -> retry_pending (attempt 2)
-    occ = await repo.create_occurrence(OWNER, {
+    await repo.create_occurrence(OWNER, {
         "task_id": task.id, "occurrence_key": "k1", "definition_version": task.version,
         "action_snapshot": [{"name": "send_message", "arguments": {"text": TEXT}}],
         "scheduled_for": datetime.now(timezone.utc),
     })
     claimed = await repo.claim_occurrence(OWNER, task.id, "k1")
     result = await coordinator.execute(claimed)
-    assert result.status == "retry_pending"
+
+    assert result.status == "failed"
+    assert result.error == "action_side_effect_uncertain"
+    assert telegram.send_message.await_count == 1
     occ1 = await repo.get_occurrence(OWNER, task.id, "k1")
-    assert occ1.status == "retry_pending"
-    assert occ1.attempt == 2
+    assert occ1.status == "failed"
+    assert occ1.attempt == 1
+    assert occ1.error_metadata["error_class"] == "action_side_effect_uncertain"
+    assert occ1.error_metadata["actions"][0]["status"] == "uncertain"
+    # A terminal occurrence cannot be claimed again: no second send exists.
+    assert await repo.claim_occurrence(OWNER, task.id, "k1") is None
 
-    # occurrence 2 (retry): still failing -> retry_pending (attempt 3)
-    claimed2 = await repo.claim_occurrence(OWNER, task.id, "k1")
-    result2 = await coordinator.execute(claimed2)
-    assert result2.status == "retry_pending"
-    assert (await repo.get_occurrence(OWNER, task.id, "k1")).attempt == 3
 
-    # occurrence 3: MAX_ATTEMPTS reached -> terminal failed, no fourth attempt
-    claimed3 = await repo.claim_occurrence(OWNER, task.id, "k1")
-    result3 = await coordinator.execute(claimed3)
-    assert result3.status == "failed"
-    final = await repo.get_occurrence(OWNER, task.id, "k1")
-    assert final.status == "failed"
-    assert final.attempt == 3
+@pytest.mark.asyncio
+async def test_a_proven_send_failure_still_uses_the_terminal_failure_path():
+    from backend.ai.task_execution import TaskExecutionCoordinator
+    from backend.ai.tools.executor import ToolExecutor
+    from backend.ai.tools.registry import ToolRegistry
+    from backend.ai.tools.message import SendMessageTool
+
+    repo = InMemoryTaskRepository()
+    task = await repo.create_task(OWNER, {
+        "label": "Write Hello",
+        "schedule_type": "once",
+        "schedule": {"at": "2026-01-01T12:00:00", "timezone": "UTC"},
+        "timezone": "UTC",
+        "actions": [{"name": "send_message", "arguments": {"text": TEXT}}],
+        "notification_destination": {},
+    })
+    telegram = _fake_telegram(send_side_effect=RuntimeError("flood wait"))
+    ctx = ToolContext(telegram=telegram, owner_id=OWNER, tz_str="UTC")
+    registry = ToolRegistry()
+    registry.register(SendMessageTool(ctx))
+    coordinator = TaskExecutionCoordinator(
+        repo, ToolExecutor(registry, ctx), OWNER, ctx,
+    )
+    await repo.create_occurrence(OWNER, {
+        "task_id": task.id, "occurrence_key": "k1", "definition_version": task.version,
+        "action_snapshot": [{"name": "send_message", "arguments": {"text": TEXT}}],
+        "scheduled_for": datetime.now(timezone.utc),
+    })
+    claimed = await repo.claim_occurrence(OWNER, task.id, "k1")
+
+    result = await coordinator.execute(claimed)
+
+    assert result.status == "failed"
+    assert result.error != "action_side_effect_uncertain"
+    assert telegram.send_message.await_count == 1
 
 
 # ── Ordinary AI behavior is NOT diverted into the task system ──

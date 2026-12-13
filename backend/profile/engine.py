@@ -133,6 +133,13 @@ class ProfileEngine:
         engine remains active."""
         trace(f"{self.name.upper()}_CRON_STOP_REQUESTED")
         profile_scheduler.set_engine_active(self.name, False)
+        if self._registered:
+            # A stopped engine keeps no registration: otherwise the shared loop
+            # still calls its updater (and reads its state) every minute while
+            # another engine keeps the loop alive. ``start_cron`` registers
+            # again on restart.
+            profile_scheduler.unregister_updater(self.name)
+            self._registered = False
         await profile_scheduler.stop_if_idle()
         record_event(self.name, "stop_cron", 0, "SUCCESS")
 

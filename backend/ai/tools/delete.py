@@ -570,6 +570,13 @@ class DeleteMessageByIdTool(Tool):
                 "type": "integer",
                 "description": "The concrete message ID to delete (from context, not invented).",
             },
+            "chat_id": {
+                "type": "integer",
+                "description": (
+                    "Optional provenance check: must equal the trusted chat of "
+                    "this run. It never redirects the deletion to another chat."
+                ),
+            },
         }
 
     @property
@@ -594,6 +601,16 @@ class DeleteMessageByIdTool(Tool):
         chat_id = context.extra.get("chat_id") if context.extra else None
         if chat_id is None:
             return ToolResult(success=False, message="No chat context for deletion.")
+        declared_chat = coerce_int(arguments.get("chat_id"))
+        if declared_chat is not None and declared_chat != chat_id:
+            return ToolResult(
+                success=False,
+                message=(
+                    "The message chat does not match this task's trusted chat, "
+                    "so nothing was deleted."
+                ),
+                data={"message_id": message_id, "count": 0},
+            )
 
         client = None
         if context.telegram is not None:

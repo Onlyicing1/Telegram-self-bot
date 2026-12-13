@@ -367,14 +367,19 @@ async def test_restart_does_not_reset_the_persisted_monthly_floor(
 
 
 def test_utc_month_rollover_ignores_the_previous_month_floor(policy_store):
+    # The rollover instant is fixed, so the stored periods must be the month
+    # BEFORE it. Deriving them from ``datetime.now`` made this test pass in
+    # every month except December, where "now" is the same month as the
+    # asserted rollover and no rollover actually happened.
+    rolled_at = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+    previous_day = (rolled_at - timedelta(days=1)).strftime("%Y-%m-%d")
+    previous_month = (rolled_at - timedelta(days=1)).strftime("%Y-%m")
     policy_store["state"] = bw._build_state(
-        DAY, 100, MONTH, 100,
-        policy_floor={"period": MONTH, "bytes": 3_600_000_000},
+        previous_day, 100, previous_month, 100,
+        policy_floor={"period": previous_month, "bytes": 3_600_000_000},
     )
 
-    rolled = bw._current_governor_monthly(
-        datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
-    )
+    rolled = bw._current_governor_monthly(rolled_at)
 
     assert rolled["monthly_used_bytes"] == 0
     assert rolled["policy_floor_bytes"] is None

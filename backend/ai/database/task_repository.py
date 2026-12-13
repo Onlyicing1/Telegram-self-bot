@@ -115,6 +115,10 @@ _ALLOWED_OCCURRENCE_TRANSITIONS = {
 # through the shared in-memory fallback.
 FALLBACK_REASON_UNAVAILABLE = "unavailable"
 FALLBACK_REASON_LOCAL_RESOURCE = "local_resource"
+# The provider refused the WHOLE project (egress quota exhausted). No request
+# can succeed until the owner's plan changes, so the shared breaker suppresses
+# them and the degraded reason says so instead of claiming a store outage.
+FALLBACK_REASON_RESTRICTED = "restricted"
 # errnos that mean THIS process/host could not acquire a resource (a blocking
 # ``connect()`` auto-binding an ephemeral port, an exhausted fd table, an
 # exhausted memory/route cache). They are transient local conditions and say
@@ -204,8 +208,12 @@ _LOCAL_RESOURCE_COOLDOWN_SECONDS = 5.0
 # write-through, and an in-flight empty read is discarded when a mutation
 # intervened. Only durable empty reads are cached — a fallback/memory answer
 # never is, and the cache is not consulted while the store is degraded or in
-# the local-resource cooldown.
-_EVENT_EMPTY_CACHE_TTL_SECONDS = 30.0
+# the local-resource cooldown. The window can be longer than the poll-scale
+# TTLs because correctness does not rest on it: the process-wide
+# RepositoryManager holds ONE repository, so every write that can make an
+# event task active or inactive passes through ``_invalidate_event_tasks``
+# before any reader can observe a stale empty answer.
+_EVENT_EMPTY_CACHE_TTL_SECONDS = 300.0
 _EVENT_EMPTY_CACHE_MAX_OWNERS = 32
 
 
@@ -225,13 +233,16 @@ def _classify_degradation(exc) -> str:
     A cooldown-skipped call carries its classification on the exception, so a
     skipped operation is never reported as a Supabase outage.
     """
-    if getattr(exc, "reason", None) == FALLBACK_REASON_LOCAL_RESOURCE:
+    reason = getattr(exc, "reason", None)
+    if reason in (FALLBACK_REASON_LOCAL_RESOURCE, FALLBACK_REASON_RESTRICTED):
+        return reason
+    if _is_local_resource_failure(exc):
         return FALLBACK_REASON_LOCAL_RESOURCE
-    return (
-        FALLBACK_REASON_LOCAL_RESOURCE
-        if _is_local_resource_failure(exc)
-        else FALLBACK_REASON_UNAVAILABLE
-    )
+    from backend.db import restriction
+
+    if restriction.is_restriction(exc):
+        return FALLBACK_REASON_RESTRICTED
+    return FALLBACK_REASON_UNAVAILABLE
 
 
 # Bound on the exception-chain description logged once per episode. Six links
@@ -332,6 +343,50 @@ def _is_local_resource_failure(exc) -> bool:
 
 
 def _now(): return datetime.now(timezone.utc)
+
+
+class TaskRepositoryMappingError(ValueError):
+    """A durable row was returned but could NOT be mapped/validated.
+
+    This is a data/contract failure, never a transport failure: it must not
+    enter the in-memory fallback path (which would misreport a Supabase outage
+    and replace a successful query answer with an empty local one).
+    """
+
+    reason = "row_mapping_failed"
+
+
+def _map_record(row, mapper, operation: str):
+    """Map ONE durable row, classifying validation failures distinctly."""
+    if not row:
+        return None
+    try:
+        return mapper(row[0] if isinstance(row, list) else row)
+    except asyncio.CancelledError:
+        raise
+    except (ValueError, TypeError, KeyError) as exc:
+        raise TaskRepositoryMappingError(
+            f"durable {operation} row could not be mapped: {type(exc).__name__}"
+        ) from exc
+
+
+def _map_rows(rows, mapper, operation: str) -> list:
+    """Map a durable result set, classifying validation failures distinctly."""
+    mapped = []
+    for row in rows or []:
+        record = _map_record(row, mapper, operation)
+        if record is not None:
+            mapped.append(record)
+    return mapped
+
+
+def _missing_model_routing_column(exc) -> bool:
+    """True when the datastore itself says ai_tasks has no model_routing.
+
+    Used only to report a MISSING MIGRATION honestly (never to silently drop
+    the value): a task that names a model must not be stored without it.
+    """
+    return (_missing_column(exc) or "").strip().lower() == "model_routing"
 def _copy(value): return copy.deepcopy(value)
 def _json_bytes(value): return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
 def is_todo_schedule_type(value) -> bool:
@@ -367,6 +422,15 @@ def _validate_task_input(data):
     if not isinstance(data.get("schedule"), dict): raise ValueError("schedule must be an object")
     if not isinstance(data.get("notification_destination"), dict): raise ValueError("notification destination must be an object")
     if data.get("ai_instruction") is not None: validate_ai_instruction(data["ai_instruction"])
+    raw_routing = data.get("model_routing")
+    if raw_routing not in (None, {}):
+        from backend.ai.task_model_routing import TaskModelRoutingError, normalize_routing
+        # STRUCTURE only: this validates BOTH a new definition (whose creation
+        # path already proved the catalog pair) and a stored/updated row. A
+        # stored live-only model must remain valid while the discovery cache is
+        # empty, stale or curated.
+        try: data["model_routing"] = normalize_routing(raw_routing, require_catalog=False)
+        except TaskModelRoutingError as exc: raise ValueError(str(exc)) from exc
     _validate_json_payload(data.get("actions"), array=True, allow_empty_array=todo)
     if _json_bytes(data["schedule"]) > 16384 or _json_bytes(data["notification_destination"]) > 4096: raise ValueError("task JSON payload exceeds its bounded size")
 def _validate_occurrence_input(data):
@@ -374,6 +438,7 @@ def _validate_occurrence_input(data):
     if not isinstance(data.get("occurrence_key"), str) or not data["occurrence_key"].strip() or len(data["occurrence_key"]) > 256: raise ValueError("occurrence_key must be a bounded nonblank string")
     if not isinstance(data.get("definition_version"), int) or data["definition_version"] < 1: raise ValueError("definition_version must be positive")
     if data.get("status", "claimed") not in OCCURRENCE_STATUSES: raise ValueError("invalid occurrence status")
+    if not isinstance(data.get("model_routing", {}), dict): raise ValueError("model_routing must be an object")
     if not isinstance(data.get("attempt", 1), int) or not 1 <= data.get("attempt", 1) <= MAX_ATTEMPTS: raise ValueError("attempt must be between 1 and 3")
     if data.get("preparation_metadata") is not None:
         _validate_json_payload(data["preparation_metadata"], metadata=True)
@@ -468,11 +533,11 @@ class TaskDeletionResult:
 
 @dataclass
 class TaskRecord:
-    id: int; owner_id: int; label: str; schedule_type: str; schedule: dict[str, Any]; timezone: str; actions: list[dict[str, Any]]; notification_destination: dict[str, Any]; status: str = "active"; version: int = 1; next_run_at: datetime | None = None; created_at: datetime = field(default_factory=_now); updated_at: datetime = field(default_factory=_now); terminal_at: datetime | None = None; ai_instruction: str | None = None
+    id: int; owner_id: int; label: str; schedule_type: str; schedule: dict[str, Any]; timezone: str; actions: list[dict[str, Any]]; notification_destination: dict[str, Any]; status: str = "active"; version: int = 1; next_run_at: datetime | None = None; created_at: datetime = field(default_factory=_now); updated_at: datetime = field(default_factory=_now); terminal_at: datetime | None = None; ai_instruction: str | None = None; model_routing: dict[str, Any] = field(default_factory=dict)
     def as_dict(self): return _copy(self.__dict__)
 @dataclass
 class OccurrenceRecord:
-    id: int; task_id: int; owner_id: int; occurrence_key: str; definition_version: int; action_snapshot: list[dict[str, Any]]; scheduled_for: datetime; attempt: int = 1; status: str = "claimed"; claimed_at: datetime | None = None; started_at: datetime | None = None; finished_at: datetime | None = None; retry_at: datetime | None = None; error_metadata: dict[str, Any] = field(default_factory=dict); result_metadata: dict[str, Any] = field(default_factory=dict); created_at: datetime = field(default_factory=_now); updated_at: datetime = field(default_factory=_now); preparation_metadata: dict[str, Any] = field(default_factory=dict)
+    id: int; task_id: int; owner_id: int; occurrence_key: str; definition_version: int; action_snapshot: list[dict[str, Any]]; scheduled_for: datetime; attempt: int = 1; status: str = "claimed"; claimed_at: datetime | None = None; started_at: datetime | None = None; finished_at: datetime | None = None; retry_at: datetime | None = None; error_metadata: dict[str, Any] = field(default_factory=dict); result_metadata: dict[str, Any] = field(default_factory=dict); created_at: datetime = field(default_factory=_now); updated_at: datetime = field(default_factory=_now); preparation_metadata: dict[str, Any] = field(default_factory=dict); model_routing: dict[str, Any] = field(default_factory=dict)
     def as_dict(self): return _copy(self.__dict__)
 @dataclass
 class TodoStepRecord:
@@ -549,13 +614,14 @@ def _history_schedule_from_row(row):
 def _task_from_row(row):
     value = {**row, "id": int(row["id"]), "owner_id": int(row["owner_id"]), "version": int(row.get("version", 1))}
     value.setdefault("ai_instruction", None)
+    value["model_routing"] = dict(value.get("model_routing") or {})
     for key in ("created_at", "updated_at", "next_run_at", "terminal_at"): value[key] = _parse_dt(value.get(key))
     value["schedule"] = dict(value.get("schedule") or {}); value["actions"] = list(value.get("actions") or []); value["notification_destination"] = dict(value.get("notification_destination") or {}); _validate_task_input(value)
     return TaskRecord(**{key: value[key] for key in TaskRecord.__dataclass_fields__})
 def _occurrence_from_row(row):
     value = {**row, "id": int(row["id"]), "task_id": int(row["task_id"]), "owner_id": int(row["owner_id"]), "definition_version": int(row["definition_version"]), "attempt": int(row.get("attempt", 1)), "status": row.get("status", "claimed")}
     for key in ("scheduled_for", "claimed_at", "started_at", "finished_at", "retry_at", "created_at", "updated_at"): value[key] = _parse_dt(value.get(key))
-    value["action_snapshot"] = list(value.get("action_snapshot") or []); value["error_metadata"] = dict(value.get("error_metadata") or {}); value["result_metadata"] = dict(value.get("result_metadata") or {}); value["preparation_metadata"] = dict(value.get("preparation_metadata") or {}); _validate_occurrence_input(value)
+    value["action_snapshot"] = list(value.get("action_snapshot") or []); value["error_metadata"] = dict(value.get("error_metadata") or {}); value["result_metadata"] = dict(value.get("result_metadata") or {}); value["preparation_metadata"] = dict(value.get("preparation_metadata") or {}); value["model_routing"] = dict(value.get("model_routing") or {}); _validate_occurrence_input(value)
     return OccurrenceRecord(**{key: value[key] for key in OccurrenceRecord.__dataclass_fields__})
 
 def _step_from_row(row):
@@ -651,20 +717,21 @@ class InMemoryTaskRepository(TaskRepository):
         if floor>self._id_floor: self._id_floor=floor
         if self._next_task_id<=self._id_floor: self._next_task_id=self._id_floor+1
     async def create_task(self, owner_id, data):
-        payload={**data,"owner_id":owner_id}; _validate_task_input(payload); r=TaskRecord(self._next_task_id,owner_id,payload["label"].strip(),payload["schedule_type"],_copy(payload["schedule"]),payload["timezone"].strip(),_copy(payload["actions"]),_copy(payload["notification_destination"]),payload.get("status","active"),1,payload.get("next_run_at"),ai_instruction=payload.get("ai_instruction")); self._tasks[r.id]=r; self._next_task_id+=1; return _copy(r)
+        payload={**data,"owner_id":owner_id}; _validate_task_input(payload); r=TaskRecord(self._next_task_id,owner_id,payload["label"].strip(),payload["schedule_type"],_copy(payload["schedule"]),payload["timezone"].strip(),_copy(payload["actions"]),_copy(payload["notification_destination"]),payload.get("status","active"),1,payload.get("next_run_at"),ai_instruction=payload.get("ai_instruction"),model_routing=_copy(payload.get("model_routing") or {})); self._tasks[r.id]=r; self._next_task_id+=1; return _copy(r)
     async def get_task(self, owner_id, task_id):
         r=self._tasks.get(task_id); return _copy(r) if r and r.owner_id==owner_id else None
     async def list_tasks(self, owner_id): return [_copy(r) for r in self._tasks.values() if r.owner_id==owner_id]
     async def list_due_tasks(self, owner_id, now, limit=10):
         ref=_parse_dt(now); return sorted([_copy(r) for r in self._tasks.values() if r.owner_id==owner_id and r.status=="active" and r.next_run_at is not None and r.next_run_at<=ref], key=lambda r:(r.next_run_at,r.id))[:max(0,limit)]
     async def next_run_hint(self, owner_id):
-        """Earliest FUTURE boundary among the owner's active tasks, or None.
+        """Earliest boundary among the owner's active tasks, or None.
 
-        Advisory only (the wake loop bounds its own sleep): it lets the
-        scheduler sleep until the nearest boundary instead of a fixed poll,
-        so a task is neither late nor polled every minute forever.
+        Advisory only (the wake loop bounds its own sleep), but it must never
+        HIDE a due task: a boundary already in the past is returned too, so a
+        scheduler that skips its due-task query on a future hint can never
+        skip over overdue work. This matches the durable query.
         """
-        ref=_now(); upcoming=[r.next_run_at for r in self._tasks.values() if r.owner_id==owner_id and r.status=="active" and r.next_run_at is not None and r.next_run_at>ref]
+        upcoming=[r.next_run_at for r in self._tasks.values() if r.owner_id==owner_id and r.status=="active" and r.next_run_at is not None]
         return min(upcoming) if upcoming else None
     async def discard_unstarted_occurrences(self, owner_id, task_id, reference):
         """Remove the task's FUTURE, never-started occurrences.
@@ -685,7 +752,7 @@ class InMemoryTaskRepository(TaskRepository):
         if not r or r.owner_id!=owner_id or r.version!=expected_version:return None
         if updates.get("status") and not _task_status_transition_allowed(r,updates["status"]):raise ValueError("invalid task status transition")
         merged=r.as_dict();merged.update(updates);merged["owner_id"]=owner_id;_validate_task_input(merged)
-        for k in ("label","schedule_type","schedule","timezone","actions","notification_destination","status","next_run_at","ai_instruction"):setattr(r,k,_copy(merged.get(k,getattr(r,k))))
+        for k in ("label","schedule_type","schedule","timezone","actions","notification_destination","status","next_run_at","ai_instruction","model_routing"):setattr(r,k,_copy(merged.get(k,getattr(r,k))))
         r.version+=1;r.updated_at=_now()
         if r.status in _TERMINAL_TASK_STATUSES and r.terminal_at is None:r.terminal_at=r.updated_at
         return _copy(r)
@@ -878,6 +945,11 @@ class InMemoryTaskRepository(TaskRepository):
             if not task or task.owner_id!=owner_id:raise ValueError("task not found for owner")
         else:
             _matching_task(task, owner_id, payload.get("task_id"))
+        # Creation-time snapshot: the occurrence keeps the task's routing from
+        # this moment on. A retry or resume reuses this row and never
+        # recomputes the route from a possibly edited task.
+        if "model_routing" not in payload:
+            payload["model_routing"]=_copy(getattr(task,"model_routing",{}) or {})
         _validate_occurrence_input(payload);key=(payload["task_id"],payload["occurrence_key"])
         if key in self._occurrences:
             existing=self._occurrences[key]
@@ -886,7 +958,7 @@ class InMemoryTaskRepository(TaskRepository):
                 status=existing.status, attempt=existing.attempt,
             )
             return _copy(existing)
-        r=OccurrenceRecord(self._next_occurrence_id,payload["task_id"],owner_id,payload["occurrence_key"].strip(),payload["definition_version"],_copy(payload["action_snapshot"]),payload["scheduled_for"],payload.get("attempt",1),payload.get("status","claimed"),payload.get("claimed_at"),payload.get("started_at"),payload.get("finished_at"),payload.get("retry_at"),_copy(payload.get("error_metadata",{})),_copy(payload.get("result_metadata",{})),preparation_metadata=_copy(payload.get("preparation_metadata",{})));self._occurrences[key]=r;self._next_occurrence_id+=1
+        r=OccurrenceRecord(self._next_occurrence_id,payload["task_id"],owner_id,payload["occurrence_key"].strip(),payload["definition_version"],_copy(payload["action_snapshot"]),payload["scheduled_for"],payload.get("attempt",1),payload.get("status","claimed"),payload.get("claimed_at"),payload.get("started_at"),payload.get("finished_at"),payload.get("retry_at"),_copy(payload.get("error_metadata",{})),_copy(payload.get("result_metadata",{})),preparation_metadata=_copy(payload.get("preparation_metadata",{})),model_routing=_copy(payload.get("model_routing",{})));self._occurrences[key]=r;self._next_occurrence_id+=1
         occurrence_trace(
             "occurrence_persist_result", outcome="created",
             status=r.status, attempt=r.attempt,
@@ -939,7 +1011,7 @@ class InMemoryTaskRepository(TaskRepository):
         if status not in OCCURRENCE_STATUSES or status not in _ALLOWED_OCCURRENCE_TRANSITIONS[r.status]:raise ValueError("invalid occurrence status transition")
         candidate={**r.as_dict(),**updates,"status":status};_validate_occurrence_input(candidate)
         for k,v in updates.items():
-            if k in {"action_snapshot","occurrence_key","task_id","owner_id","definition_version","scheduled_for"}:raise ValueError("immutable occurrence field")
+            if k in {"action_snapshot","occurrence_key","task_id","owner_id","definition_version","scheduled_for","model_routing"}:raise ValueError("immutable occurrence field")
             setattr(r,k,_copy(v))
         r.status=status;r.updated_at=_now()
         if status in _TERMINAL_OCCURRENCE_STATUSES:r.finished_at=r.finished_at or r.updated_at
@@ -1072,20 +1144,21 @@ class SupabaseTaskRepository(TaskRepository):
         """Enter the degraded state with a TRUTHFUL reason.
 
         Every exception still degrades (resilience is unchanged); only the
-        REASON is classified, so a local resource error never becomes a
+        REASON is classified, so a provider-wide quota restriction is never
+        reported as a store outage and a local resource error never becomes a
         "Supabase unavailable" claim while a real store failure still does.
 
-        A local-resource failure additionally arms the bounded cooldown, and
-        its structured ``TASK_FALLBACK_CLASSIFIED`` diagnostic is emitted ONCE
-        per continuous episode — the per-operation warning at each call site
-        is deduplicated the same way by ``_degrade``.
+        A local-resource failure arms the bounded cooldown. A confirmed
+        project restriction needs neither: the shared breaker already
+        suppresses every request, so it is reported ONCE per episode instead of
+        once per incoming event. The ``TASK_FALLBACK_CLASSIFIED`` diagnostic
+        stays local-resource specific; the per-operation warning at each call
+        site is deduplicated the same way by ``_degrade``.
         """
-        local = _classify_degradation(exc) == FALLBACK_REASON_LOCAL_RESOURCE
+        reason = _classify_degradation(exc)
         self._fallback_active = True
-        self._fallback_reason = (
-            FALLBACK_REASON_LOCAL_RESOURCE if local else FALLBACK_REASON_UNAVAILABLE
-        )
-        if not local:
+        self._fallback_reason = reason
+        if reason == FALLBACK_REASON_UNAVAILABLE:
             # A store-level failure is not a local-resource episode: never let a
             # stale cooldown hide it, and never suppress its reporting.
             self._local_resource_until = 0.0
@@ -1095,6 +1168,12 @@ class SupabaseTaskRepository(TaskRepository):
             # A cooldown-SKIPPED call must not extend the window: otherwise a
             # continuous stream of events would keep pushing the deadline
             # forward and the durable path would never be retried.
+            return
+        if reason == FALLBACK_REASON_RESTRICTED:
+            # A project-wide restriction supersedes the short local-resource
+            # window, and the breaker already suppresses every request.
+            self._local_resource_until = 0.0
+            self._degraded_announced = True
             return
         self._local_resource_until = time.monotonic() + _LOCAL_RESOURCE_COOLDOWN_SECONDS
         if self._degraded_announced:
@@ -1137,13 +1216,14 @@ class SupabaseTaskRepository(TaskRepository):
         """Enter the degraded state and report it — at most once per episode.
 
         ``message`` keeps the call site's own wording and carries exactly one
-        ``%s`` for the exception. A sustained local-resource condition must not
-        emit a fresh warning pair for every caller (every incoming Telegram
-        event), so only the FIRST failure of an episode is logged; a genuine
-        store failure, and the first failure after recovery, are always logged.
+        ``%s`` for the exception. A sustained local-resource or restriction
+        episode must not emit a fresh warning pair for every caller (every
+        incoming Telegram event), so only the FIRST failure of such an episode
+        is logged; a genuine store failure, and the first failure after
+        recovery, are always logged.
         """
-        local = _classify_degradation(exc) == FALLBACK_REASON_LOCAL_RESOURCE
-        announce = (not local) or (not self._degraded_announced)
+        reason = _classify_degradation(exc)
+        announce = (reason == FALLBACK_REASON_UNAVAILABLE) or (not self._degraded_announced)
         if align_ids:
             self._degrade_to_fallback(exc)
         else:
@@ -1276,7 +1356,9 @@ class SupabaseTaskRepository(TaskRepository):
             fn, timeout=timeout or self._timeout, egress_label=label
         )
     def _task_payload(self, owner_id, data):
-        payload={**data,"owner_id":owner_id};_validate_task_input(payload);return {k:_serialize(v) for k,v in payload.items() if k not in {"id","created_at","updated_at","terminal_at","version"}}
+        payload={**data,"owner_id":owner_id};_validate_task_input(payload)
+        if not payload.get("model_routing"): payload.pop("model_routing", None)
+        return {k:_serialize(v) for k,v in payload.items() if k not in {"id","created_at","updated_at","terminal_at","version"}}
     def _occurrence_payload(self, owner_id, data):
         payload={**data,"owner_id":owner_id};_validate_occurrence_input(payload);return {k:_serialize(v) for k,v in payload.items() if k not in {"id","created_at","updated_at"}}
     async def create_task(self, owner_id, data):
@@ -1293,6 +1375,11 @@ class SupabaseTaskRepository(TaskRepository):
             return record
         except (ValueError,TypeError):raise
         except Exception as exc:
+            if _missing_model_routing_column(exc):
+                raise ValueError(
+                    "the ai_tasks.model_routing column is missing; apply "
+                    "supabase/migrations/20261209000000_add_task_model_routing.sql"
+                ) from exc
             await self._observe_durable_ceiling(owner_id)
             self._degrade(
                 f"TASK_PERSIST_FALLBACK repository={type(self).__name__} "
@@ -1316,28 +1403,47 @@ class SupabaseTaskRepository(TaskRepository):
             return record
     async def get_task(self, owner_id, task_id):
         try:
-            result=await self._run(lambda:self._client.table("ai_tasks").select("*").eq("id",task_id).eq("owner_id",owner_id).maybe_single().execute());row=getattr(result,"data",None);self._mark_supabase_ok()
-            if not row:return None
-            record=_task_from_row(row[0] if isinstance(row,list) else row);self._observe_durable_task(record);return record
+            result=await self._run(lambda:self._client.table("ai_tasks").select("*").eq("id",task_id).eq("owner_id",owner_id).maybe_single().execute())
+        except asyncio.CancelledError:raise
         except Exception as exc:
             self._degrade("Supabase task read failed; using fallback: %s",exc)
             return await self._fallback_for(
                 "get_task", lambda: self._fallback.get_task(owner_id,task_id),
                 result_kind="hit_miss",
             )
+        # Transport succeeded. Mapping/validation failures from here are DATA
+        # failures and must never be reported as an outage or swapped for an
+        # empty in-memory answer.
+        self._mark_supabase_ok()
+        record=_map_record(getattr(result,"data",None),_task_from_row,"get_task")
+        if record is not None:self._observe_durable_task(record)
+        return record
     async def list_tasks(self, owner_id):
         try:
-            result=await self._run(lambda:self._client.table("ai_tasks").select("*").eq("owner_id",owner_id).order("updated_at",desc=True).execute());self._mark_supabase_ok()
-            records=[_task_from_row(row) for row in (getattr(result,"data",None) or [])]
-            for record in records:self._observe_durable_task(record)
-            return records
-        except Exception as exc:self._degrade("Supabase task list failed; using fallback: %s",exc);return await self._fallback.list_tasks(owner_id)
+            result=await self._run(lambda:self._client.table("ai_tasks").select("*").eq("owner_id",owner_id).order("updated_at",desc=True).execute())
+        except asyncio.CancelledError:raise
+        except Exception as exc:
+            self._degrade("Supabase task list failed; using fallback: %s",exc)
+            return await self._fallback.list_tasks(owner_id)
+        self._mark_supabase_ok()
+        records=_map_rows(getattr(result,"data",None),_task_from_row,"list_tasks")
+        for record in records:self._observe_durable_task(record)
+        return records
     async def list_due_tasks(self, owner_id, now, limit=10):
         try:
-            result=await self._run(lambda:self._client.table("ai_tasks").select("*").eq("owner_id",owner_id).eq("status","active").lte("next_run_at",_serialize(now)).order("next_run_at").order("id").limit(limit).execute(),label="scheduler_wake");self._mark_supabase_ok();return [_task_from_row(row) for row in (getattr(result,"data",None) or [])]
-        except Exception as exc:self._degrade("Supabase due task query failed; using fallback: %s",exc);return await self._fallback.list_due_tasks(owner_id,now,limit)
+            result=await self._run(lambda:self._client.table("ai_tasks").select("*").eq("owner_id",owner_id).eq("status","active").lte("next_run_at",_serialize(now)).order("next_run_at").order("id").limit(limit).execute(),label="scheduler_wake")
+        except asyncio.CancelledError:raise
+        except Exception as exc:
+            self._degrade("Supabase due task query failed; using fallback: %s",exc)
+            return await self._fallback.list_due_tasks(owner_id,now,limit)
+        self._mark_supabase_ok()
+        return _map_rows(getattr(result,"data",None),_task_from_row,"list_due_tasks")
     async def next_run_hint(self, owner_id):
-        """Earliest future boundary (advisory). Never degrades the store."""
+        """Earliest active boundary (advisory). Never degrades the store.
+
+        A boundary already due is returned too — the hint must never hide a
+        due task.
+        """
         try:
             result=await self._run(lambda:self._client.table("ai_tasks").select("next_run_at").eq("owner_id",owner_id).eq("status","active").order("next_run_at").limit(1).execute(),label="scheduler_wake")
         except asyncio.CancelledError:raise
@@ -1362,19 +1468,24 @@ class SupabaseTaskRepository(TaskRepository):
             return []
         generation=self._event_cache_generation
         try:
-            result=await self._run(lambda:self._client.table("ai_tasks").select("*").eq("owner_id",owner_id).eq("status","active").eq("schedule_type","event").order("id").limit(limit).execute(),label="task_event_query");self._mark_supabase_ok()
-            tasks=[_task_from_row(row) for row in (getattr(result,"data",None) or [])]
-            if tasks:
-                self._event_empty_until.pop(owner_id,None)
-            else:
-                self._remember_empty_event_tasks(owner_id,generation)
-            return tasks
-        except Exception as exc:self._degrade("Supabase event task query failed; using fallback: %s",exc);return await self._fallback.list_event_tasks(owner_id,limit)
+            result=await self._run(lambda:self._client.table("ai_tasks").select("*").eq("owner_id",owner_id).eq("status","active").eq("schedule_type","event").order("id").limit(limit).execute(),label="task_event_query")
+        except asyncio.CancelledError:raise
+        except Exception as exc:
+            self._degrade("Supabase event task query failed; using fallback: %s",exc)
+            return await self._fallback.list_event_tasks(owner_id,limit)
+        self._mark_supabase_ok()
+        tasks=_map_rows(getattr(result,"data",None),_task_from_row,"list_event_tasks")
+        if tasks:
+            self._event_empty_until.pop(owner_id,None)
+        else:
+            self._remember_empty_event_tasks(owner_id,generation)
+        return tasks
     async def update_task(self, owner_id, task_id, expected_version, updates):
         current=await self.get_task(owner_id,task_id)
         if current is None or current.version!=expected_version:return None
         if "status" in updates and not _task_status_transition_allowed(current,updates["status"]):raise ValueError("invalid task status transition")
         merged=current.as_dict();merged.update(updates);merged["owner_id"]=owner_id;_validate_task_input(merged);outgoing={k:_serialize(v) for k,v in updates.items() if k not in {"id","created_at","updated_at","terminal_at","version"}};outgoing["version"]=expected_version+1
+        if "model_routing" in updates: outgoing["model_routing"]=dict(updates.get("model_routing") or {})
         if updates.get("status") in _TERMINAL_TASK_STATUSES and current.terminal_at is None:outgoing["terminal_at"]=_now().isoformat()
         try:
             result=await self._run(lambda:self._client.table("ai_tasks").update(outgoing).eq("id",task_id).eq("owner_id",owner_id).eq("version",expected_version).execute());row=getattr(result,"data",None);self._mark_supabase_ok();updated=_task_from_row(row[0] if isinstance(row,list) else row) if row else None
@@ -1382,6 +1493,11 @@ class SupabaseTaskRepository(TaskRepository):
             return updated
         except (ValueError,TypeError):raise
         except Exception as exc:
+            if _missing_model_routing_column(exc):
+                raise ValueError(
+                    "the ai_tasks.model_routing column is missing; apply "
+                    "supabase/migrations/20261209000000_add_task_model_routing.sql"
+                ) from exc
             self._degrade("Supabase task update failed; using fallback: %s",exc)
             updated=await self._fallback_for(
                 "update_task",
@@ -1469,6 +1585,8 @@ class SupabaseTaskRepository(TaskRepository):
             if not task:raise ValueError("task not found for owner")
         else:
             _matching_task(task, owner_id, task_id)
+        if "model_routing" not in data:
+            data={**data,"model_routing":dict(getattr(task,"model_routing",{}) or {})}
         payload=self._occurrence_payload(owner_id,data)
         try:
             existing=await self.get_occurrence(owner_id,payload["task_id"],payload["occurrence_key"])
@@ -1502,7 +1620,8 @@ class SupabaseTaskRepository(TaskRepository):
             )
     async def get_occurrence(self, owner_id, task_id, occurrence_key):
         try:
-            result=await self._run(lambda:self._client.table("ai_task_occurrences").select("*").eq("task_id",task_id).eq("occurrence_key",occurrence_key).eq("owner_id",owner_id).maybe_single().execute());row=getattr(result,"data",None);self._mark_supabase_ok();return _occurrence_from_row(row[0] if isinstance(row,list) else row) if row else None
+            result=await self._run(lambda:self._client.table("ai_task_occurrences").select("*").eq("task_id",task_id).eq("occurrence_key",occurrence_key).eq("owner_id",owner_id).maybe_single().execute())
+        except asyncio.CancelledError:raise
         except Exception as exc:
             self._degrade("Supabase occurrence read failed; using fallback: %s",exc)
             return await self._fallback_for(
@@ -1510,11 +1629,14 @@ class SupabaseTaskRepository(TaskRepository):
                 lambda: self._fallback.get_occurrence(owner_id,task_id,occurrence_key),
                 result_kind="hit_miss",
             )
+        self._mark_supabase_ok()
+        return _map_record(getattr(result,"data",None),_occurrence_from_row,"get_occurrence")
     async def list_occurrences(self, owner_id, task_id=None, limit=100):
         try:
             query=self._client.table("ai_task_occurrences").select("*").eq("owner_id",owner_id)
             if task_id is not None:query=query.eq("task_id",task_id)
-            result=await self._run(lambda:query.order("scheduled_for",desc=True).limit(limit).execute());self._mark_supabase_ok();return [_occurrence_from_row(row) for row in (getattr(result,"data",None) or [])]
+            result=await self._run(lambda:query.order("scheduled_for",desc=True).limit(limit).execute())
+        except asyncio.CancelledError:raise
         except Exception as exc:
             self._degrade("Supabase occurrence list failed; using fallback: %s",exc)
             return await self._fallback_for(
@@ -1522,9 +1644,12 @@ class SupabaseTaskRepository(TaskRepository):
                 lambda: self._fallback.list_occurrences(owner_id,task_id,limit),
                 result_kind="rows",
             )
+        self._mark_supabase_ok()
+        return _map_rows(getattr(result,"data",None),_occurrence_from_row,"list_occurrences")
     async def list_recoverable_occurrences(self, owner_id, limit=100):
         try:
-            result=await self._run(lambda:self._client.table("ai_task_occurrences").select("*").eq("owner_id",owner_id).in_("status",["claimed","running","interrupted"]).order("updated_at").limit(limit).execute(),label="scheduler_recovery");self._mark_supabase_ok();return [_occurrence_from_row(row) for row in (getattr(result,"data",None) or [])]
+            result=await self._run(lambda:self._client.table("ai_task_occurrences").select("*").eq("owner_id",owner_id).in_("status",["claimed","running","interrupted"]).order("updated_at").limit(limit).execute(),label="scheduler_recovery")
+        except asyncio.CancelledError:raise
         except Exception as exc:
             self._degrade("Supabase recovery query failed; using fallback: %s",exc)
             return await self._fallback_for(
@@ -1532,9 +1657,12 @@ class SupabaseTaskRepository(TaskRepository):
                 lambda: self._fallback.list_recoverable_occurrences(owner_id,limit),
                 result_kind="rows",
             )
+        self._mark_supabase_ok()
+        return _map_rows(getattr(result,"data",None),_occurrence_from_row,"list_recoverable_occurrences")
     async def list_due_retry_occurrences(self, owner_id, now, limit=10):
         try:
-            result=await self._run(lambda:self._client.table("ai_task_occurrences").select("*").eq("owner_id",owner_id).eq("status","retry_pending").lte("retry_at",_serialize(now)).order("retry_at").limit(limit).execute(),label="scheduler_wake");self._mark_supabase_ok();return [_occurrence_from_row(row) for row in (getattr(result,"data",None) or [])]
+            result=await self._run(lambda:self._client.table("ai_task_occurrences").select("*").eq("owner_id",owner_id).eq("status","retry_pending").lte("retry_at",_serialize(now)).order("retry_at").limit(limit).execute(),label="scheduler_wake")
+        except asyncio.CancelledError:raise
         except Exception as exc:
             self._degrade("Supabase retry query failed; using fallback: %s",exc)
             return await self._fallback_for(
@@ -1542,10 +1670,12 @@ class SupabaseTaskRepository(TaskRepository):
                 lambda: self._fallback.list_due_retry_occurrences(owner_id,now,limit),
                 result_kind="rows",
             )
+        self._mark_supabase_ok()
+        return _map_rows(getattr(result,"data",None),_occurrence_from_row,"list_due_retry_occurrences")
     async def list_waiting_answer_occurrences(self, owner_id, limit=10):
         """The owner's parked questions (oldest first); degrades to the fallback."""
         try:
-            result=await self._run(lambda:self._client.table("ai_task_occurrences").select("*").eq("owner_id",owner_id).eq("status",WAITING_ANSWER_STATUS).order("updated_at").limit(limit).execute());self._mark_supabase_ok();return [_occurrence_from_row(row) for row in (getattr(result,"data",None) or [])]
+            result=await self._run(lambda:self._client.table("ai_task_occurrences").select("*").eq("owner_id",owner_id).eq("status",WAITING_ANSWER_STATUS).order("updated_at").limit(limit).execute())
         except asyncio.CancelledError:raise
         except Exception as exc:
             self._degrade("Supabase pending-question query failed; using fallback: %s",exc)
@@ -1554,6 +1684,8 @@ class SupabaseTaskRepository(TaskRepository):
                 lambda: self._fallback.list_waiting_answer_occurrences(owner_id,limit),
                 result_kind="rows",
             )
+        self._mark_supabase_ok()
+        return _map_rows(getattr(result,"data",None),_occurrence_from_row,"list_waiting_answer_occurrences")
     async def claim_occurrence(self, owner_id, task_id, occurrence_key, *, occurrence=None):
         current=(
             await self.get_occurrence(owner_id,task_id,occurrence_key)
@@ -1580,7 +1712,7 @@ class SupabaseTaskRepository(TaskRepository):
             current=_matching_occurrence(current, owner_id, task_id, occurrence_key)
         if not current:return None
         if status not in OCCURRENCE_STATUSES or status not in _ALLOWED_OCCURRENCE_TRANSITIONS[current.status]:raise ValueError("invalid occurrence status transition")
-        immutable={"action_snapshot","occurrence_key","task_id","owner_id","definition_version","scheduled_for"}
+        immutable={"action_snapshot","occurrence_key","task_id","owner_id","definition_version","scheduled_for","model_routing"}
         if immutable.intersection(updates):raise ValueError("immutable occurrence field")
         candidate={**current.as_dict(),**updates,"status":status};_validate_occurrence_input(candidate);outgoing={k:_serialize(v) for k,v in updates.items()};outgoing["status"]=status;outgoing["updated_at"]=_now().isoformat()
         if status in _TERMINAL_OCCURRENCE_STATUSES:outgoing.setdefault("finished_at",_now().isoformat())
@@ -1681,14 +1813,22 @@ class SupabaseTaskRepository(TaskRepository):
             return [self._annotate_fallback(record) for record in await self._fallback.create_steps(owner_id,int(task_id),titles)]
     async def list_steps(self, owner_id, task_id):
         try:
-            result=await self._run(lambda:self._client.table("todo_steps").select("*").eq("owner_id",owner_id).eq("task_id",task_id).order("position").execute());self._mark_supabase_ok()
-            return [_step_from_row(row) for row in (getattr(result,"data",None) or [])]
-        except Exception as exc:self._degrade("Supabase step list failed; using fallback: %s",exc);return await self._fallback.list_steps(owner_id,task_id)
+            result=await self._run(lambda:self._client.table("todo_steps").select("*").eq("owner_id",owner_id).eq("task_id",task_id).order("position").execute())
+        except asyncio.CancelledError:raise
+        except Exception as exc:
+            self._degrade("Supabase step list failed; using fallback: %s",exc)
+            return await self._fallback.list_steps(owner_id,task_id)
+        self._mark_supabase_ok()
+        return _map_rows(getattr(result,"data",None),_step_from_row,"list_steps")
     async def get_step(self, owner_id, step_id):
         try:
-            result=await self._run(lambda:self._client.table("todo_steps").select("*").eq("id",step_id).eq("owner_id",owner_id).maybe_single().execute());row=getattr(result,"data",None);self._mark_supabase_ok()
-            return _step_from_row(row[0] if isinstance(row,list) else row) if row else None
-        except Exception as exc:self._degrade("Supabase step read failed; using fallback: %s",exc);return await self._fallback.get_step(owner_id,step_id)
+            result=await self._run(lambda:self._client.table("todo_steps").select("*").eq("id",step_id).eq("owner_id",owner_id).maybe_single().execute())
+        except asyncio.CancelledError:raise
+        except Exception as exc:
+            self._degrade("Supabase step read failed; using fallback: %s",exc)
+            return await self._fallback.get_step(owner_id,step_id)
+        self._mark_supabase_ok()
+        return _map_record(getattr(result,"data",None),_step_from_row,"get_step")
     async def update_step(self, owner_id, step_id, expected_version, updates):
         current=await self.get_step(owner_id,step_id)
         if current is None or current.version!=expected_version:return None
@@ -1770,16 +1910,7 @@ class SupabaseTaskRepository(TaskRepository):
         return _history_schedule_from_row(row[0] if isinstance(row,list) else row) if row else None
     async def get_history_schedule(self, owner_id, task_id):
         try:
-            result=await self._run(lambda:self._client.table("history_schedules").select("*").eq("owner_id",owner_id).eq("task_id",int(task_id)).order("id").limit(1).execute());self._mark_supabase_ok()
-            rows=getattr(result,"data",None) or []
-            record=_history_schedule_from_row(rows[0]) if rows else None
-            occurrence_trace(
-                "repository_read_result", operation="get_history_schedule",
-                outcome="found" if record is not None else "missing",
-                version=record.version if record is not None else "-",
-                status=record.status if record is not None else "-",
-            )
-            return record
+            result=await self._run(lambda:self._client.table("history_schedules").select("*").eq("owner_id",owner_id).eq("task_id",int(task_id)).order("id").limit(1).execute())
         except asyncio.CancelledError: raise
         except Exception as exc:
             occurrence_trace(
@@ -1787,13 +1918,27 @@ class SupabaseTaskRepository(TaskRepository):
                 outcome="durable_error", exception=type(exc).__name__,
             )
             self._history_unavailable("Supabase history schedule read failed: %s",exc)
+        self._mark_supabase_ok()
+        rows=getattr(result,"data",None) or []
+        record=_map_record(rows[0],_history_schedule_from_row,"get_history_schedule") if rows else None
+        occurrence_trace(
+            "repository_read_result", operation="get_history_schedule",
+            outcome="found" if record is not None else "missing",
+            version=record.version if record is not None else "-",
+            status=record.status if record is not None else "-",
+        )
+        return record
     async def get_history_schedule_by_peer(self, owner_id, peer_id):
         try:
-            result=await self._run(lambda:self._client.table("history_schedules").select("*").eq("owner_id",owner_id).eq("peer_id",int(peer_id)).maybe_single().execute());row=getattr(result,"data",None);self._mark_supabase_ok()
-            return _history_schedule_from_row(row[0] if isinstance(row,list) else row) if row else None
+            result=await self._run(lambda:self._client.table("history_schedules").select("*").eq("owner_id",owner_id).eq("peer_id",int(peer_id)).maybe_single().execute())
         except asyncio.CancelledError: raise
         except Exception as exc:
             self._history_unavailable("Supabase history schedule peer read failed: %s",exc)
+        self._mark_supabase_ok()
+        return _map_record(
+            getattr(result,"data",None),_history_schedule_from_row,
+            "get_history_schedule_by_peer",
+        )
     async def list_history_schedules(self, owner_id, *, limit=6, offset=0):
         """Deterministic owner-scoped page of durable History states.
 
@@ -1804,13 +1949,14 @@ class SupabaseTaskRepository(TaskRepository):
         limit,offset=_history_list_bounds(limit,offset)
         try:
             result=await self._run(lambda:self._client.table("history_schedules").select("*").eq("owner_id",owner_id).neq("status","deleted").order("id").range(offset,offset+limit-1).execute())
-            self._mark_supabase_ok()
-            rows=getattr(result,"data",None) or []
-            return [_history_schedule_from_row(row) for row in rows]
-        except (ValueError,TypeError): raise
         except asyncio.CancelledError: raise
         except Exception as exc:
             self._history_unavailable("Supabase history schedule list failed: %s",exc)
+        self._mark_supabase_ok()
+        return _map_rows(
+            getattr(result,"data",None),_history_schedule_from_row,
+            "list_history_schedules",
+        )
     async def commit_history_success(self, owner_id, peer_id, *, expected_version, summary, scanned_cursor, summarized_cursor, status=None):
         """Atomically persist summary + cursors + revision under ONE CAS write."""
         current=await self.get_history_schedule_by_peer(owner_id,int(peer_id))

@@ -444,7 +444,7 @@ class TaskCreationService:
         if not isinstance(reference, datetime) or reference.tzinfo is None:
             raise TaskCreationError("reference datetime must be timezone-aware")
         required = {"label", "schedule_type", "schedule", "timezone", "actions", "notification_destination"}
-        allowed = required | {"next_run_at", "ai_instruction"}
+        allowed = required | {"next_run_at", "ai_instruction", "model_routing"}
         if set(candidate) - allowed:
             raise _invalid(f"unsupported task fields: {sorted(set(candidate) - allowed)}")
         if required - set(candidate):
@@ -512,10 +512,11 @@ class TaskCreationService:
                 _creation_trace("action_ineligible", reason=question_error)
                 raise _invalid(question_error)
             # Per-action wait boundaries are part of the durable definition:
-            # each one is resolved against the task's own timezone and stored
-            # as an absolute instant, so the persisted chain never depends on
-            # the timezone again and the execution boundary re-proves exactly
-            # what was stored.
+            # an absolute one is resolved against the task's own timezone and
+            # stored as an absolute instant, so the persisted chain never
+            # depends on the timezone again; a relative one is bounded here and
+            # resolved once by the execution boundary. Either way the
+            # execution boundary re-proves exactly what was stored.
             _, normalized_actions, wait_error = resolve_action_waits(
                 actions,
                 timezone_name=candidate.get("timezone"),
@@ -557,6 +558,12 @@ class TaskCreationService:
         payload = {key: candidate[key] for key in required}
         if normalized_actions is not None:
             payload["actions"] = normalized_actions
+        if candidate.get("model_routing"):
+            from backend.ai.task_model_routing import TaskModelRoutingError, normalize_routing
+            try:
+                payload["model_routing"] = normalize_routing(candidate["model_routing"])
+            except TaskModelRoutingError as exc:
+                raise _invalid(str(exc)) from exc
         if candidate.get("ai_instruction") is not None:
             instruction = candidate["ai_instruction"]
             if isinstance(instruction, dict):

@@ -697,7 +697,12 @@ async def test_maybe_run_is_bounded_to_six_hours(monkeypatch):
     assert (await diag.maybe_run_if_enabled())["reason"] == "not_due"
     assert calls == []
 
-    monkeypatch.setattr(diag, "_last_run", 0.0)
+    # The due check is ``monotonic() - _last_run >= 6h``. On a fresh host the
+    # monotonic clock is only minutes old, so ``_last_run = 0.0`` was NOT due;
+    # place the previous run exactly one interval in the past instead.
+    monkeypatch.setattr(
+        diag, "_last_run", time.monotonic() - diag._RUN_INTERVAL_SECONDS - 1
+    )
     result = await diag.maybe_run_if_enabled()
     assert result["ran"] is True
     assert len(calls) == 1

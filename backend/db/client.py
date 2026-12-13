@@ -196,8 +196,13 @@ def _timed_db_call(fn, args, kwargs, label: str = ""):
     started = time.monotonic()
     try:
         from contextlib import nullcontext
+
+        from backend.db import restriction
         from backend.observability import egress_attribution as egress
 
+        # A worker that was queued before a restriction was confirmed must not
+        # issue its request either. This is the last point before the socket.
+        restriction.raise_if_restricted()
         scope = egress.operation_label(label) if label else nullcontext()
         with scope:
             return fn(*args, **kwargs)
@@ -208,6 +213,14 @@ def _timed_db_call(fn, args, kwargs, label: str = ""):
             pass
         try:
             _note_transport_teardown(exc)
+        except Exception:
+            pass
+        try:
+            # Record the restriction HERE, in the worker, before the exception
+            # travels back to the event loop: an item already queued in the
+            # pool must see the breaker open when it starts, instead of running
+            # its own doomed request while the caller is still being woken.
+            restriction.observe_exception(exc)
         except Exception:
             pass
         raise
@@ -238,7 +251,13 @@ async def run_sync_db(fn, *args, timeout=_DB_TIMEOUT, egress_label="", **kwargs)
     reusable pool instead. Uses the centralized operation watchdog so a stuck
     operation emits structured OP_TIMEOUT diagnostics instead of dying silently.
     """
+    from backend.db import restriction
     from backend.runtime.operation_watchdog import guarded_await
+
+    # While the project is known to be restricted no request is dispatched at
+    # all — not even into the worker pool. The repository's existing degraded
+    # path still runs; only the doomed round trip is skipped.
+    restriction.raise_if_restricted()
 
     op_name = getattr(fn, "__name__", "db_unknown")
     loop = asyncio.get_running_loop()
@@ -247,7 +266,18 @@ async def run_sync_db(fn, *args, timeout=_DB_TIMEOUT, egress_label="", **kwargs)
     )
     started = time.monotonic()
     try:
-        return await guarded_await(coro, name=f"db:{op_name}", timeout=timeout)
+        result = await guarded_await(coro, name=f"db:{op_name}", timeout=timeout)
+    except asyncio.CancelledError:
+        raise
+    except BaseException as exc:
+        # Classify a provider restriction from the failure itself. The
+        # exception is re-raised unchanged, so every caller keeps its
+        # existing error/fallback behaviour.
+        restriction.observe_exception(exc)
+        raise
+    else:
+        restriction.note_success()
+        return result
     finally:
         # Attribute the round trip to the callback click currently being served,
         # when there is one. A no-op for every other caller (startup, tasks, AI
@@ -3037,6 +3067,21 @@ def reset_aed_store_mode() -> None:
     _aed_store_mode = None
 
 
+def store_reads_blocked() -> bool:
+    """True while a confirmed provider restriction makes every store read fail.
+
+    A restriction is not a transient outage: no read can succeed until the
+    breaker's own recovery probe clears it, so a caller that retries a failed
+    configuration read on a short timer only spends store calls and log volume
+    on attempts that cannot succeed. This is the shared predicate for
+    those retry decisions — the normal path resumes as soon as the window
+    closes.
+    """
+    from backend.db import restriction
+
+    return restriction.is_restricted()
+
+
 def _aed_probe_store_sync() -> tuple[str, bool]:
     """Decide the ONE AED store for this process: the dedicated tables when they
     are readable, the legacy ``bot_settings`` shards otherwise.
@@ -3074,6 +3119,13 @@ async def aed_store_mode() -> str:
     global _aed_store_mode
     if _aed_store_mode is not None:
         return _aed_store_mode
+    if store_reads_blocked():
+        # The probe cannot succeed while the project is restricted. Returning
+        # the same "legacy" decision its failure produced keeps every caller's
+        # behaviour identical, without one suppressed store call and one log
+        # line per attempt. It is deliberately NOT cached, so the real probe
+        # runs again the moment the recovery window closes.
+        return "legacy"
     try:
         mode, definitive = await _run_sync(_aed_probe_store_sync)
     except Exception as exc:
@@ -3225,27 +3277,63 @@ async def aed_load_all_entries() -> list[dict] | None:
         return None
 
 
-def _save_aed_entries_sync(owner_id: int, rows: list[dict]) -> bool:
-    """Replace THIS owner's archive rows with ``rows`` (the caller always passes
-    the complete bounded set). New rows are written first, then the owner's rows
-    that are no longer present are pruned, so an interrupted write can never
-    leave the store claiming rows the service no longer holds."""
+def _aed_entry_values(row: dict) -> dict:
+    """The persisted columns of one row, without the write-only ``updated_at``."""
+    return {column: row.get(column) for column in _AED_ENTRY_COLUMNS}
+
+
+def _save_aed_entries_sync(
+    owner_id: int, rows: list[dict], previous: list[dict] | None = None,
+) -> bool:
+    """Persist the CHANGED part of THIS owner's archive.
+
+    ``rows`` is the complete bounded archive after the mutation, and
+    ``previous`` is the last known durable set. Only new or actually changed
+    rows are upserted and only rows absent from ``rows`` are deleted, so a new
+    capture writes one row instead of rewriting the whole archive.
+
+    ``previous=None`` is the one-time legacy import: the dedicated archive is
+    empty by contract, so every row is an insert. An interrupted write is
+    retried on the next capture; upserts are idempotent.
+    """
     db = get_db()
     payloads = [_aed_entry_payload(owner_id, row) for row in rows]
+    if previous is None:
+        upserts = payloads
+        deleted_ids: list[str] = []
+    else:
+        previous_by_id = {
+            str(row.get("id")): row for row in previous if row.get("id") not in (None, "")
+        }
+        candidate_ids = {payload["id"] for payload in payloads}
+        upserts = [
+            payload for payload in payloads
+            if (
+                payload["id"] not in previous_by_id
+                or _aed_entry_values(previous_by_id[payload["id"]]) != _aed_entry_values(payload)
+            )
+        ]
+        deleted_ids = [row_id for row_id in previous_by_id if row_id not in candidate_ids]
+
     if db is None:
-        kept = [dict(r) for r in _fallback["aed_archive_entries"] if r.get("owner_id") != owner_id]
-        _fallback["aed_archive_entries"] = kept + payloads
+        kept = [
+            dict(r) for r in _fallback["aed_archive_entries"]
+            if r.get("owner_id") != owner_id or str(r.get("id")) not in deleted_ids
+        ]
+        by_id = {str(r.get("id")): r for r in kept}
+        for payload in upserts:
+            by_id[payload["id"]] = dict(payload)
+        _fallback["aed_archive_entries"] = list(by_id.values())
         return True
     try:
-        if payloads:
+        if upserts:
             db.table("aed_archive_entries").upsert(
-                payloads, on_conflict="id"
+                upserts, on_conflict="id"
             ).execute()
-            db.table("aed_archive_entries").delete().eq("owner_id", owner_id).not_.in_(
-                "id", [p["id"] for p in payloads]
+        for start in range(0, len(deleted_ids), 100):
+            db.table("aed_archive_entries").delete().eq("owner_id", owner_id).in_(
+                "id", deleted_ids[start:start + 100]
             ).execute()
-        else:
-            db.table("aed_archive_entries").delete().eq("owner_id", owner_id).execute()
         return True
     except Exception as exc:
         logger.error("[AED_DB] save aed_archive_entries FAILED: %s", exc)
@@ -3253,11 +3341,20 @@ def _save_aed_entries_sync(owner_id: int, rows: list[dict]) -> bool:
         return False
 
 
-async def aed_save_entries(owner_id: int, rows: list[dict]) -> bool:
-    """Persist THIS owner's complete bounded archive row set. True only when the
-    durable write landed."""
+async def aed_save_entries(
+    owner_id: int, rows: list[dict], *, previous: list[dict] | None = None,
+) -> bool:
+    """Persist the changed part of THIS owner's archive row set.
+
+    ``previous`` is the last known durable set; omit it only for the one-time
+    legacy import, where every row is new. True only when the durable write
+    landed.
+    """
     try:
-        return await _run_sync(_save_aed_entries_sync, owner_id, list(rows))
+        return await _run_sync(
+            _save_aed_entries_sync, owner_id, list(rows),
+            None if previous is None else list(previous),
+        )
     except Exception as exc:
         logger.error("[AED_DB] save aed_archive_entries FAILED: %s", exc)
         return False

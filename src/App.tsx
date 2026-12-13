@@ -59,19 +59,17 @@ export default function App() {
     }
   };
 
-  const load = useCallback(async () => {
+  const loadOverview = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [savesRes, bioRes, logsRes] = await Promise.all([
+      const [savesRes, bioRes] = await Promise.all([
         api.saves(),
         api.bio(),
-        api.logs(),
       ]);
       setSaves(savesRes.items);
       setSavesTotal(savesRes.total);
       setBio(bioRes);
-      setLogs(logsRes.logs);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load data');
     } finally {
@@ -79,11 +77,34 @@ export default function App() {
     }
   }, []);
 
+  const loadLogs = useCallback(async () => {
+    try {
+      const logsRes = await api.logs();
+      setLogs(logsRes.logs);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to load logs');
+    }
+  }, []);
+
   useEffect(() => {
-    load();
-    const interval = setInterval(load, 30_000);
+    loadOverview();
+    const interval = setInterval(loadOverview, 30_000);
     return () => clearInterval(interval);
-  }, [load]);
+  }, [loadOverview]);
+
+  // /api/logs returns the recent rows on every poll. Fetch it only while the
+  // Logs view is open, and keep the same 30-second cadence there.
+  useEffect(() => {
+    if (tab !== 'logs') return;
+    loadLogs();
+    const interval = setInterval(loadLogs, 30_000);
+    return () => clearInterval(interval);
+  }, [tab, loadLogs]);
+
+  const refresh = useCallback(() => {
+    loadOverview();
+    if (tab === 'logs') loadLogs();
+  }, [loadOverview, loadLogs, tab]);
 
   const tabs: { id: Tab; label: string; count?: number }[] = [
     { id: 'saves', label: 'Saves', count: savesTotal },
@@ -117,7 +138,7 @@ export default function App() {
               ))}
             </select>
             <button
-              onClick={load}
+              onClick={refresh}
               className="text-xs text-primary hover:text-primary/80 transition-colors px-3 py-1.5 rounded-full border border-primary/30 hover:bg-primary/10"
             >
               {loading ? 'Syncing…' : 'Refresh'}

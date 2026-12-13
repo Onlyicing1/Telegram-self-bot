@@ -56,6 +56,8 @@ class _FakeDB:
         self.rows: dict[str, dict] = {}          # bot_settings key -> row
         self.aed_config: dict[int, dict] = {}    # owner_id -> row
         self.aed_entries: list[dict] = []        # one row per archive record
+        self.upsert_batches: list[list[dict]] = []  # exact AED upsert payloads
+        self.delete_batches: list[list[str]] = []   # exact AED delete ids
         self.fail_write = fail_write
         self.has_aed_tables = has_aed_tables
         self._table = None
@@ -172,6 +174,8 @@ class _FakeDB:
             self.aed_entries.append(dict(self._payload))
             return _Result([dict(self._payload)])
         if self._op == "upsert":
+            if self._table == "aed_archive_entries":
+                self.upsert_batches.append([dict(p) for p in self._payload])
             by_id = {row["id"]: row for row in self.aed_entries}
             for payload in self._payload:
                 by_id[payload["id"]] = dict(payload)
@@ -182,6 +186,9 @@ class _FakeDB:
                 row.update(self._payload)
             return _Result([dict(r) for r in self._match()])
         if self._op == "delete":
+            if self._table == "aed_archive_entries":
+                ids = [value for op, _column, value in self._filters if op == "in"]
+                self.delete_batches.append([str(i) for batch in ids for i in batch])
             victims = {id(r) for r in self._match()}
             if self._table == "bot_settings":
                 for key in [k for k, row in self.rows.items() if id(row) in victims]:
@@ -2077,3 +2084,150 @@ def test_the_reaction_only_classification_is_boundary_safe():
     assert svc.is_content_edit(_tl_message(edit_date=_DATED)) is True
     assert svc.is_content_edit(SimpleNamespace()) is False
     assert svc.is_content_edit(None) is False
+
+
+# ── 17. incremental persistence (no full-archive rewrite) ────────────────────
+#
+# The write path used to upsert the owner's COMPLETE bounded archive on every
+# capture, with a fresh ``updated_at`` on every row. One new message therefore
+# wrote every stored row again. These tests measure the exact upsert/delete
+# payloads, not just the resulting row count.
+
+
+def _written_rows(db) -> int:
+    return sum(len(batch) for batch in db.upsert_batches)
+
+
+def _written_bytes(db) -> int:
+    return sum(
+        len(json.dumps(batch, separators=(",", ":")).encode("utf-8"))
+        for batch in db.upsert_batches
+    )
+
+
+def _stored_row(index: int, *, owner: int = OWNER) -> dict:
+    captured = datetime(2026, 12, 1, tzinfo=timezone.utc) + timedelta(minutes=index)
+    return {
+        "id": f"{index:016x}", "owner_id": owner, "chat_id": FRIEND,
+        "message_id": 10_000 + index, "kind": svc.KIND_SNAPSHOT,
+        "category": svc.CATEGORY_TEXT, "has_caption": False,
+        "captured_at": captured.isoformat(), "message_date": captured.isoformat(),
+        "edited_at": None, "sender_id": owner, "out": True, "has_media": False,
+        "body": f"stored body {index} " + "x" * 150,
+        "media_type": None, "media_name": None, "media_size": None,
+        "media_stored": False, "media_object": None, "recoverable": True,
+        "recovered_from": None, "peer_id": FRIEND, "peer_username": "peer",
+        "peer_name": "Peer", "updated_at": captured.isoformat(),
+    }
+
+
+def test_a_capture_writes_only_the_new_archive_row(client, enabled):
+    _run(svc.load_rows_async(force=True))
+    enabled.upsert_batches.clear()
+    _capture(client, _msg(message_id=901, text="one new message"))
+
+    assert len(enabled.upsert_batches) == 1
+    assert len(enabled.upsert_batches[0]) == 1
+    assert _written_bytes(enabled) < 2_000
+
+
+def test_reprocessing_unchanged_archive_rows_writes_nothing(client, enabled):
+    message = _msg(message_id=902, text="first")
+    _capture(client, message)
+    enabled.upsert_batches.clear()
+    enabled.delete_batches.clear()
+
+    rows = _run(svc.load_rows_async(force=True))
+    assert _run(svc._save_rows(rows)) is True
+    assert enabled.upsert_batches == []
+    assert enabled.delete_batches == []
+
+    # A redelivered update after the idempotency window must not write either.
+    svc._handled.clear()
+    _capture(client, message)
+    assert enabled.upsert_batches == []
+    assert enabled.delete_batches == []
+    assert len(_rows(client)) == 1
+
+
+def test_only_an_actually_changed_row_is_updated(client, enabled):
+    _seed_rows(enabled, [_stored_row(1), _stored_row(2)])
+    rows = _run(svc.load_rows_async(force=True))
+    rows[0]["body"] = "edited in place"
+    enabled.upsert_batches.clear()
+
+    assert _run(svc._save_rows(rows)) is True
+    assert len(enabled.upsert_batches) == 1
+    assert [payload["id"] for payload in enabled.upsert_batches[0]] == [rows[0]["id"]]
+    assert enabled.upsert_batches[0][0]["body"] == "edited in place"
+    assert len(enabled.aed_entries) == 2
+
+
+def test_an_edit_persists_only_its_new_version(client, enabled):
+    _capture(client, _msg(message_id=903, text="v1"))
+    enabled.upsert_batches.clear()
+
+    _deliver_as_edit(client, _edit_update(_tl_message(
+        message_id=903, text="v2", edit_date=datetime.now(timezone.utc),
+    )))
+
+    assert _written_rows(enabled) == 1
+    assert enabled.upsert_batches[0][0]["kind"] == svc.KIND_EDIT
+    assert enabled.upsert_batches[0][0]["body"] == "v2"
+    assert sorted(_kinds(_rows(client))) == [svc.KIND_EDIT, svc.KIND_SNAPSHOT]
+
+
+def test_deletion_recovery_persists_only_its_event_row(client, enabled):
+    _capture(client, _msg(message_id=904, text="secret"))
+    enabled.upsert_batches.clear()
+
+    _run(client.handler("MessageDeleted")(_deleted_event(ids=(904,))))
+
+    assert _written_rows(enabled) == 1
+    assert enabled.upsert_batches[0][0]["kind"] == svc.KIND_DELETE
+    deletion = enabled.upsert_batches[0][0]
+    assert deletion["recoverable"] is True
+    assert deletion["body"] == "secret"
+
+
+def test_deleting_one_row_issues_only_its_delete(client, enabled):
+    _seed_rows(enabled, [_stored_row(11), _stored_row(12), _stored_row(13)])
+    _run(svc.load_rows_async(force=True))
+    enabled.upsert_batches.clear()
+    enabled.delete_batches.clear()
+
+    assert _run(svc.delete_row(_stored_row(12)["id"])) is True
+    assert enabled.upsert_batches == []
+    assert enabled.delete_batches == [[_stored_row(12)["id"]]]
+    assert len(enabled.aed_entries) == 2
+
+
+def test_incremental_rows_survive_a_restart(client, enabled):
+    _capture(client, _msg(message_id=905, text="first"))
+    _capture(client, _msg(message_id=906, text="second"))
+
+    svc.reset_in_memory()
+    svc.configure_owner(OWNER)
+    rows = _run(svc.load_rows_async(force=True))
+    assert {row["message_id"] for row in rows} == {905, 906}
+
+
+def test_write_volume_tracks_changes_not_archive_size(client, enabled):
+    seeded = [_stored_row(i) for i in range(441)]
+    _seed_rows(enabled, seeded)
+    enabled.upsert_batches.clear()
+
+    _capture(client, _msg(message_id=907, text="one more"))
+
+    after_rows = _written_rows(enabled)
+    after_bytes = _written_bytes(enabled)
+    all_rows = list(enabled.aed_entries)
+    before_bytes = len(json.dumps(all_rows, separators=(",", ":")).encode("utf-8"))
+    print(
+        f"AED_WRITE archive={len(all_rows)} full_rewrite_bytes={before_bytes} "
+        f"incremental_rows={after_rows} incremental_bytes={after_bytes}"
+    )
+    assert len(all_rows) == 442
+    assert after_rows == 1
+    assert after_bytes < 2_000
+    assert after_bytes * 50 < before_bytes

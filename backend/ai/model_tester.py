@@ -39,6 +39,7 @@ import asyncio
 import logging
 import os
 import time
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -70,6 +71,20 @@ _TEST_CONCURRENCY = int(os.getenv("MODEL_TEST_CONCURRENCY", "4"))
 # Display metadata ONLY — it never bounds which models are TESTED, and never
 # bounds the production candidate feed.
 _MODELS_IN_RESPONSE = 30
+
+# Fixed vocabulary for the launch source. Anything else is reported as
+# ``unknown`` so a log line can never carry caller-supplied text.
+_RUN_SOURCES = frozenset({"panel", "http", "unknown"})
+
+
+def _run_source(source: str | None) -> str:
+    value = (source or "").strip().lower()
+    return value if value in _RUN_SOURCES else "unknown"
+
+
+def _new_run_id() -> str:
+    """Short, non-secret identifier that ties one run's log lines together."""
+    return uuid.uuid4().hex[:12]
 
 
 def sanitize_error_message(msg: str) -> str:
@@ -241,6 +256,52 @@ def _not_attempted_result(target: dict[str, str]) -> dict[str, Any]:
         "http_status": None,
         "retry_after": None,
         "error_type": "not_attempted",
+        "provider_code": None,
+        "finish_reason": None,
+        "capabilities": [],
+    }
+
+
+def _auth_short_circuit_result(target: dict[str, str]) -> dict[str, Any]:
+    """A target skipped because the provider already rejected its credential.
+
+    This is NOT an AUTH_ERROR for this model: the model was never contacted.
+    The first rejected request is the only provider response in the run; the
+    remaining models are reported honestly as not attempted.
+    """
+    return {
+        "provider": target.get("provider", "unknown"),
+        "display_name": target.get("display_name", "Unknown"),
+        "icon": target.get("icon", sym.MEDIA_STICKER),
+        "model": target.get("model", "unknown"),
+        "status": "NOT_ATTEMPTED",
+        "error": (
+            "Not attempted — this provider rejected its credential earlier "
+            "in the run"
+        ),
+        "latency_s": None,
+        "http_status": None,
+        "retry_after": None,
+        "error_type": "auth_short_circuit",
+        "provider_code": None,
+        "finish_reason": None,
+        "capabilities": [],
+    }
+
+
+def _unknown_error_result(target: dict[str, str], exc: BaseException) -> dict[str, Any]:
+    """One failed target, without letting it cancel the rest of the run."""
+    return {
+        "provider": target.get("provider", "unknown"),
+        "display_name": target.get("display_name", "Unknown"),
+        "icon": target.get("icon", sym.MEDIA_STICKER),
+        "model": target.get("model", "unknown"),
+        "status": "UNKNOWN_ERROR",
+        "error": sanitize_error_message(str(exc)),
+        "latency_s": None,
+        "http_status": None,
+        "retry_after": None,
+        "error_type": type(exc).__name__,
         "provider_code": None,
         "finish_reason": None,
         "capabilities": [],
@@ -539,15 +600,86 @@ async def _run_test_with_semaphore(
     sem: asyncio.Semaphore,
     target: dict[str, str],
     per_model_timeout: float,
+    auth_blocked: set[str] | None = None,
 ):
     async with sem:
-        return await test_single_model(
-            target["provider"],
+        provider = target["provider"]
+        if auth_blocked is not None and provider in auth_blocked:
+            return _auth_short_circuit_result(target)
+        result = await test_single_model(
+            provider,
             target["display_name"],
             target["icon"],
             target["model"],
             timeout=per_model_timeout,
         )
+        if auth_blocked is not None and result.get("status") == "AUTH_ERROR":
+            auth_blocked.add(provider)
+        return result
+
+
+async def _run_targets_bounded(
+    targets: list[dict[str, str]],
+    per_model_timeout: float,
+    overall_timeout: float | None,
+    auth_blocked: set[str],
+    on_result=None,
+) -> tuple[list[dict[str, Any] | None], bool]:
+    """Run every target with a FIXED number of worker tasks.
+
+    The previous fan-out created one task per catalog model, so a large
+    catalog put hundreds of waiting tasks on the loop at once. Workers pull
+    the next target only when they are free; the result list keeps the
+    original target order. A provider that returns AUTH_ERROR is added to
+    ``auth_blocked`` and its remaining targets are skipped before any
+    provider instance is created.
+    """
+    results: list[dict[str, Any] | None] = [None] * len(targets)
+    if not targets:
+        return results, False
+
+    concurrency = max(1, min(_TEST_CONCURRENCY, len(targets)))
+    sem = asyncio.Semaphore(concurrency)
+    next_index = 0
+    index_lock = asyncio.Lock()
+
+    async def worker() -> None:
+        nonlocal next_index
+        while True:
+            async with index_lock:
+                if next_index >= len(targets):
+                    return
+                index = next_index
+                next_index += 1
+            target = targets[index]
+            try:
+                item = await _run_test_with_semaphore(
+                    sem, target, per_model_timeout, auth_blocked
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                item = _unknown_error_result(target, exc)
+            results[index] = item
+            if on_result is not None:
+                await on_result(item)
+
+    workers = [
+        asyncio.create_task(worker(), name=f"model-test-worker:{index}")
+        for index in range(concurrency)
+    ]
+    try:
+        _done, pending = await asyncio.wait(workers, timeout=overall_timeout)
+    except asyncio.CancelledError:
+        for task in workers:
+            task.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        raise
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    return results, bool(pending)
 
 
 def annotate_is_free(
@@ -668,6 +800,7 @@ async def test_all_models(
     per_model_timeout: float = 8.0,
     overall_timeout: float | None = None,
     global_budget: int | None = None,
+    source: str = "unknown",
 ) -> dict[str, Any]:
     """Test every chat-capable model of every chat provider.
 
@@ -681,69 +814,45 @@ async def test_all_models(
       it no longer truncates the target list.
     """
     _ = global_budget  # deliberately unused: complete coverage
+    run_id = _new_run_id()
+    run_source = _run_source(source)
+    started = time.monotonic()
+    logger.info("MODEL_TEST_RUN_START run_id=%s source=%s", run_id, run_source)
     providers_status = await discover_providers(force_refresh=True)
 
     targets, discovered_models, complete_models = await _build_targets(
         providers_status,
     )
 
-    sem = asyncio.Semaphore(_TEST_CONCURRENCY)
-    tasks = [
-        asyncio.ensure_future(_run_test_with_semaphore(sem, t, per_model_timeout))
-        for t in targets
-    ]
-
-    done, pending = await asyncio.wait(tasks, timeout=overall_timeout)
-    for task in pending:
-        task.cancel()
-
-    results: list[dict[str, Any]] = []
+    auth_blocked: set[str] = set()
+    by_index, partial = await _run_targets_bounded(
+        targets, per_model_timeout, overall_timeout, auth_blocked,
+    )
     tested_at = datetime.now(timezone.utc).isoformat()
 
-    for idx, task in enumerate(tasks):
-        target_info = targets[idx] if idx < len(targets) else {"provider": "unknown", "display_name": "Unknown", "icon": sym.MEDIA_STICKER, "model": "unknown"}
-        if task in pending:
+    results: list[dict[str, Any]] = []
+    for index, target in enumerate(targets):
+        item = by_index[index]
+        if item is None:
             # Cancelled before it ran: report it as unattempted, never as a
             # provider TIMEOUT (the provider was never asked).
-            results.append(_not_attempted_result(target_info))
-            continue
-        try:
-            item = task.result()
-        except asyncio.CancelledError:
-            continue
-        except Exception as exc:
-            item = {
-                "provider": target_info["provider"],
-                "display_name": target_info["display_name"],
-                "icon": target_info["icon"],
-                "model": target_info["model"],
-                "status": "UNKNOWN_ERROR",
-                "error": sanitize_error_message(str(exc)),
-                "latency_s": None,
-                "http_status": None,
-                "retry_after": None,
-                "error_type": type(exc).__name__,
-                "provider_code": None,
-                "finish_reason": None,
-                "capabilities": [],
-            }
-        if isinstance(item, dict):
-            item.setdefault("tested_at", tested_at)
-            results.append(item)
-            # DEBUG keeps a per-model trail without flooding the stream: this
-            # diagnostic path calls the provider DIRECTLY (no ProviderManager),
-            # so its own attempt outcome is the only evidence it produces.
-            logger.debug(
-                "MODEL_TEST_RESULT provider=%s model=%s status=%s "
-                "http_status=%s latency_s=%s error_type=%s",
-                item.get("provider"), item.get("model"), item.get("status"),
-                item.get("http_status"), item.get("latency_s"),
-                item.get("error_type"),
-            )
+            item = _not_attempted_result(target)
+        item.setdefault("tested_at", tested_at)
+        results.append(item)
+        # DEBUG keeps a per-model trail without flooding the stream: this
+        # diagnostic path calls the provider DIRECTLY (no ProviderManager),
+        # so its own attempt outcome is the only evidence it produces.
+        logger.debug(
+            "MODEL_TEST_RESULT provider=%s model=%s status=%s "
+            "http_status=%s latency_s=%s error_type=%s",
+            item.get("provider"), item.get("model"), item.get("status"),
+            item.get("http_status"), item.get("latency_s"),
+            item.get("error_type"),
+        )
 
     annotate_is_free(results, complete_models, providers_status)
     feed = _feed_production_candidates(
-        results, complete_models, providers_status, partial=bool(pending),
+        results, complete_models, providers_status, partial=partial,
     )
     if feed is not None:
         # Persist only a COMPLETE feed; a partial run already refused above.
@@ -751,17 +860,19 @@ async def test_all_models(
 
     summary = _build_summary(results, len(discovered_models))
     logger.info(
-        "MODEL_TEST_COMPLETE tested=%d available=%d unavailable=%d "
-        "not_configured=%d rate_limited=%d timeout=%d",
-        summary.get("tested", 0), summary.get("available", 0),
-        summary.get("unavailable", 0), summary.get("not_configured", 0),
-        summary.get("rate_limited", 0), summary.get("timeout", 0),
+        "MODEL_TEST_COMPLETE run_id=%s source=%s targets=%d tested=%d "
+        "failed=%d auth_skipped=%d deadline_skipped=%d partial=%s "
+        "duration_s=%.1f",
+        run_id, run_source, summary.get("total", 0), summary.get("tested", 0),
+        summary.get("failed", 0), summary.get("auth_short_circuit", 0),
+        summary.get("deadline_not_attempted", 0), partial,
+        time.monotonic() - started,
     )
 
     return {
         "success": True,
         "tested_at": tested_at,
-        "partial": bool(pending),
+        "partial": partial,
         "providers": [p.__dict__ for p in providers_status],
         "models": discovered_models,
         "results": results,
@@ -780,6 +891,8 @@ def _build_summary(results: list[dict[str, Any]], discovered_count: int) -> dict
         "not_configured": 0,
         "not_tested": 0,
         "not_attempted": 0,
+        "auth_short_circuit": 0,
+        "deadline_not_attempted": 0,
         "discovered": discovered_count,
         "tested": 0,
         "failed": 0,
@@ -800,6 +913,10 @@ def _build_summary(results: list[dict[str, Any]], discovered_count: int) -> dict
             summary["not_configured"] += 1
         elif status == "NOT_ATTEMPTED":
             summary["not_attempted"] += 1
+            if res.get("error_type") == "auth_short_circuit":
+                summary["auth_short_circuit"] += 1
+            else:
+                summary["deadline_not_attempted"] += 1
         elif status == "NOT_TESTED":
             summary["not_tested"] += 1
         elif status == "TIMEOUT":
@@ -847,6 +964,7 @@ async def test_all_models_streaming(
     global_budget: int | None = None,
     on_progress: Callable[[int, int], None] | None = None,
     on_result: Callable[[dict[str, Any]], None] | None = None,
+    source: str = "unknown",
 ) -> dict[str, Any]:
     """Streaming twin of ``test_all_models`` (same targets, same results).
 
@@ -858,6 +976,10 @@ async def test_all_models_streaming(
     the other. ``global_budget`` is accepted and IGNORED.
     """
     _ = global_budget  # deliberately unused: complete coverage
+    run_id = _new_run_id()
+    run_source = _run_source(source)
+    started = time.monotonic()
+    logger.info("MODEL_TEST_RUN_START run_id=%s source=%s", run_id, run_source)
     providers_status = await discover_providers(force_refresh=True)
 
     targets, discovered_models, complete_models = await _build_targets(
@@ -884,29 +1006,14 @@ async def test_all_models_streaming(
                 logger.exception("on_progress callback failed")
         return item
 
-    async def _run_one(target: dict[str, str]) -> dict[str, Any]:
-        try:
-            item = await _run_test_with_semaphore(sem, target, per_model_timeout)
-        except Exception as exc:
-            item = {
-                "provider": target["provider"],
-                "display_name": target["display_name"],
-                "icon": target["icon"],
-                "model": target["model"],
-                "status": "UNKNOWN_ERROR",
-                "error": sanitize_error_message(str(exc)),
-                "latency_s": None,
-                "http_status": None,
-                "retry_after": None,
-                "error_type": type(exc).__name__,
-                "provider_code": None,
-                "finish_reason": None,
-                "capabilities": [],
-            }
-        return await _note(item)
-
-    sem = asyncio.Semaphore(_TEST_CONCURRENCY)
     if not targets:
+        summary = _build_summary([], len(discovered_models))
+        logger.info(
+            "MODEL_TEST_COMPLETE run_id=%s source=%s targets=0 tested=0 "
+            "failed=0 auth_skipped=0 deadline_skipped=0 partial=False "
+            "duration_s=%.1f",
+            run_id, run_source, time.monotonic() - started,
+        )
         return {
             "success": True,
             "tested_at": datetime.now(timezone.utc).isoformat(),
@@ -914,43 +1021,19 @@ async def test_all_models_streaming(
             "providers": [p.__dict__ for p in providers_status],
             "models": discovered_models,
             "results": [],
-            "summary": _build_summary([], len(discovered_models)),
+            "summary": summary,
         }
 
-    tasks = [asyncio.ensure_future(_run_one(t)) for t in targets]
-    done, pending = await asyncio.wait(tasks, timeout=overall_timeout)
-    for task in pending:
-        task.cancel()
+    auth_blocked: set[str] = set()
+    by_index, partial = await _run_targets_bounded(
+        targets, per_model_timeout, overall_timeout, auth_blocked, on_result=_note,
+    )
 
     results: list[dict[str, Any]] = []
-    for idx, task in enumerate(tasks):
-        target_info = targets[idx] if idx < len(targets) else {
-            "provider": "unknown", "display_name": "Unknown", "icon": sym.MEDIA_STICKER, "model": "unknown",
-        }
-        if task in pending:
-            results.append(await _note(_not_attempted_result(target_info)))
-            continue
-        try:
-            item = task.result()
-        except asyncio.CancelledError:
-            continue
-        except Exception as exc:
-            results.append(await _note({
-                "provider": target_info["provider"],
-                "display_name": target_info["display_name"],
-                "icon": target_info["icon"],
-                "model": target_info["model"],
-                "status": "UNKNOWN_ERROR",
-                "error": sanitize_error_message(str(exc)),
-                "latency_s": None,
-                "http_status": None,
-                "retry_after": None,
-                "error_type": type(exc).__name__,
-                "provider_code": None,
-                "finish_reason": None,
-                "capabilities": [],
-            }))
-            continue
+    for index, target in enumerate(targets):
+        item = by_index[index]
+        if item is None:
+            item = await _note(_not_attempted_result(target))
         results.append(item)
 
     # Only AFTER the run do we know which (provider, model) pairs are usable.
@@ -961,18 +1044,28 @@ async def test_all_models_streaming(
     # only — never this feed.
     annotate_is_free(results, complete_models, providers_status)
     feed = _feed_production_candidates(
-        results, complete_models, providers_status, partial=bool(pending),
+        results, complete_models, providers_status, partial=partial,
     )
     if feed is not None:
         # Persist only a COMPLETE feed; a partial run already refused above.
         await candidate_pool.publish(feed)
 
+    summary = _build_summary(results, len(discovered_models))
+    logger.info(
+        "MODEL_TEST_COMPLETE run_id=%s source=%s targets=%d tested=%d "
+        "failed=%d auth_skipped=%d deadline_skipped=%d partial=%s "
+        "duration_s=%.1f",
+        run_id, run_source, summary.get("total", 0), summary.get("tested", 0),
+        summary.get("failed", 0), summary.get("auth_short_circuit", 0),
+        summary.get("deadline_not_attempted", 0), partial,
+        time.monotonic() - started,
+    )
     return {
         "success": True,
         "tested_at": datetime.now(timezone.utc).isoformat(),
-        "partial": bool(pending),
+        "partial": partial,
         "providers": [p.__dict__ for p in providers_status],
         "models": discovered_models,
         "results": results,
-        "summary": _build_summary(results, len(discovered_models)),
+        "summary": summary,
     }

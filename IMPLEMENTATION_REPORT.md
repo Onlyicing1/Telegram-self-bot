@@ -78,10 +78,18 @@ is not repeated; an exhausted window still tries siblings; 413 marks one pair;
 repeated rejections end in an honest failure with no further calls; compatible
 fallback still serves; transient retry and cooldown unchanged.
 
-Focused provider group: 155 passed (`provider_fallback_traffic`,
+Focused group: 233 passed (`provider_fallback_traffic`,
 `dynamic_model_fallback`, `23_provider_mesh`, `ai_fallback_logging`,
 `provider_tool_boundary`, `provider_structured_output`, `17_providers`,
-`model_candidate_pool`).
+`model_candidate_pool`, `task_model_routing`, `taskloom_model_routing`,
+`02_ai_flow`, `06_failure_simulation`, `10_tool_calls`).
+
+Full suite on the merged tree (`30fb478` + this change):
+**8466 passed, 27 skipped, 0 failed**.
+
+`AGENTS.md` §9 records the per-model evidence rules. The branch was merged
+with `origin/main` `30fb478` before delivery; nothing was rebased or
+force-pushed.
 
 ## Remaining limitations
 
@@ -97,313 +105,267 @@ Focused provider group: 155 passed (`provider_fallback_traffic`,
 
 ---
 
-# Implementation Report — Recurring-task request efficiency (2026-12-02)
+# Implementation Report — Outbound Bandwidth Optimizations (Batch 1)
 
-**Base:** `main` `cac17e3` (2026-12-02), integrated by merge before delivery.
-This delivery extends the R1–R3 hot-path work (`8e0b974`) and does not revert
-or duplicate it.
-**Branch:** `freebuff/recurring-requests`
-**Status:** **IMPLEMENTED · TESTED OFFLINE · NOT LIVE VERIFIED.**
+**Date:** 2026-12-12
 
-No SQL was executed, no Supabase schema or row was modified, and no live
-Telegram, AI-provider, Supabase or Render request was made from this workspace.
-Every request count below is derived from the source call graph and exercised
-with transport doubles; it is not a production measurement.
+**Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS), branch `main`
 
----
+**Baseline commit:** `738cf8d01ef3c738bba6dab30de9b084bf4541c3`
 
-## Event-task negative cache — follow-up (2026-12-02)
-
-**Status:** IMPLEMENTED · TESTED OFFLINE · NOT LIVE VERIFIED.
-
-### Root cause
-
-`backend/bot/handlers/task_events.py` registers `events.NewMessage()` without a
-directional filter and, after the private-message gate and the answer resolver,
-always calls `TaskEventDispatcher.handle_event`. The dispatcher called
-`repository.list_event_tasks(owner_id, 20)` before knowing whether any
-event-triggered task existed, so every incoming Telegram message issued one
-PostgREST request (`task_event_query`) that usually returned zero rows.
-
-### Implementation (one file)
-
-`backend/ai/database/task_repository.py`, `SupabaseTaskRepository` only:
-
-- `list_event_tasks` consults an owner-scoped negative entry before querying.
-  The entry is stored only after a durable query returned zero rows, never for
-  a non-empty answer and never for a fallback/memory result.
-- Entry: monotonic deadline (30 s TTL), maximum 32 owners; expired entries are
-  pruned and the oldest evicted, so arbitrary owner ids cannot grow it.
-- The entry is not consulted while `fallback_active` or inside the existing
-  local-resource cooldown, so degradation and outage classification are
-  unchanged and a failure never creates an entry.
-- Write-through invalidation on every successful `create_task` (durable and
-  fallback), every successful `update_task` (definition, schedule type, status,
-  pause/resume; `transition_task` delegates here), and a real `delete_task`
-  removal. Not-found/stale CAS results and validation failures do not
-  invalidate.
-- A generation counter captured at query start is re-checked before storing an
-  empty result; any intervening invalidation discards the stale fill.
-
-No schema, scheduler, event registration, trigger matcher, coordinator,
-executor, notification or answer path changed.
-
-### Request counts (transport doubles)
-
-| Scenario | Before | After |
-|---|---|---|
-| 6 messages, no active event task | 6 | **1** |
-| Message inside the 30 s window | 1 | **0** |
-| First message after expiry | 1 | **1** |
-| ≥1 active event task | 1 | **1** (negative-only; rows never cached) |
-| Immediately after create/resume/schedule change/delete | 1 | **1** (invalidated) |
-| Inside local-resource cooldown | 0 durable attempts | **0** (unchanged) |
-| Genuine store failure | 1 attempt per event | **1 per event** (unchanged) |
-
-These are request counts, not bytes; no bandwidth reduction is claimed or
-measured.
-
-### Tests
-
-New `tests/test_task_event_negative_cache.py` (13 tests) asserts the
-`task_event_query` call-site label count on the real repository with the
-existing memory fallback: repeated empty events, expiry, non-empty never
-cached, creation/pause/resume/schedule-change/deletion visibility, failed
-validation and stale CAS not invalidating, concurrent fill vs creation
-discarded, owner isolation, 32-owner bound, and uncached genuine failures.
-`tests/test_external_call_efficiency.py` keeps its dispatcher contract (one
-repository call per event, never per task) and its table now records the
-negative window.
-
-Focused: 60 passed (`negative cache`, `fallback cooldown`,
-`external call efficiency`, `request optimizations`); all task/todo/event files:
-**1081 passed, 1 failed** (the scheduler test below).
-Full suite: **8247 passed, 27 skipped, 6 failed**. All six failures reproduce
-unchanged on the untouched baseline commit `73fd17a` in a detached worktree:
-`test_database_architecture_doc.py::test_every_migration_file_is_classified_in_the_audit_section`,
-`test_database_setup_order.py::test_the_audited_order_is_recorded_in_the_audit_table`,
-`test_outbound_bandwidth_policy.py::test_utc_month_rollover_ignores_the_previous_month_floor`,
-`test_private_message_db_security.py::test_the_documented_counts_match_the_repository`,
-`test_render_bandwidth_sources_diagnostic.py::test_maybe_run_is_bounded_to_six_hours`,
-`test_task_scheduler.py::test_recovered_interrupted_occurrence_is_picked_up_by_run_once`.
-
-### Not verified
-
-No live Supabase, Telegram, Render or provider request was made; no byte
-saving, PostgREST latency or Render metric was measured. The 30 s TTL is a
-bounded engineering choice. Cross-process/cross-replica writes are not
-invalidated by this process (single-process bot; bounded by the TTL), and an
-outage beginning inside a valid window is first observed at the next post-TTL
-query. Detail: `INVESTIGATION.md` §6 and `ROADMAP.md`.
+**Status:** implemented, measured offline, reviewed, tested and pushed. No
+Supabase SQL, schema change, migration, Render change, environment-variable
+change or live Telegram/provider action was made. No optimization outside this
+batch was started.
 
 ---
 
-## 1. Outcome
+## 1. Scope of the batch
 
-One successful single-action occurrence on the Supabase repository drops from
-**13 to 6** PostgREST requests (notifications off; **14 → 7** with them on) on
-top of the R1–R3 baseline. Measured against the pre-R1–R3 code that is
-**16 → 6** (off) and **16 → 7** (on). A dynamic multi-action AI occurrence
-drops from **2 to 1** provider rounds. Fixed messages remain provider-free and
-still send through the registered `send_message` tool; static Bio and Username
-tasks are unchanged.
+Six outbound-traffic paths plus one correction found by the review:
 
-## 2. Verified diagnosis
+1. Scheduler wake economy (`next_run_hint` skips the due-task query).
+2. Profile engine lifecycle (a stopped engine stops reading its state).
+3. Dashboard log polling (logs are fetched only while the Logs view is open).
+4. Event-task empty cache TTL (30 s → 300 s, write-through invalidated).
+5. Gemini 429 without `Retry-After` (no guessed retry window).
+6. Task model-routing validation (definition-time only).
+7. **Correction:** the scheduler read regression on an idle wake.
 
-- **Fixed message:** `TaskExecutionCoordinator` authorizes generation only when
-  the persisted task has a non-empty `ai_instruction`. A fixed message has
-  none, so its stored `action_snapshot` arguments execute verbatim — zero
-  provider calls before and after.
-- **Dynamic single action:** one provider round per occurrence, prepared ahead
-  inside the 120 s horizon or at the boundary. Unchanged.
-- **Dynamic multi-action:** `prepare_ahead` generated content that
-  `preparation_metadata` (one `PreparedAction`) could never store, then the
-  boundary prepared again. Now the ahead-of-time round is skipped, so one round
-  per occurrence.
-- **Database:** at `cac17e3`, four remaining redundancies were confirmed:
-  `create_occurrence` re-read `ai_tasks`; `claim_occurrence` re-read the
-  occurrence; `transition_occurrence` re-read it again; and a single-action
-  chain wrote the per-action run record before and after its only action.
-  R2 (notifier opt-out) and R3 (one-write advance) were already upstream.
-- **Wake loop:** 3 queries per wake remain, deliberately (see §5).
+All changes are local to the paths below. No second scheduler, executor,
+repository, cache or supervisor was added.
 
-## 3. Implemented changes
+---
 
-### `backend/ai/database/task_repository.py`
+## 2. Exact files changed
 
-- `create_occurrence(..., *, task=None)` uses the task the scheduler already
-  loaded. The task's id/owner are proven against the occurrence payload
-  (`_matching_task`); a mismatch raises `ValueError`. The database foreign key
-  and the `(task_id, occurrence_key)` idempotency read are unchanged.
-- `claim_occurrence(..., *, occurrence=None)` uses the caller's snapshot. The
-  CAS update still filters on `status = occurrence.status`, so a row moved by
-  another writer loses exactly as before; `claimed_at` is preserved.
-- `transition_occurrence(..., *, current=None, **updates)` uses the current
-  row. Transition validation, immutable-field rejection, payload validation and
-  the `status = current.status` CAS predicate are unchanged.
-- Both the in-memory and Supabase implementations take the same optional
-  arguments; the abstract interface is updated. The degraded fallback is called
-  without them, so it re-reads its own row exactly as before.
-- `update_task` and `advance_next_run` are **not** changed here; upstream R3's
-  one-write advance is kept as-is.
-
-### `backend/ai/task_scheduler.py`
-
-- `_process_due_task` passes its loaded task to `create_occurrence`, and
-  `_execute_claimed` passes its occurrence to `claim_occurrence`.
-- The outcome notifier keeps upstream R2: the due row is passed to
-  `notify_persisted`, which proves opt-out without reads.
-- `_prepare_next_ahead` does not create or prepare a future occurrence for a
-  multi-action task.
-
-### `backend/ai/task_execution.py`
-
-- `TaskExecutionCoordinator.execute` passes its claimed occurrence as `current`
-  to terminal, retry, wait-park and question-park transitions.
-- `_execute_chain` writes the per-action run record only for multi-action
-  chains. For one action, the durable claim already records `running` and the
-  terminal/retry/failure write carries the complete run record.
-- `prepare_ahead` returns `None` for a multi-action occurrence **before** any
-  provider call; single-action preparation and persistence are unchanged.
-- Dynamic generation, prepared-action revalidation against the task version,
-  content policy, question/wait/branch handling and result delivery are
-  unchanged.
-
-### `tests/test_task_request_efficiency.py` (new, 10 tests)
-
-Real scheduler/coordinator/executor paths plus the real
-`SupabaseTaskRepository` against a transport double recording every PostgREST
-builder execution:
-
-| Test | Proves |
+| File | Change |
 |---|---|
-| fixed message task | zero provider rounds, one Telegram send, terminal `succeeded` with the action record |
-| dynamic AI task | still generates, exactly once at the boundary |
-| multi-action prepare-ahead | no provider round is spent |
-| single-action prepare-ahead | still prepares and persists |
-| edit after preparation | stale prepared content is rejected and regenerated from the edited definition |
-| create occurrence with loaded task | no `ai_tasks` re-read |
-| claim with snapshot | one CAS update, `status` predicate present |
-| terminal transition with snapshot | one CAS update, `status` predicate present |
-| full single-action run | one task read, one claim, one transition; send once |
-| scheduler reload | no replay, boundary advanced, occurrence still `succeeded` |
+| `backend/ai/task_scheduler.py` | Wake hint reuse and correction; `_run_due_sweeps` now returns `(processed, progressed)`; one `_next_hint()` helper; `_wake_hint_known` flag. |
+| `backend/ai/database/task_repository.py` | `_EVENT_EMPTY_CACHE_TTL_SECONDS` 30 → 300 s; both `next_run_hint` implementations now include a boundary that is already due (the hint can never hide overdue work). |
+| `backend/profile/engine.py` | `stop_cron` unregisters the shared scheduler updater and clears `_registered`. |
+| `backend/ai/providers/gemini.py` | `_retry_after_seconds` returns `int \| None`; `retry_after` metadata is present only when Gemini actually sent the header. |
+| `backend/ai/task_model_routing.py` | `normalize_routing` refuses "fallback on with no alternate" at definition time (`require_catalog=True` only). |
+| `src/App.tsx` | `loadOverview` / `loadLogs` split; the logs effect returns early unless `tab === 'logs'`; `refresh` reloads logs only on the Logs tab. |
+| `tests/test_task_scheduler_next_hint.py` | **New.** Hint contract + read-count tests for all three wake types. |
+| `tests/test_dashboard_log_polling.py` | **New.** Source guard on `src/App.tsx` (not a browser test). |
+| `tests/test_profile_scheduler_inactive.py` | **New.** A stopped engine is unregistered; an active one keeps working. |
+| `tests/test_gemini_rate_limit_no_header.py` | **New.** One 429 without a header issues exactly one request. |
+| `tests/test_task_event_negative_cache.py` | TTL-agnostic boundary assertion (imports the real TTL). |
+| `tests/test_task_routing_snapshot.py` | Stored empty-fallback route stays readable; the same shape is refused for a new write. |
+| `tests/test_taskloom_model_routing.py` | New rejection, legacy-read, and wizard tests. |
+| `IMPLEMENTATION_REPORT.md` | This report (replaced). |
 
-`tests/test_task_request_optimizations.py` (upstream R1–R3) needed one
-mechanical update: its `_ClaimRepo` fake now accepts the optional `occurrence`
-keyword the scheduler passes. No assertion was changed.
+---
 
-### Documentation
+## 3. Scheduler read counts (measured)
 
-- `INVESTIGATION.md`: verified diagnosis at the top; the prior bandwidth
-  investigation is preserved below it.
-- `ROADMAP.md`: B6 follow-up records this second pass.
-- This report replaces the previous file in full; earlier delivery reports
-  remain in Git history.
+Measured with a counting in-memory repository (`list_due_retry_occurrences`,
+`next_run_hint`, `list_due_tasks` each counted), one `run_once(now)` plus the
+`_sleep_seconds()` that follows it, exactly as `run()` calls them. "Before" is
+the file at baseline commit `738cf8d` executed in the same probe process;
+"after" is the working tree. Nothing here is assumed.
 
-## 4. Tests and exact results
+| Wake type | Before | After | Detail (retries / hint / due) |
+|---|---:|---:|---|
+| Future boundary | 3 | **2** | 1 / 1 / 0 |
+| No active scheduled task (idle) | 3 | **3** | 1 / 1 / 1 |
+| Due task | 4 | **5** | 1 / 2 / 2 |
 
-Environment: `/workspace/chats/3ac6db55494250a4a63f4039/.venv/taskenv/bin/python`
-(Python 3.12), run from the delivery worktree after merging `cac17e3`.
+Probe output:
 
-```
-pytest tests/test_task_request_efficiency.py
-→ 10 passed
-
-pytest tests/test_task_request_optimizations.py tests/test_task_request_efficiency.py \
-  tests/test_task_send_execution.py tests/test_task_ai_preparation.py \
-  tests/test_task_prepare_ahead.py tests/test_task_scheduler.py \
-  tests/test_task_restart_recovery.py tests/test_task_repository.py \
-  tests/test_stage16.py tests/test_task_action_chains.py \
-  tests/test_task_durable_wait.py tests/test_task_durable_answer.py \
-  tests/test_task_conditional_branches.py tests/test_task_hardening.py
-→ 356 passed, 1 failed
-
-pytest -q            (full suite)
-→ 8234 passed, 27 skipped, 6 failed (171.6 s)
+```text
+future  before=3 {'retries': 1, 'hint': 1, 'due': 1}  after=2 {'retries': 1, 'hint': 1, 'due': 0} processed=0 sleep=60
+idle    before=3 {'retries': 1, 'hint': 1, 'due': 1}  after=3 {'retries': 1, 'hint': 1, 'due': 1} processed=0 sleep=60
+due     before=4 {'retries': 1, 'hint': 1, 'due': 2}  after=5 {'retries': 1, 'hint': 2, 'due': 2} processed=1 sleep=60
 ```
 
-Failures — all six are pre-existing and unrelated:
+### 3.1 What the correction fixed
 
-1. `test_database_architecture_doc.py::test_every_migration_file_is_classified_in_the_audit_section`
-2. `test_database_setup_order.py::test_the_audited_order_is_recorded_in_the_audit_table`
-3. `test_private_message_db_security.py::test_the_documented_counts_match_the_repository`
-4. `test_task_scheduler.py::test_recovered_interrupted_occurrence_is_picked_up_by_run_once`
-   — its fixture is dated 2026-09-10 and the interval-advance bound is exceeded
-   by the current clock.
-5. `test_outbound_bandwidth_policy.py::test_utc_month_rollover_ignores_the_previous_month_floor`
-   — date-sensitive (written for a November fixture, today is 2026-12-02).
-6. `test_render_bandwidth_sources_diagnostic.py::test_maybe_run_is_bounded_to_six_hours`
-   — reproduced standalone at untouched `cac17e3` in a temporary worktree.
+The batch version read the hint at the start of `run_once` and again inside
+`_sleep_seconds` on every wake that did not skip its due query. That made an
+idle wake cost 4 reads (review measurement) instead of 3. The correction:
 
-```
-python -m compileall -q backend
-→ exit 0
+- `_run_due_sweeps` returns `(processed, progressed)`; `progressed` is true only
+  when at least one task boundary actually advanced.
+- If nothing advanced, `run_once` hands the pre-sweep hint to the sleep, so the
+  sleep makes no second read. `_wake_hint_known` distinguishes "this wake proved
+  there is no hint" from "no hint stored", so an idle wake (hint `None`) also
+  costs one read instead of two.
+- If the sweep advanced a boundary, the old hint is stale by construction. The
+  sweep had to skip its due query on the strength of that hint, and a fresh
+  read is the only way to know the new nearest boundary, so that path keeps one
+  re-read. This is why a due wake is 5, not 4: the alternative — sleeping the
+  fixed 60 s poll — would delay a boundary that lands a few seconds later, and
+  reusing the old (already-due) hint would do the same. Correctness wins over
+  one extra read on a wake that only happens at a boundary.
 
-git diff --check
-→ exit 0
-```
+### 3.2 Semantics preserved
 
-## 5. Deliberately retained
+- Retry processing still runs first, before the hint, on every wake.
+- The hint query and `list_due_tasks` share `status = "active"`, and both
+  repositories' hints now include a boundary that is already due, so a future
+  hint can never hide overdue work.
+- A `TypeError` (naive hint) falls through to the due sweep.
+- A hint failure returns `None`, which also falls through to the due sweep.
+- The sleep stays capped at `WAKE_INTERVAL_SECONDS` (60 s) and floored at
+  `MIN_WAKE_SECONDS`; a non-positive delta returns the poll ceiling.
+- Stale-version rows cannot loop: the sweep stops when nothing advanced.
 
-The 60-second scheduler wake ceiling is unchanged: `next_run_hint` shortens the
-sleep to the nearest boundary, and raising the cap would delay a newly created
-task (no wake signal), a `waiting_answer` resume, or a `retry_pending` backoff.
-The event dispatcher's one `list_event_tasks` per event is a different
-subsystem and was not touched. No cache, second scheduler, worker, loop or
-in-memory task authority was introduced.
+---
 
-## 6. Persistence guarantees (unchanged)
+## 4. Other implementation changes
 
-- **Task definitions remain durable.** Creation, editing, enable/disable,
-  deletion and version bumps still go through the repository; the scheduler
-  re-reads due tasks every wake, and a stale advance snapshot loses its CAS.
-- **Action snapshots remain durable.** `create_occurrence` stores the task's
-  `actions` and `definition_version`; execution reads only that snapshot. The
-  idempotency read returns an existing occurrence instead of inserting a
-  duplicate.
-- **Occurrence state and history remain durable.** Claim CAS, terminal
-  success/failure, `retry_pending`/`retry_at`, `attempt`, `waiting_answer`,
-  per-action run records, result/error metadata and `finished_at` are written by
-  the same transitions as before.
-- **Crash recovery is unchanged.** A `running` occurrence is resolved as
-  `restart_side_effect_uncertain` and never replayed; a pre-created future
-  occurrence is left for its boundary.
-- **Single-action write reduction cannot duplicate a side effect.** The claim
-  already persisted `running`; a crash after the Telegram call still resolves
-  through the uncertain-failure path, not a retry, and a retryable failure
-  still writes its failure record and attempt count. Multi-action chains keep
-  every per-action write.
-- **Duplicate execution remains impossible through the claim CAS**, including
-  with concurrent schedulers, because every claim still filters on the
-  persisted status.
-- **Task edits cannot execute a stale occurrence.** The edit path discards
-  future unstarted occurrences; prepared actions are revalidated against the
-  current definition version; the boundary advance is CAS-guarded.
+### 4.1 Event-task empty cache
 
-## 7. Not verified live
+`_EVENT_EMPTY_CACHE_TTL_SECONDS` is now 300 s. Correctness does not rest on the
+window: every mutation that can change "are there active event tasks" goes
+through the repository's `_invalidate_event_tasks` write-through
+(`create_task`, `update_task`, `delete_task` — durable and fallback paths, only
+on a real change), there is one process-wide `RepositoryManager` with one
+repository, and a degraded store or local-resource cooldown bypasses the cache.
+A global generation counter makes a concurrent read lose its cache write, never
+keep a stale answer.
 
-- No real scheduled occurrence was executed against Telegram.
-- No live Supabase/PostgREST request was issued; counts are builder calls, not
-  measured server-side traffic.
-- No live AI provider was called for a dynamic task.
-- The Render deployment was not inspected; this commit is not claimed deployed.
-- The 60-second wake traffic and the event dispatcher were not profiled live.
+### 4.2 Profile engine lifecycle
 
-## 8. Git delivery
+`ProfileEngine.stop_cron` unregisters its updater from the shared minute
+scheduler when it was registered, and clears `_registered`, so a stopped engine
+performs no state read while another engine keeps the loop alive. Every restart
+path (`bio_service`, `username_service`, `RuntimeSupervisor._resume_*`) goes
+through `engine.start_cron`, which registers again. No await sits between the
+check and the unregister, so `stop_cron` unregisters at most once.
 
-- Feature commit `710ec03` on `freebuff/recurring-requests`, then a merge of
-  `cac17e3`; the merge commit carries this report.
-- Pushed to `origin/main` without force; the remote HEAD is verified after the
-  push with `git fetch`, `git rev-parse origin/main` and
-  `git merge-base --is-ancestor`.
-- The pre-existing uncommitted Intelligent Reaction work in the main chat
-  worktree was not staged, committed, stashed or modified; this delivery was
-  built in a separate linked worktree.
+### 4.3 Dashboard log polling
 
-## 9. Scope boundaries respected
+`/api/logs` is fetched by `loadLogs` only, called from an effect that returns
+early unless the Logs tab is active, and by `refresh` only on that tab. The
+30-second cadence and the overview poll (`/api/saves`, `/api/bio`) are
+unchanged, and the backend `dashboard_reads` gate is untouched.
 
-No schema, migration or SQL change; no direct Supabase modification; no second
-scheduler/worker/loop/executor; no in-memory replacement for task persistence;
-no change to `RuntimeSupervisor`, `ProviderManager`, Dispatcher,
-`ToolRegistry`/`ToolExecutor` ownership, the bandwidth governor, the egress
-attribution layer or the event-task query; no rebase or force-push.
+### 4.4 Gemini 429
+
+A 429 without `Retry-After` now yields `None`, no `retry_after` metadata key,
+and a zero-wait decision inside the `ProviderManager`. The manager stays the
+only retry/cooldown authority: it applies its own bounded cooldown and moves to
+the next candidate instead of resending the same exhausted request. An explicit
+header value is still reported unchanged (bounded 0–3600 s). `gemini.py` has no
+retry loop and no sleep of its own.
+
+### 4.5 Task model-routing validation
+
+"Fallback on with an empty alternate list" is refused when a definition is
+validated (`require_catalog=True`). Every read path passes
+`require_catalog=False` — row mapping, execution snapshot, wizard prefill,
+manager routing — so a route already stored in that shape still loads and still
+executes.
+
+---
+
+## 5. Tests and exact results
+
+| Check | Result |
+|---|---|
+| Focused suites (scheduler ×3, dashboard polling, profile scheduler, Gemini 429, event cache, routing snapshot, Taskloom routing) | **130 passed** |
+| Scheduler-focused run (`test_task_scheduler_next_hint.py`, `test_task_scheduler.py`, `test_task_reliability_repair.py`) | **69 passed** |
+| Full suite (`pytest -q`, `PYTHONPATH=.`) | **8,442 passed, 27 skipped, 3 warnings in 175.68 s** |
+| `npm run build` | exit 0 (`dist/assets/index-Ckk4AK_w.js` 181.04 kB) |
+| `python -m compileall -q backend` | exit 0 |
+| `git diff --check` | exit 0 |
+
+New read-count tests in `tests/test_task_scheduler_next_hint.py`:
+
+- `test_a_future_boundary_wake_costs_two_reads` — 1 retry + 1 hint, no due query.
+- `test_an_idle_wake_with_no_task_costs_three_reads` — 1 retry + 1 hint + 1 due,
+  and the sleep reuses the proven-empty hint.
+- `test_a_due_wake_refreshes_the_hint_it_invalidated` — 2 due queries, exactly
+  one hint re-read after the boundary moved.
+
+---
+
+## 6. Known limitations and unverified behavior
+
+- **The dashboard was not viewed in a browser.** No backend run with real
+  credentials was authorized in this batch. The logs change is verified at
+  source level only (`tests/test_dashboard_log_polling.py` pins the
+  `src/App.tsx` text, so it is sensitive to formatting). Unverified: the actual
+  request count while the tab is closed and reopened.
+- **The bandwidth reduction is not measured live.** The read counts in §3 are
+  in-process measurements against the real scheduler code. No Render, Supabase
+  or Telegram traffic was observed before/after.
+- **A due wake costs one read more than the baseline** (5 vs 4), because the
+  boundary it served invalidated the hint it used. See §3.1.
+- **A stored `fallback: true` with an empty list cannot be re-saved** in that
+  shape: editing such a task fails at save until an alternate model is added or
+  fallback is turned off. It is readable, executable and recoverable from the
+  model page. This is intentional (definition-time validation only).
+- **Cosmetic:** the Logs tab badge shows 0 until the tab is first opened.
+- **Pre-existing, unchanged:** `profile_scheduler.start_cron` returns early
+  while `_task` is set, so a start that lands inside `stop_cron`'s await can
+  leave an engine active with no interval. Not touched by this batch.
+- `tests/test_profile_scheduler_inactive.py` must import `backend.db.client`
+  before the profile package; the circular import
+  (`diagnostics → helper → panels → db.client → diagnostics`) is pre-existing.
+
+---
+
+## 7. Files intentionally left untouched
+
+- `backend/web/app.py` and the optional-traffic gates (`dashboard_reads` and the
+  rest) — unchanged; the backend can still disable these reads entirely.
+- `DATABASE_ARCHITECTURE.md`, `INVESTIGATION.md`, `ROADMAP.md`,
+  `supabase/migrations/`, `AGENTS.md` — no schema, migration or policy change.
+- `backend/ai/providers/manager/manager.py` — the manager is already the only
+  retry authority; no change was needed.
+- `package.json`, `package-lock.json`, `backend/requirements.txt` — no
+  dependency change.
+- Render configuration, environment variables, the Telethon client
+  architecture — untouched. No deploy, no Supabase modification.
+
+---
+
+## 8. Delivery
+
+| Item | Value |
+|---|---|
+| Branch | `main` |
+| Implementation commit (code + tests) | `f5cb660242233f6fa3b41e92f50ee235ed2bd115` — `perf: cut redundant outbound reads in scheduler, profile and dashboard` |
+| Report commit | The commit that adds this report. It is the tip of `main`; its literal SHA is printed by `git log -1 --format=%H` (a report cannot contain the hash of the commit that carries it, so it is not embedded here). |
+| Push | `git push` through the connected GitHub repository to `origin/main` — normal push, no force, no rebase, no history rewrite |
+| `origin/main` after push | Equal to local `HEAD` of `main` (the report commit). Verified with `git fetch origin`, `git rev-parse origin/main`, `git rev-parse HEAD` and `git merge-base --is-ancestor HEAD origin/main` (exit 0). |
+| Files in the implementation commit | exactly the 13 code/test files listed in §2 — this report is the only file in the report commit |
+| Final working tree | clean — no modified, staged or untracked files |
+
+## 9. Telethon traffic instrumentation
+
+Changed files:
+- `backend/runtime/telethon_traffic.py` (new)
+- `tests/test_telethon_traffic.py` (new)
+- `backend/bot/client.py`
+- `backend/helper/client.py`
+- `backend/runtime/diagnostics.py`
+- `IMPLEMENTATION_REPORT.md`
+
+Implementation:
+- `backend/bot/client.py` and `backend/helper/client.py` call `telethon_traffic.instrument_client` before connecting.
+- `backend/runtime/telethon_traffic.py` wraps each client's existing `_connection` factory. That covers the main sender, exported senders, and CDN connections.
+- Each created connection has `Connection.send` and `Connection.recv` wrapped. Separate self and helper outbound/inbound counters are kept.
+- Outbound bytes are counted after `Connection.send` accepts a frame into its queue.
+- Inbound bytes are counted after `Connection.recv` successfully returns data.
+- TCPFull framing headers and TCP/IP/TLS headers are excluded.
+- One aggregate `TELETHON_TRAFFIC` line is emitted every 300 seconds by the existing diagnostics loop.
+- No payload, message content, ID, session data, or credential is logged.
+- No new client, connection, task, listener, scheduler, or update loop is created.
+
+Tests:
+- `tests/test_telethon_traffic.py` → **10 passed**.
+- `tests/test_telethon_traffic.py tests/test_07_diagnostics.py tests/test_runtime_diagnostics_classification.py tests/test_bandwidth_panel.py` → **67 passed**.
+- `py_compile` on every changed Python file and `git diff --check` → exit 0.
+
+Limitations:
+- Outbound counts are enqueue-time, not confirmed socket-write time.
+- Inbound counts are recv-return time, not confirmed application delivery.
+- The known Telethon `set_proxy()` incompatibility remains: replacing `client._connection` with a callable breaks `issubclass(self._connection, TcpMTProxy)`. No `set_proxy` call site exists in the repository.
+- Counters are in-memory and reset after each 300-second report.
+- No `RENDER_EGRESS` identifier exists; the existing Render bandwidth diagnostics use `OUTBOUND_BANDWIDTH_*`.
+- The counters do not match Render-billed egress.
