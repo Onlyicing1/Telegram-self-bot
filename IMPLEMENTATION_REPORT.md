@@ -933,3 +933,85 @@ Added, all inside the same module and the same five-minute flush:
   store was added.
 - No deployed measurement was compared with Render's service-level egress, so
   bandwidth is **not** yet attributed to sources in production.
+
+---
+
+# Implementation Report — Scheduled-message exclusion on the batched reaction engine (2026-12-14)
+
+**Status:** IMPLEMENTED · TESTED OFFLINE · NOT LIVE VERIFIED.
+
+No live Telegram, Supabase or provider request was made from this workspace.
+All checks ran against in-process fakes and the local test suite.
+
+## What was ported
+
+Intelligent Reaction must not evaluate a message that a claimed scheduled
+Taskloom occurrence emitted. The backed-up local implementation
+(`refs/backups/2026-12-14/primary-worktree`, commit `7a1f320`) enforced that on
+the old single-message engine. This change ports ONLY that behavior to the
+current batched engine on `origin/main` (`19abd0f`).
+
+`backend/services/scheduled_message_origin.py` is a process-local registry of
+exact `(chat_id, message_id)` pairs. A pair is recorded only from the trusted
+`SCHEDULED_OCCURRENCE_EXTRA` marker that `TaskExecutionCoordinator` writes from
+runtime state, and only when Telegram returned a usable identity. The map is
+bounded (512 entries) and expires entries after 1800 seconds. Text, a
+destination alone, a time window or a cadence can never suppress a message.
+
+Recording callers on the current tree:
+
+- `SendMessageTool` records a scheduled `send_message` action.
+- `AskOwnerTool` records a scheduled question.
+- `TaskExecutionCoordinator._deliver_result` records a result delivery.
+- `RuntimeSupervisor._notify_sender` records an outcome notification.
+
+`process_outgoing_message` checks the registry FIRST, after the existing owner
+and inline-origin gates. The check runs before the dedup registry, pending
+input, settings, probability draw, catalog read, provider resolution, the
+coalescing queue and the AI request. A scheduled message returns
+`skipped_scheduled_task` and costs nothing. Because the gate is before
+`_submit`, it can never join an in-flight or future batch.
+
+## What was not ported, and why
+
+The backup also contained per-message stage timing (`_EvaluationTimer`,
+`_log_timing`, catalog cache statistics) and a lazy `reply_loader`. The current
+engine sends several independent messages in ONE provider request and ONE
+catalog read. Those stages are shared, so a per-message duration would be an
+invented allocation, not a measurement. `reply_loader` belonged to the old
+single-message execution path and has no batch equivalent. Both remain in the
+verified backup and are intentionally absent here. No upstream reaction logic
+was removed or rewritten.
+
+## Files changed
+
+| File | Change |
+|---|---|
+| `backend/services/scheduled_message_origin.py` | new bounded exact-identity registry |
+| `backend/services/intelligent_reaction_service.py` | provenance gate + `skipped_scheduled_task` |
+| `backend/ai/tools/message.py` | record a scheduled send |
+| `backend/ai/tools/question.py` | record a scheduled question |
+| `backend/ai/task_execution.py` | record a scheduled result delivery |
+| `backend/runtime/supervisor.py` | record a scheduled outcome notification |
+| `tests/test_intelligent_reaction_scheduled_exclusion.py` | 11 focused regression tests |
+| `INVESTIGATION.md`, `IMPLEMENTATION_REPORT.md` | verified facts |
+
+## Tests actually run
+
+| Command | Result |
+|---|---|
+| `pytest tests/test_intelligent_reaction_scheduled_exclusion.py -q` | **11 passed** |
+| `pytest tests/test_intelligent_reaction.py tests/test_task_send_execution.py tests/test_task_durable_answer.py tests/test_task_execution.py -q` | **171 passed** |
+| Full suite `pytest tests -q` | **8537 passed, 27 skipped, 0 failed** (200.74 s) |
+| `py_compile` on the changed modules | exit 0 |
+| `git diff --check` | exit 0 |
+
+## Limits
+
+- Telethon normally filters the client's own outgoing updates from handler
+dispatch. The registry makes exclusion explicit for any delivery path that
+does reach `events.NewMessage` (difference replay, a second worker, a client
+upgrade). It is process-local and does not survive a restart.
+- The registry cannot suppress a message whose send returned no usable
+identity. That is reported and nothing is recorded, rather than guessing.
+- No live delivery or reaction was observed.

@@ -805,3 +805,56 @@ What changed upstream and mattered:
 
 Not verified: no live Telegram, provider or database request was made. All
 results come from the local test suite and source review.
+
+---
+
+## 14. Scheduled-message exclusion on the batched reaction engine (2026-12-14)
+
+Intelligent Reaction must never evaluate a Telegram message that a claimed
+scheduled Taskloom occurrence emitted. The exclusion now exists on the current
+`origin/main` (`19abd0f`) architecture; it was ported from the backed-up local
+state commit `7a1f320` (`refs/backups/2026-12-14/primary-worktree`, not part of
+this history).
+
+**Trusted identity, not a pattern.** `backend/services/scheduled_message_origin.py`
+keeps a process-local, bounded (`MAX_ENTRIES = 512`), expiring (`TTL_S = 1800`)
+map of the exact `(chat_id, message_id)` pairs that this process sent for a
+claimed occurrence. `note_scheduled_send(sent)` records a pair only when the
+send returned a usable identity. `is_scheduled_message(chat_id, msg_id)` is
+read-only and idempotent. Text, destination alone, cadence and wording are
+never consulted, so a manual message with identical text or in the same chat
+has a different id and stays eligible.
+
+**Trusted marker only.** The marker `SCHEDULED_OCCURRENCE_EXTRA` is written by
+`TaskExecutionCoordinator` from runtime state into `ToolContext.extra`
+(`backend/ai/task_execution.py`). It never comes from model output or a task
+argument. The recording callers on the current tree are:
+
+| Caller | Message it records |
+|---|---|
+| `SendMessageTool` (`backend/ai/tools/message.py`) | a scheduled `send_message` action |
+| `AskOwnerTool` (`backend/ai/tools/question.py`) | a scheduled question |
+| `TaskExecutionCoordinator._deliver_result` (`backend/ai/task_execution.py`) | an opted-in result delivery |
+| `RuntimeSupervisor._notify_sender` (`backend/runtime/supervisor.py`) | an outcome notification |
+
+**Gate placement.** `intelligent_reaction_service.process_outgoing_message`
+checks the registry after the owner and inline-origin checks and BEFORE the
+dedup registry, pending-input state, settings, probability draw, catalog read,
+provider resolution, coalescing queue and AI request. A scheduled message
+therefore costs no Intelligent Reaction resource and can never enter a batch.
+It returns the stable status `skipped_scheduled_task`.
+
+**Not ported — the old timing feature.** The backed-up engine also measured
+per-message stages (`_EvaluationTimer`, `_log_timing`, catalog cache stats) and
+lazily loaded replied text through `reply_loader`. The current engine evaluates
+several independent messages in ONE provider request and ONE catalog read, so a
+shared stage has no per-message duration; inventing an allocation would report
+numbers the system did not measure. `reply_loader` was an optimisation of the
+old single-message flow and does not map onto the batch contract. Both stay in
+the backup, unported. The batch engine itself is unchanged.
+
+**Verified offline.** 11 focused tests pass in
+`tests/test_intelligent_reaction_scheduled_exclusion.py`; the existing
+reaction/task suites pass (171); the full suite reports 8537 passed, 27 skipped,
+0 failed. `py_compile` and `git diff --check` exit 0. No live Telegram, provider
+or database request was made.

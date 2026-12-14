@@ -550,7 +550,14 @@ class RuntimeSupervisor:
             async def _notify_sender(owner: int, message: str) -> object:
                 if not self.client or owner != self.owner_id:
                     raise RuntimeError("notification sender unavailable")
-                return await TelegramAPI(self.client).send_message(owner, message)
+                sent = await TelegramAPI(self.client).send_message(owner, message)
+                # An outcome notification is also a message emitted by task
+                # execution: record its exact identity so Intelligent Reaction
+                # never evaluates it.
+                from backend.services.scheduled_message_origin import note_scheduled_send
+
+                note_scheduled_send(sent)
+                return sent
 
             notification_service = TaskNotificationService(_notify_sender, self.owner_id)
             outcome_notifier = TaskOutcomeNotifier(
