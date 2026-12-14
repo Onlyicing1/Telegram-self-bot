@@ -769,3 +769,39 @@ live catalog.
 | `TASK_MODEL_ROUTING_UNAVAILABLE` from catalog validation | **No.** It is the manager's empty-eligibility path. |
 | Exact runtime skip reason | **Unproven.** The log omits the matrix. |
 | Task #22 live recovery | **Not claimed and not verified.** |
+
+---
+
+## 13. Reconciliation of the two pending changes (2026-12-14)
+
+Two local commits were prepared before `origin/main` moved from `7ad2476` to
+`0991c8c`. They were not pushed: remote main did not contain them. Both were
+replayed onto `0991c8c`.
+
+| Change | Status after reconciliation | Why |
+|---|---|---|
+| `e53e60e` — fill the Telegram context window with eligible messages | Kept, ported unchanged | The remote main does not page the surround window at all; it still reads exactly 10 raw rows and filters afterwards |
+| `4722c31` — AI request latency trace | Kept, three conflicts resolved | The remote main rewrote the conversation stage and `run_sync_db`; the trace wraps the NEW code |
+
+What changed upstream and mattered:
+
+- `0991c8c` scopes history and reply resolution per chat and adds a reply chain
+  of up to 15 messages. Its handler now excludes the replied-to message, its
+  parent and every chain ancestor from the surround window, so the starvation
+  the context fix addresses became more likely, not less.
+- `0991c8c` changed `Dispatcher` stage 1 (chat-scoped `get_session`,
+  `restore_history`, `add_user_message`) and the stage-5 assistant write. The
+  latency commit's spans on those two calls conflicted. Resolution keeps the
+  chat-scoped arguments inside the span, and the span's `count` metadata comes
+  from `restore_history`'s returned row count.
+- `7f8aa65` / `28d9128` added the egress-restriction handling inside
+  `run_sync_db`. The latency commit had replaced that `try/except` with its own
+  `failed` flag. Resolution keeps the restriction observation, the
+  `CancelledError` re-raise and the `failed` attribution in one block; a
+  cancelled round trip is attributed to the request but not counted as a failed
+  database call.
+- `30fb478` (Telethon traffic instrumentation) is unrelated: it counts socket
+  bytes per 300 s. It does not measure request latency and did not overlap.
+
+Not verified: no live Telegram, provider or database request was made. All
+results come from the local test suite and source review.

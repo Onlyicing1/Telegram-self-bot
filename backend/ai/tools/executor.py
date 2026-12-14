@@ -41,6 +41,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from backend.ai import latency as ai_latency
 from backend.ai.tools.base import ToolResult, requires_owner_confirmation
 from backend.helper import symbols as sym
 from backend.ai.tools import lifecycle as tool_events
@@ -130,6 +131,40 @@ class ToolExecutionResult:
         }
 
 
+#: Errors that mean the tool was NEVER executed (rejected before the call).
+#: They are attributed as ``skipped``, never as a failed execution, so a report
+#: cannot count a validation refusal as tool time.
+_NOT_EXECUTED_ERRORS = frozenset({
+    "missing_name",
+    "malformed_arguments",
+    "not_found",
+    "confirmation_required",
+})
+
+
+def _record_tool_latency(result: ToolExecutionResult, round_no: int) -> None:
+    """Attribute ONE tool's measured duration/outcome to the active trace."""
+    outcome = ai_latency.OUTCOME_OK
+    reason = ""
+    if result.needs_confirmation:
+        outcome = ai_latency.OUTCOME_SKIPPED
+        reason = "confirmation_required"
+    elif result.error in _NOT_EXECUTED_ERRORS:
+        outcome = ai_latency.OUTCOME_SKIPPED
+        reason = result.error or "not_executed"
+    elif not result.success:
+        outcome = (
+            ai_latency.OUTCOME_TIMEOUT if result.error == "timeout"
+            else ai_latency.OUTCOME_FAILED
+        )
+        reason = result.error or ""
+    ai_latency.record_stage(
+        "tool_execution", result.latency_ms, outcome,
+        tool=result.tool_name or "unknown", round=round_no,
+        reason=reason,
+    )
+
+
 class ToolExecutor:
     """Executes tool calls from provider responses.
 
@@ -188,12 +223,18 @@ class ToolExecutor:
                     error="max_tools_exceeded",
                     detail=f"index={i + 1} limit={MAX_TOOLS_PER_TURN}",
                 )
-                results.append(ToolExecutionResult(
+                skipped_result = ToolExecutionResult(
                     tool_name=str(call.get("name", "") or call.get("tool", "") or "(unknown)"),
                     success=False,
                     message="Tool call limit reached for this turn.",
                     error="max_tools_exceeded",
-                ))
+                )
+                results.append(skipped_result)
+                ai_latency.record_stage(
+                    "tool_execution", 0.0, ai_latency.OUTCOME_SKIPPED,
+                    tool=skipped_result.tool_name, round=round_no,
+                    reason="max_tools_exceeded",
+                )
                 continue
 
             tool_name = call.get("name", "") or call.get("tool", "")
@@ -211,6 +252,7 @@ class ToolExecutor:
                 call, owner_id, session_id, ctx,
                 round_no=round_no, call_index=i,
             )
+            _record_tool_latency(result, round_no)
             results.append(result)
 
         return results
@@ -246,9 +288,11 @@ class ToolExecutor:
                     "ToolExecutor: status callback failed for '%s': %s",
                     tool_name, type(exc).__name__,
                 )
-        return await self._execute_single(
+        result = await self._execute_single(
             call, owner_id, session_id, ctx, confirmed=True, round_no=round_no
         )
+        _record_tool_latency(result, round_no)
+        return result
 
     async def _execute_single(
         self,

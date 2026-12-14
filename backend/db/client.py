@@ -265,20 +265,33 @@ async def run_sync_db(fn, *args, timeout=_DB_TIMEOUT, egress_label="", **kwargs)
         _get_db_executor(), _timed_db_call, fn, args, kwargs, egress_label
     )
     started = time.monotonic()
+    failed = False
     try:
         result = await guarded_await(coro, name=f"db:{op_name}", timeout=timeout)
     except asyncio.CancelledError:
+        # A cancelled round trip is not a failed one: the request itself was
+        # cancelled, and the trace reports that outcome.
         raise
     except BaseException as exc:
-        # Classify a provider restriction from the failure itself. The
-        # exception is re-raised unchanged, so every caller keeps its
-        # existing error/fallback behaviour.
+        # Attribute the failed round trip to the AI request, then classify a
+        # provider restriction from the failure itself. The exception is
+        # re-raised unchanged, so every caller keeps its existing
+        # error/fallback behaviour.
+        failed = True
         restriction.observe_exception(exc)
         raise
     else:
         restriction.note_success()
         return result
     finally:
+        # Attribute the round trip to the active AI request (a no-op outside
+        # one), so database time is part of the measured answer latency.
+        try:
+            from backend.ai import latency as ai_latency
+
+            ai_latency.note_db((time.monotonic() - started) * 1000.0, failed=failed)
+        except Exception:
+            pass
         # Attribute the round trip to the callback click currently being served,
         # when there is one. A no-op for every other caller (startup, tasks, AI
         # persistence), so this adds no bookkeeping outside the click path.

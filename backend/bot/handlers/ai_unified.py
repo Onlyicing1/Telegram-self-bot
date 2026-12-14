@@ -48,6 +48,7 @@ from backend.bot.handlers.guard import is_owner
 from backend.diagnostics import record_event
 from backend.runtime.tracer import trace
 from backend.ai import diagnostics as ai_diag
+from backend.ai import latency as ai_latency
 
 logger = logging.getLogger(__name__)
 
@@ -891,6 +892,19 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
     request_message_id = getattr(getattr(event, "message", None), "id", None)
     rid = ai_diag.new_request_id()
     ai_diag.register_start(rid, owner_id=owner_id)
+    # The trace starts at the Telegram update receipt, so the dispatch work the
+    # handler already did is part of the measured request, not a blind spot.
+    received_at = ai_latency.take_update_at()
+    latency_trace = ai_latency.begin(rid, started_at=received_at)
+    if received_at:
+        ai_latency.record_stage(
+            "telegram_update", (time.perf_counter() - received_at) * 1000.0
+        )
+    else:
+        # No receipt marker (a test harness or a direct call): "not measured"
+        # must never look like "measured 0 ms".
+        ai_latency.mark_skipped("telegram_update", "no_receipt_marker")
+    trace_outcome = "unknown"
     logger.info("AI_REQUEST_START id=%s owner=%d", rid, owner_id)
     logger.info(
         "TELEGRAM_CHAT_RESOLVE id=%s chat_id=%s request_message_id=%s",
@@ -902,19 +916,29 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
     _PREFETCHED_CONFIG.set(None)
     engine = _get_engine()
     if engine is None:
+        trace_outcome = "rejected"
+        for skipped in ("config_load", "telegram_context", "ai_engine"):
+            ai_latency.mark_skipped(skipped, "no_engine")
+        ai_latency.mark_skipped("telegram_delivery", "no_engine")
         try:
             await event.edit(_format_error(prompt_text, "AI engine not available.", show_question))
         except Exception as exc:
             logger.error("AI handler: failed to edit error state (no engine): %s", exc)
         ai_diag.register_end(rid)
+        ai_latency.finish(latency_trace, outcome="rejected")
         logger.info("AI_REQUEST_END id=%s", rid)
         return
 
     sem = _get_concurrency_semaphore()
     try:
-        await asyncio.wait_for(sem.acquire(), timeout=_AI_TIMEOUT)
+        async with ai_latency.stage("semaphore_wait"):
+            await asyncio.wait_for(sem.acquire(), timeout=_AI_TIMEOUT)
     except asyncio.TimeoutError:
+        trace_outcome = "rejected"
+        ai_latency.mark_skipped("ai_engine", "concurrency_limit")
+        ai_latency.mark_skipped("telegram_delivery", "concurrency_limit")
         ai_diag.register_end(rid)
+        ai_latency.finish(latency_trace, outcome="rejected")
         logger.warning("AI handler: rejecting request id=%s (concurrency limit reached)", rid)
         try:
             await event.edit(_format_error(
@@ -931,7 +955,8 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
     try:
         ai_diag.set_stage(rid, "CONFIG_LOAD")
         logger.info("AI_CONFIG_LOAD_START id=%s", rid)
-        await _restore_config(owner_id, config=config)
+        async with ai_latency.stage("config_load"):
+            await _restore_config(owner_id, config=config)
         ai_diag.mark_success("CONFIG_LOAD")
         logger.info("AI_CONFIG_LOAD_END id=%s", rid)
 
@@ -953,9 +978,16 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
         # One bounded Telegram read per request, threaded forward as a snapshot;
         # no later layer (ContextBuilder, PromptBuilder, dispatcher, tools,
         # delivery) reads these messages again.
-        telegram_context = await _load_telegram_chat_context(
-            client, request_chat_id, request_message_id, reply_context, tz_str,
-        )
+        async with ai_latency.stage("telegram_context") as context_span:
+            telegram_context = await _load_telegram_chat_context(
+                client, request_chat_id, request_message_id, reply_context, tz_str,
+            )
+            context_span.add_meta(
+                messages=(
+                    len(telegram_context.messages)
+                    if telegram_context is not None else 0
+                )
+            )
         request = AIRequest(
             session_id=session_id,
             user_message=prompt_text,
@@ -982,9 +1014,20 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
         except Exception as exc:
             logger.warning("AI handler: failed to edit thinking state: %s", exc)
 
-        result = await asyncio.wait_for(
-            engine.execute(request, status_callback=_status_callback),
-            timeout=request.timeout_s or _AI_EXECUTE_TIMEOUT,
+        async with ai_latency.stage("ai_engine"):
+            result = await asyncio.wait_for(
+                engine.execute(request, status_callback=_status_callback),
+                timeout=request.timeout_s or _AI_EXECUTE_TIMEOUT,
+            )
+        result_metadata = result.metadata or {}
+        ai_latency.set_meta(
+            provider=result.provider or None,
+            model=result.model or None,
+            provider_calls=int(result_metadata.get("provider_call_count", 0) or 0),
+            provider_retries=int(result_metadata.get("retry_count", 0) or 0),
+            tool_calls=int(result_metadata.get("tool_call_count", 0) or 0),
+            finish_state=str(result_metadata.get("finish_state", "") or None),
+            failure_type=str(result_metadata.get("failure_type", "") or None),
         )
         record_event("ai", "execute", 0, "SUCCESS" if result.success else "FAILED",
                      f"provider={result.provider}")
@@ -1016,6 +1059,8 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
             if wizard is not None:
                 ai_diag.set_stage(rid, "TASK_WIZARD")
                 if await _open_task_wizard(event, client, owner_id, wizard):
+                    trace_outcome = "success"
+                    ai_latency.mark_skipped("telegram_delivery", "task_wizard")
                     ai_diag.mark_success("TASK_WIZARD")
                     logger.info(
                         "AI_EXEC_TRACE request_id=%s stage=task_wizard_opened reason=%s",
@@ -1046,6 +1091,8 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                     "AI_EXEC_TRACE request_id=%s stage=delete_silent tools=%s",
                     rid, tools,
                 )
+                trace_outcome = "success"
+                ai_latency.mark_skipped("telegram_delivery", "silent_delete")
                 ai_diag.set_stage(rid, "DELETE_SILENT")
                 ai_diag.mark_success("DELETE_SILENT")
                 try:
@@ -1087,14 +1134,23 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                 # A media answer is ONE logical result: delivered as ONE
                 # controlled response (the complete result attached when it
                 # cannot fit one message), never as one message per page.
-                delivery_result = await deliver_single_message(
-                    event, display_prompt, response_text, show_question,
-                    client=client, notes=tuple(notes),
-                )
+                async with ai_latency.stage("telegram_delivery") as delivery_span:
+                    delivery_result = await deliver_single_message(
+                        event, display_prompt, response_text, show_question,
+                        client=client, notes=tuple(notes),
+                    )
+                    delivery_span.add_meta(
+                        chunks=delivery_result.chunks_delivered
+                    )
             else:
-                delivery_result = await deliver_response(
-                    event, display_prompt, response_text, show_question,
-                )
+                async with ai_latency.stage("telegram_delivery") as delivery_span:
+                    delivery_result = await deliver_response(
+                        event, display_prompt, response_text, show_question,
+                    )
+                    delivery_span.add_meta(
+                        chunks=delivery_result.chunks_delivered
+                    )
+            trace_outcome = "success" if delivery_result.success else "failed"
             if delivery_result.success:
                 ai_diag.mark_success("TELEGRAM_REPLY")
             logger.info(
@@ -1124,6 +1180,8 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                 fallback_used=bool(meta.get("fallback_used", False)),
             )
         elif result.errors or result.response:
+            trace_outcome = "failed"
+            ai_latency.mark_skipped("telegram_delivery", "provider_failure")
             logger.info(
                 "AI_PROVIDER_FAILURE id=%s provider=%s model=%s",
                 rid, result.provider, result.model,
@@ -1140,6 +1198,8 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                 except Exception:
                     pass
         else:
+            trace_outcome = "failed"
+            ai_latency.mark_skipped("telegram_delivery", "empty_result")
             error_msg = _describe_empty_result(result)
             final_text = _format_error(display_prompt, error_msg, show_question)
             try:
@@ -1148,6 +1208,8 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                 logger.warning("AI handler: failed to edit no-response error: %s", exc)
 
     except asyncio.TimeoutError:
+        trace_outcome = "timeout"
+        ai_latency.mark_skipped("telegram_delivery", "timeout")
         # The module constant, never ``request.timeout_s``: an earlier bounded
         # await in this block can raise TimeoutError before the request object
         # exists.
@@ -1164,9 +1226,11 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
             logger.error("AI handler: failed to edit timeout error: %s", exc)
 
     except asyncio.CancelledError:
+        trace_outcome = "cancelled"
         raise
 
     except Exception as exc:
+        trace_outcome = "failed"
         logger.exception("AI handler error: %s (id=%s)", exc, rid)
         trace("AI_HANDLER_ERROR", error=str(exc))
         error_text = _format_error(display_prompt, _humanize_error(str(exc)), show_question)
@@ -1178,6 +1242,7 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
     finally:
         ai_diag.register_end(rid)
         sem.release()
+        ai_latency.finish(latency_trace, outcome=trace_outcome)
         logger.info("AI_REQUEST_END id=%s", rid)
 
 
@@ -1216,6 +1281,7 @@ def register(client, owner_id: int, tz_str: str):
 
     @client.on(events.NewMessage(outgoing=True))
     async def ai_unified_handler(event):
+        ai_latency.begin_update()
         if not is_owner(event, owner_id):
             return
 

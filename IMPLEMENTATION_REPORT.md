@@ -632,3 +632,126 @@ Limitations:
 - Counters are in-memory and reset after each 300-second report.
 - No `RENDER_EGRESS` identifier exists; the existing Render bandwidth diagnostics use `OUTBOUND_BANDWIDTH_*`.
 - The counters do not match Render-billed egress.
+
+## 10. Telegram surrounding-context window (reconciled onto chat-scoped history)
+
+Changed files:
+- `backend/ai/conversation/telegram_context.py`
+- `tests/test_telegram_chat_context.py`
+- `IMPLEMENTATION_REPORT.md`
+
+Problem: the reader issued exactly `MAX_CONTEXT_MESSAGES` (10) raw rows and
+filtered them afterwards. Rows that are never eligible — the AI's own in-place
+answers (durable provenance marker), the triggering message, and every id the
+request already carries — could fill the whole first page, so the surrounding
+block arrived empty or short while ordinary older messages existed.
+
+Fix:
+- `_is_eligible()` is the ONE predicate (anchor, excluded ids, cross-chat guard,
+  AI provenance). The reader and `build_chat_context()` both use it, so they
+  cannot disagree.
+- `_read_eligible_window()` pages backwards from the oldest id read so far,
+  at most `MAX_READ_PAGES` (3) reads, and stops early on a short page (the chat
+  has no more history). The window size, per-message text and total-text bounds
+  are unchanged.
+- A repeated page-boundary message is dropped by id, so a client that repeats
+  the boundary row cannot duplicate a surrounding line.
+- The whole read keeps its `FETCH_TIMEOUT_S` (3 s) wall-clock bound. A failure,
+  timeout or unusable anchor still yields the empty snapshot, and the AI request
+  continues.
+
+Interaction with the newer per-chat change (`0991c8c`): the handler now excludes
+the replied-to message, its parent and every ancestor of the reply chain (up to
+15 ids), and sessions are per `(owner, chat)`. That makes the starvation worse,
+not better, so this fix is still needed and its predicate covers the larger
+exclude set. No upstream paging behaviour exists to conflict with.
+
+Tests (`tests/test_telegram_chat_context.py`, 36 tests):
+- the original 35 context tests, including the paging, dedupe and cross-chat
+  guards;
+- new `test_a_reply_chain_outside_the_window_still_yields_messages`: a first
+  page that is entirely reply-chain ids still yields the 10 ordinary older
+  messages in one extra read, and no excluded id reaches the block.
+
+## 11. AI request latency trace
+
+Changed files:
+- `backend/ai/latency.py` (new)
+- `backend/bot/handlers/ai_unified.py`
+- `backend/ai/engine/dispatcher.py`
+- `backend/ai/tools/executor.py`
+- `backend/db/client.py`
+- `tests/test_ai_latency_instrumentation.py`
+- `IMPLEMENTATION_REPORT.md`
+
+What it is: ONE process-wide trace per AI request, keyed by the existing
+`ai_diag.new_request_id()`. It uses `time.perf_counter()` (monotonic) end to end
+and holds the trace in a `ContextVar`, so `create_task`, `wait_for` and nested
+awaits share the same id without passing a parameter. One structured
+`AI_LATENCY_TRACE` line is emitted when the request finishes, and a bounded
+in-memory deque keeps recent snapshots. Nothing is persisted and no schema
+changes.
+
+Stages:
+- handler: `telegram_update` (receipt → dispatch), `semaphore_wait`,
+  `config_load`, `telegram_context`, `ai_engine`, `telegram_delivery`;
+- dispatcher (depth 1 inside `ai_engine`): `ai_history_restore`,
+  `context_build`, `prompt_build`, `provider_request` (one per actual call,
+  with `call` and `attempt`), `conversation_update`;
+- executor: `tool_execution` (one per tool call, with `tool` and outcome);
+- database: `run_sync_db` adds its round trip to `db_calls` / `db_ms` in a
+  `finally` block, so DB time is part of the measured answer.
+
+Nesting: a `depth` context variable is injected by the module (never by a
+caller), printed only when greater than 0, and a closing child records its
+parent. Top-level stage durations therefore add up to `total_ms`; nested stages
+are part of their parent and must not be added again.
+
+Attribution rules:
+- a stage that ran records `ok`, `failed`, `timeout` or `cancelled`;
+- a stage that deliberately did not run is recorded as skipped with a short
+  reason (`no_engine`, `concurrency_limit`, `task_wizard`, `silent_delete`,
+  `provider_failure`, `empty_result`, `timeout`, `no_receipt_marker`,
+  `rate_limited`, `confirmation_round_trip`, `media_analysis`);
+- a provider retry is a second `provider_request` stage with a higher
+  `attempt`, never a longer single stage;
+- a tool call that never executed is `tool_execution` with outcome `skipped`
+  and a reason (`missing_name`, `malformed_arguments`, `not_found`,
+  `confirmation_required`);
+- `take_update_at()` consumes the receipt marker once, so a second request
+  cannot inherit the first request's start time; a request with no marker
+  reports `telegram_update` as skipped, never as a 0 ms stage.
+
+Example line (arithmetic checked by a test that parses this exact line):
+
+```
+AI_LATENCY_TRACE id=9f3a1c7d2e40 outcome=success total_ms=1619.8 stage_count=11 dropped=0 skipped=0 provider=gemini model=gemini-2.5-flash provider_calls=2 provider_retries=0 tool_calls=0 db_calls=6 db_ms=48.2 stages=telegram_update:1.8:ok,semaphore_wait:0.3:ok,config_load:12.4:ok,telegram_context:41.6:ok(messages=10),ai_history_restore:26.7:ok(depth=1,count=50),context_build:1.2:ok(depth=1),prompt_build:8.9:ok(depth=1),provider_request:1498.3:ok(depth=1,attempt=1,call=primary),conversation_update:0.6:ok(depth=1),ai_engine:1536.9:ok,telegram_delivery:26.8:ok(chunks=1)
+```
+
+Top-level stages: 1.8 + 0.3 + 12.4 + 41.6 + 1536.9 + 26.8 = 1619.8 =
+`total_ms`. Nested stages are inside `ai_engine`:
+26.7 + 1.2 + 8.9 + 1498.3 + 0.6 = 1535.7 <= 1536.9.
+
+Privacy: the trace and the log line carry a random correlation id, stage names,
+durations, outcomes, counts, provider and model names, and bounded-safe reasons
+only. They never carry owner or user ids, chat or message ids, message text,
+prompts, tool arguments, payloads or credentials. `None` metadata is dropped
+instead of printed.
+
+`summary()` P50/P95 scope: percentiles are computed over the snapshots kept in
+the bounded deque of THIS process, on top-level `total_ms` only. They cover the
+requests that finished in that process since it started (or since the deque
+filled), not a durable history; they mix success, failure, timeout and
+cancellation; they do not split per provider or per chat; and a restart clears
+them.
+
+Tests (`tests/test_ai_latency_instrumentation.py`, 26 tests): timing and
+correlation, nesting depth, child tasks, concurrent request isolation, skip and
+failure attribution, retries, per-tool outcomes, refused tool calls, the
+consumed receipt marker, the `run_sync_db` attribution across the await
+boundary, the documented example arithmetic, and the reconciled case where the
+history stage keeps `chat_id` while recording `count`.
+
+Instrumentation is observation only: every stage is a no-op outside a trace,
+errors inside the trace are swallowed, and no measured value changes what the
+pipeline returns.

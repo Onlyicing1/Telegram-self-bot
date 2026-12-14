@@ -54,6 +54,7 @@ from backend.ai.engine.metrics import EngineMetrics
 from backend.ai.engine.result import EngineResult
 from backend.ai.engine.telemetry import telemetry
 from backend.ai import language as language_ai
+from backend.ai import latency as ai_latency
 from backend.ai.memory.limits import MEMORY_READ_TIMEOUT_S
 from backend.ai.prompt.builder import PromptBuilder
 from backend.ai.proactive import PROACTIVE_AUTHORIZED_RULES, has_proactive_authorization
@@ -329,6 +330,11 @@ class Dispatcher:
             except asyncio.CancelledError:
                 elapsed = time.perf_counter() - started_at
                 provider_total_elapsed += elapsed
+                ai_latency.record_stage(
+                    "provider_request", elapsed * 1000.0,
+                    ai_latency.OUTCOME_CANCELLED, call=call_label,
+                    attempt=provider_call_count,
+                )
                 try:
                     from backend.ai import diagnostics as ai_diag
                     ai_diag.update_request(
@@ -352,6 +358,16 @@ class Dispatcher:
             except Exception as exc:
                 elapsed = time.perf_counter() - started_at
                 provider_total_elapsed += elapsed
+                ai_latency.record_stage(
+                    "provider_request", elapsed * 1000.0,
+                    (
+                        ai_latency.OUTCOME_TIMEOUT
+                        if isinstance(exc, asyncio.TimeoutError)
+                        else ai_latency.OUTCOME_FAILED
+                    ),
+                    call=call_label,
+                    attempt=provider_call_count,
+                )
                 try:
                     from backend.ai import diagnostics as ai_diag
                     ai_diag.update_request(
@@ -376,6 +392,14 @@ class Dispatcher:
             provider_total_elapsed += elapsed
             candidate_metadata = candidate.metadata or {}
             candidate_failure = _provider_failure_type(candidate)
+            ai_latency.record_stage(
+                "provider_request",
+                elapsed * 1000.0,
+                ai_latency.OUTCOME_OK if candidate.success else ai_latency.OUTCOME_FAILED,
+                call=call_label,
+                attempt=provider_call_count,
+                failure_type=candidate_failure or None,
+            )
             try:
                 from backend.ai import diagnostics as ai_diag
                 ai_diag.update_request(
@@ -422,6 +446,8 @@ class Dispatcher:
             while window and now_mono - window[0] > 60.0:
                 window.popleft()
             if len(window) >= 10:
+                ai_latency.mark_skipped("provider_request", "rate_limited")
+                ai_latency.mark_skipped("tool_execution", "rate_limited")
                 logger.warning(
                     "AI_REQUEST_RATE_LIMITED owner=%s count=%d", owner_id, len(window)
                 )
@@ -472,11 +498,13 @@ class Dispatcher:
                     session_id=request.session_id or None,
                     chat_id=conversation_chat_id,
                 )
-            await self._conversation.restore_history(
-                owner_id=request.owner_id,
-                session_id=session.session_id,
-                chat_id=conversation_chat_id,
-            )
+            async with ai_latency.stage("ai_history_restore") as history_span:
+                restored = await self._conversation.restore_history(
+                    owner_id=request.owner_id,
+                    session_id=session.session_id,
+                    chat_id=conversation_chat_id,
+                )
+                history_span.add_meta(count=int(restored or 0))
             if request.user_message:
                 self._conversation.add_user_message(
                     owner_id=request.owner_id,
@@ -536,6 +564,9 @@ class Dispatcher:
                 request, rid, status_callback, start, metadata,
             )
             if confirmation is not None:
+                ai_latency.mark_skipped("prompt_build", "confirmation_round_trip")
+                ai_latency.mark_skipped("provider_request", "confirmation_round_trip")
+                ai_latency.mark_skipped("tool_execution", "confirmation_round_trip")
                 return confirmation
 
         # ── Deterministic media request (BEFORE any prompt construction) ──
@@ -551,6 +582,9 @@ class Dispatcher:
                 request, rid, status_callback, start, metadata,
             )
             if media is not None:
+                ai_latency.mark_skipped("prompt_build", "media_analysis")
+                ai_latency.mark_skipped("provider_request", "media_analysis")
+                ai_latency.mark_skipped("tool_execution", "media_analysis")
                 return media
 
         # ── Stage 2: Prompt Builder ──
@@ -564,7 +598,8 @@ class Dispatcher:
             tool_block = ""
             if tools_allowed and self._tool_registry and not self._tool_registry.is_empty():
                 tool_block = self._render_tool_schemas(self._tool_registry.list_schemas())
-            conversation_context = await self._build_context(request, session)
+            async with ai_latency.stage("context_build"):
+                conversation_context = await self._build_context(request, session)
             # The Telegram surrounding-message snapshot is request-scoped and
             # already fetched (exactly once) by the activation handler. It is
             # attached HERE, so the ContextBuilder stays a pure assembler and
@@ -573,10 +608,11 @@ class Dispatcher:
                 conversation_context = replace(
                     conversation_context, telegram_chat=request.telegram_context
                 )
-            prompt_package = self._prompt_builder.build(
-                conversation_context,
-                tool_block=tool_block,
-            )
+            async with ai_latency.stage("prompt_build"):
+                prompt_package = self._prompt_builder.build(
+                    conversation_context,
+                    tool_block=tool_block,
+                )
             safe_call(self._hooks, "after_prompt", prompt_package)
             metadata["stages"].append("prompt_builder")
         except Exception as exc:  # noqa: BLE001
@@ -1362,12 +1398,13 @@ class Dispatcher:
 
         # ── Stage 5: Conversation Update ──
         try:
-            if response.success and response.text:
-                self._conversation.add_assistant_message(
-                    owner_id=request.owner_id,
-                    content=response.text,
-                    chat_id=conversation_chat_id,
-                )
+            async with ai_latency.stage("conversation_update"):
+                if response.success and response.text:
+                    self._conversation.add_assistant_message(
+                        owner_id=request.owner_id,
+                        content=response.text,
+                        chat_id=conversation_chat_id,
+                    )
             metadata["stages"].append("conversation_update")
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"conversation_update: {exc}")
@@ -1493,6 +1530,16 @@ class Dispatcher:
             (result.metadata or {}).get("candidates_attempted", "-"),
             failure_type or "-",
             latency,
+        )
+
+        ai_latency.set_meta(
+            provider=result.provider or None,
+            model=result.model or None,
+            provider_calls=provider_call_count,
+            provider_retries=retry_count,
+            tool_calls=len(all_tool_results),
+            finish_state=finish_state,
+            failure_type=failure_type or None,
         )
 
         safe_call(self._hooks, "after_response", result)
@@ -2613,6 +2660,7 @@ class Dispatcher:
     ) -> EngineResult:
         """Build a failure EngineResult, record metrics AND telemetry."""
         latency = time.perf_counter() - start
+        ai_latency.record_stage("error", 0.0, ai_latency.OUTCOME_FAILED, label=stage)
         msg = f"{stage}: {exc}"
         errors.append(msg)
         metadata.setdefault("stages", []).append(stage)
