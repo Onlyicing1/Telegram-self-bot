@@ -755,3 +755,68 @@ history stage keeps `chat_id` while recording `count`.
 Instrumentation is observation only: every stage is a no-op outside a trace,
 errors inside the trace are swallowed, and no measured value changes what the
 pipeline returns.
+
+---
+
+# Task #22 (`Update Bio`) — verification (2026-12-14)
+
+**Status:** VERIFIED COMPLETE IN SOURCE AND TESTS. No production code or test
+was changed. This section is the only change.
+
+**Base:** `origin/main` `5c22f992b106f5d3d09bd7c23042f28c03418341`. The local
+working tree is 136 commits behind and carries unrelated pending work, so every
+check below ran in a detached worktree of `origin/main`; the dirty tree was not
+touched.
+
+## What Task #22 is (repository evidence)
+
+`INVESTIGATION.md` (origin/main) defines it: the production Taskloom task id 22,
+label `Update Bio`, stores manual routing `gemini/gemini-3.5-flash` while the
+owner-wide configuration uses `gemini/gemini-3.5-flash-lite`. Runtime logs showed
+`TASK_MODEL_ROUTING_UNAVAILABLE` and `Supabase due task query failed`, although
+the query had succeeded. Section 11 of that report lists the required fix.
+
+## Requirement-by-requirement result
+
+| # | Requirement | Status | Evidence |
+|---|---|---|---|
+| 1 | Stored routes read without the live catalog | **Done** | `task_repository.py:432` maps with `normalize_routing(..., require_catalog=False)`; `test_stored_live_only_model_reads_without_any_catalog`, `test_stored_manual_route_survives_restart_and_due_query` (task id 22) |
+| 2 | Catalog membership is status-aware | **Done** | `task_model_routing.catalog_snapshot` marks a list authoritative only for discovery status `ok` + source `api`; `model_discovery` records the failing status instead of caching the curated list as the catalog |
+| 3 | Row mapping separated from transport | **Done** | `TaskRepositoryMappingError`, `_map_record`/`_map_rows` applied after the transport `try` in `list_due_tasks` (`task_repository.py:1432-1440`); `test_mapping_error_is_not_a_supabase_transport_failure` |
+| 4 | Precise routing reason per condition | **Done** | `ROUTING_REASON_*` taxonomy (`task_model_routing.py:47-53`); tests for invalid, not_registered, cooling, attempted, request_failed |
+| 5 | Provider matrix and reason persisted | **Done** | `TaskPreparationError.routing_reason`/`provider_matrix` (`task_execution.py:228-280`, `467-479`); `test_failed_execution_persists_matrix_and_routing_reason` |
+| 6 | Relationship to the durable candidate pool | **Partial, documented** | Definition-time validation still needs an authoritative catalog and reports `catalog_unavailable` (pinned by `test_catalog_unavailable_is_distinct_from_invalid_structure`). The Test Modules pool is never treated as a catalog. The second clause — accept a pool-proven pair while discovery is empty — is **not implemented**. It does not affect Task #22, whose route is already stored and now read structurally. |
+| 7 | Empty fallback list is not exhaustion | **Done** | `manager.py:1878-1896`: manual route with no configured fallbacks returns `no_remaining_configured_candidate` and `fallback_exhausted=False`; `test_empty_configured_fallback_list_is_not_exhaustion` |
+| 8 | Occurrence snapshot stays immutable and is not re-derived | **Done** | `test_occurrence_snapshot_is_deep_copied_and_immutable`; execution normalizes the snapshot structurally (`task_execution.py:2310`) |
+| 9 | Focused regression tests added | **Done** | `tests/test_task_routing_reliability.py` (556 lines) plus the snapshot and model-routing suites |
+
+## Bio execution path (unchanged, reviewed)
+
+`Menu` → Bio panel (`backend/bot/handlers/bio.py`) → `bio_service.do_text` /
+`do_template` / `do_mood` → `_apply_profile` → `bio_guardian.guard_bio_mutation`
+→ `UpdateProfileRequest(about=...)` → `update_bio_state(last_bio=...)`.
+Scheduled updates use `profile.scheduler` → `ProfileEngine.updater` → the same
+single `UpdateProfileRequest`, also behind the guardian. The stored-routing
+defect was upstream of this path (the task row could not be read), so no Bio
+code needed a change.
+
+## Tests actually run
+
+Python 3.12.3, telethon 1.43.0, dependencies from `backend/requirements.txt`.
+
+| Command (in the `origin/main` worktree) | Result |
+|---|---|
+| `pytest tests/test_task_routing_reliability.py tests/test_task_routing_snapshot.py tests/test_task_model_routing.py tests/test_preparation_failure_diagnosis.py -q` | **64 passed** |
+| `pytest tests/test_15_bio_username.py tests/test_bio_guardian.py tests/test_bio_source_display.py tests/test_current_bio_determinism.py tests/test_get_bio_full_profile.py -q` | **91 passed** |
+| `pytest tests/test_taskloom_model_routing.py tests/test_task_wizard.py -q` | **61 passed** |
+| `py_compile` on the routing, repository, execution, discovery, manager, bio and profile modules | exit 0 |
+
+The full suite was not run: no implementation change was made, so the focused
+groups above are the required verification.
+
+## Not verified live
+
+No Supabase row was read, no occurrence was claimed or executed, no provider
+request was made, and no Telegram profile was read or changed. The deployed
+build was not inspected. Task #22 recovery in production remains unproven until
+its next occurrence runs.
