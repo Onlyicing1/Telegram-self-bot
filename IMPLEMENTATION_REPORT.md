@@ -820,3 +820,116 @@ No Supabase row was read, no occurrence was claimed or executed, no provider
 request was made, and no Telegram profile was read or changed. The deployed
 build was not inspected. Task #22 recovery in production remains unproven until
 its next occurrence runs.
+
+---
+
+# Implementation Report — Application-response egress attribution (2026-12-14)
+
+**Status:** IMPLEMENTED · TESTED OFFLINE · NOT COMPARED WITH RENDER.
+
+This pass verified the existing attribution module against `origin/main` and
+closed its last uninstrumented outbound seam: the HTTP responses this process
+serves. No Render setting, environment variable, deployment, schema or SQL was
+changed.
+
+## Correction to the earlier investigation
+
+The earlier report was produced from a working tree **136 commits behind**
+`origin/main` and concluded that no `RENDER_EGRESS_ATTRIBUTION` implementation
+existed. That conclusion was wrong for the current tree. `origin/main` contains
+`backend/observability/egress_attribution.py` (commit `7842c0a`), its call-site
+labelling (`cac17e3`), and `backend/runtime/telethon_traffic.py`. This pass
+reused that one module rather than adding a second measurement system, because
+the task also requires reusing existing instrumentation and forbids a second
+scheduler, client or update loop.
+
+## Verified existing seams (source read)
+
+| Source | Boundary | Function |
+|---|---|---|
+| Telegram self transport | Telethon `Connection.send` / `recv`, counting subclass | `telegram_connection_class` |
+| Telegram helper transport | same, separate category | `telegram_connection_class` |
+| Telegram uploads | Telethon cumulative `progress_callback` | `TelegramUploadTracker` |
+| Telegram downloads | completed payload path/bytes, INBOUND | `record_telegram_download` |
+| Supabase | `httpx` request/response event hooks on `HTTP1Session` | `sync_client_kwargs("supabase_rest", ...)` |
+| Each AI provider | `httpx` hooks with the provider name as a closed label | `async_client_kwargs("ai_provider", self.name)` |
+| AI discovery | same hooks, `ai_discovery` category | `request_category(...)` |
+| STT / TTS providers | same hooks, `stt_provider` / `tts_provider` | `sync_/async_client_kwargs` |
+| Render API | same hooks, `render_api` | `async_client_kwargs("render_api", "render")` |
+| Other HTTP | `other_known_http` fallback category | `_safe_category` |
+
+Request bodies use `Content-Length` (exact; a chunked body is reported
+unmeasured). Response bodies are INBOUND and counted only as consumed. Neither
+reads, copies or logs a payload.
+
+## The missing seam: application responses
+
+Every response this process serves (`/health`, `/api/*`, `/assets/*`, `/guide/*`,
+SPA fallback, including `FileResponse` and streamed bodies) left the process
+unmeasured. Render bills those bytes.
+
+Added, all inside the same module and the same five-minute flush:
+
+- **Category** `app_http_response`, with fixed route-class labels `health`,
+  `api`, `assets`, `guide`, `spa`. No path, query, header or body can become a
+  label.
+- **`AppResponseMiddleware`** — pure ASGI middleware. It forwards every message
+  unchanged and adds only `len()` of each `http.response.body` chunk, so nothing
+  is buffered and streaming stays streaming. One operation per response is
+  recorded when the app returns; a response that never started is
+  `unmeasured_operations`, a stream cut by a disconnect keeps the bytes it
+  actually emitted and is marked failed, and a nested second copy is a
+  pass-through (scope marker) so retries or duplicated wrapping cannot double
+  count.
+- **Process totals** — flat `process_totals` / `process_transport_totals`
+  accumulated since process start, never rolled by the month boundary and
+  cleared only by restart or `reset()`. The five-minute totals line now carries
+  `process_exact_payload_bytes`, `process_exact_inbound_bytes`,
+  `process_operation_count` and `process_transport_outbound_bytes`.
+- **Wiring** — `backend/web/app.py` adds the middleware once, at import. It is a
+  pass-through unless `RENDER_EGRESS_ATTRIBUTION` is exactly `1`.
+
+## Files changed
+
+- `backend/observability/egress_attribution.py` — category, labels, middleware,
+  process totals, docstring.
+- `backend/web/app.py` — add the middleware.
+- `tests/test_egress_asgi.py` (new, 12 tests).
+- `AGENTS.md` — the env row now names the ASGI response seam.
+- `IMPLEMENTATION_REPORT.md` — this section.
+
+## Emitted format (unchanged shape, new category)
+
+```
+[RENDER_EGRESS] window=... category=app_http_response label=api exact_payload_bytes=N ... scope=process
+[RENDER_EGRESS] window=... totals ... month_exact_payload_bytes=N process_exact_payload_bytes=N process_exact_inbound_bytes=N process_operation_count=N process_transport_outbound_bytes=N render_monthly_bytes=... note=application_payload_only_not_render_bandwidth
+[EGRESS_ATTRIBUTION_REPORT] window=... method=telethon_transport+http_body coverage=partial ... residual_bytes=... note=transport_excludes_tcp_tls_dns_retransmits
+```
+
+## Tests actually run
+
+| Command | Result |
+|---|---|
+| `pytest tests/test_egress_asgi.py tests/test_egress_attribution.py tests/test_egress_nat_attribution.py tests/test_render_bandwidth_panel.py tests/test_bandwidth_panel.py -q` | **112 passed** |
+| `pytest tests/test_69_guide_site.py tests/test_optional_traffic_control.py tests/test_13_model_selection.py tests/test_model_tester.py -q` | **119 passed** |
+| Full suite `pytest tests -q` | **8526 passed, 27 skipped, 0 failed** (197.51 s) |
+| `py_compile` on the changed modules | exit 0 |
+| `git diff --check` | exit 0 |
+
+## Remaining blind spots
+
+- Render's own NAT/egress metric remains authoritative. Application counters
+  exclude TLS records, TCP/IP headers, retransmissions, DNS and any traffic
+  from code paths that bypass the instrumented clients.
+- Telegram transport counts framed MTProto payload, not wire bytes; upload
+  payload counters and transport counters are separate channels and are never
+  added together.
+- HTTP request bodies with unknown length (chunked/streamed) are reported as
+  unmeasured, not estimated.
+- Application responses are counted when handed to the server's `send`; the
+  server's own buffering means bytes accepted can slightly differ from bytes
+  acknowledged on the wire.
+- Counters are process-local and lost on restart; no database or telemetry
+  store was added.
+- No deployed measurement was compared with Render's service-level egress, so
+  bandwidth is **not** yet attributed to sources in production.

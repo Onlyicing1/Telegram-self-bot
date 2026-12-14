@@ -12,11 +12,16 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from backend.db import client as db_client
 from backend.health import snapshot as health_snapshot
+from backend.observability import egress_attribution as egress
 from backend.services import settings_service
 
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="LifeOS", docs_url=None, redoc_url=None)
+# Measurement only, and a pass-through unless RENDER_EGRESS_ATTRIBUTION=1.
+# Counting here covers every response this process serves (API, health,
+# static assets, SPA fallback) including streamed bodies.
+app.add_middleware(egress.AppResponseMiddleware)
 
 _DIST = Path(__file__).parent.parent / "dist"
 # The public guide website: a standalone static site, served read-only. It is
