@@ -238,7 +238,9 @@ layer — an execution interface, never just a text response.
 - **Delete** (`🗑`) → reply-from / recent / manual-id modes.
 - **List** (`📋`) and **Find** (`🔍`) — browse/search saved items.
 - **Database** (`🗄`) — DB maintenance.
-- **AI** (`🧠`) — provider/model/settings/status/diagnostics + trigger-word config.
+- **AI** (`🧠`) — provider/model/settings/status/diagnostics + trigger-word config;
+  its Settings surface links to Model fallback (automatic fallback on/off,
+  consecutive-failure threshold, quarantine duration).
 - **Taskloom** (under AI) — the task list keeps its detail view and adds a
   bounded multi-select view: each row toggles the exact task id at the version
   rendered on that page, selection survives pagination, and Pause / Resume /
@@ -548,6 +550,26 @@ error.
   required before the factory registers it), and `you` (web-search
   capability, never a chat engine). Provider selection and fallback live
   in `backend/ai/providers/`.
+- **Shared automatic model fallback**: `ProviderManager` remains the single
+  owner of selection, retry, cooldown and quarantine. The selected primary
+  model is always tried first. When it fails, the manager tries models proven
+  `AVAILABLE` by Model Testing (`model_tester._feed_production_candidates` →
+  `set_model_candidates`, persisted in the existing `ai_model_candidates:v1`
+  `bot_settings` document and restored at boot). Manual task routes keep their
+  configured primary/fallback order, then append that shared tested pool (so a
+  stored empty-fallback route such as Task #22 works without a task-row edit);
+  untested, failed, disabled, unavailable or quarantined models are never
+  selected, and provider capabilities/tools are checked per request. The health
+  tracker keeps per-provider state AND per-model failure streaks/quarantine:
+  repeated consecutive failures quarantine that `(provider, model)` for the
+  configured duration; success resets the streak; expiry makes the primary
+  eligible again. Model-scoped rate limits/timeouts cool or quarantine only the
+  pair, while auth, account quota and multi-model provider outages keep
+  provider-wide scope. The owner sets Automatic Fallback, Consecutive Failures
+  Before Quarantine and Quarantine Duration in Settings → AI → Model Fallback;
+  values persist in the existing `ai_automatic_fallback:v1` `bot_settings`
+  document (`backend/ai/fallback_settings.py`), apply to the live manager
+  immediately and load at boot — no schema change, env change or redeploy.
 - **Web search capability**: the `you` provider (You.com Search API,
   env `YDC_API_KEY`) is a retrieval capability, not a chat LLM — it is
   never selected as a reasoning engine and serves results only through

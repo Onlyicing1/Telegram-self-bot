@@ -712,13 +712,12 @@ def proven_usable_candidates(
     """Map provider -> model ids PROVEN AVAILABLE by this diagnostic run.
 
     Production eligibility is a Test Modules RESULT, never a discovery
-    side effect: only ``status == "AVAILABLE"`` qualifies. An untested
-    model (e.g. cut by the diagnostic budget) or a failed one is never
-    silently equivalent to a usable model. Ordering reuses the same
-    deterministic free-first selector order; ids without discovery
-    metadata keep a stable trailing alphabetical order. Each provider's
-    configured/default model is dropped because the router already tries
-    it first. Dummy is never a candidate.
+    side effect: only live ``status == "AVAILABLE"`` qualifies. An untested
+    model or a failed one is never silently equivalent to a usable model.
+    Ordering reuses the same deterministic free-first selector order; ids
+    without discovery metadata keep a stable trailing alphabetical order.
+    Each provider's configured/default model is dropped because the router
+    already tries it first. Dummy is never a candidate.
     """
     usable: dict[str, list[str]] = {}
     for item in results:
@@ -789,6 +788,11 @@ def _feed_production_candidates(
                 continue
             published[p.name] = list(feed.get(p.name, []))
             pm.set_model_candidates(p.name, published[p.name])
+        for provider, models in feed.items():
+            if provider in published or provider == "dummy":
+                continue
+            published[provider] = list(models)
+            pm.set_model_candidates(provider, published[provider])
         return published
     except Exception as exc:
         logger.warning("Candidate-pool feed skipped: %s", exc)

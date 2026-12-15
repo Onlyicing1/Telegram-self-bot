@@ -169,12 +169,17 @@ class ProviderHealthTracker:
         "_last_failure_category",
         "_model_until",
         "_model_failures",
+        "_model_quarantine_until",
+        "_failure_threshold",
+        "_quarantine_seconds",
     )
 
     def __init__(
         self,
         default_concurrency: int = 4,
         concurrency_overrides: dict[str, int] | None = None,
+        failure_threshold: int | None = None,
+        quarantine_seconds: float | None = None,
     ) -> None:
         self._cooldown_until: dict[str, float] = {}
         self._disabled: set[str] = set()
@@ -187,6 +192,33 @@ class ProviderHealthTracker:
         self._last_failure_category: dict[str, str] = {}
         self._model_until: dict[tuple[str, str], float] = {}
         self._model_failures: dict[tuple[str, str], int] = {}
+        self._model_quarantine_until: dict[tuple[str, str], float] = {}
+        self._failure_threshold = max(
+            1,
+            int(failure_threshold if failure_threshold is not None else QUARANTINE_AFTER_FAILURES),
+        )
+        self._quarantine_seconds = max(
+            0.0,
+            float(quarantine_seconds if quarantine_seconds is not None else QUARANTINE_SECONDS),
+        )
+
+    def configure_policy(
+        self,
+        *,
+        failure_threshold: int | None = None,
+        quarantine_seconds: float | None = None,
+    ) -> None:
+        """Apply the owner's runtime quarantine policy (no restart needed)."""
+        if failure_threshold is not None:
+            self._failure_threshold = max(1, int(failure_threshold))
+        if quarantine_seconds is not None:
+            self._quarantine_seconds = max(0.0, float(quarantine_seconds))
+
+    def failure_threshold(self) -> int:
+        return self._failure_threshold
+
+    def quarantine_seconds(self) -> float:
+        return self._quarantine_seconds
 
     # ── State ──
 
@@ -249,12 +281,12 @@ class ProviderHealthTracker:
         self._consecutive_failures[name] = n
         self._last_failure_category[name] = category
 
-        if n >= QUARANTINE_AFTER_FAILURES:
-            self._quarantine_until[name] = time.monotonic() + QUARANTINE_SECONDS
+        if n >= self._failure_threshold:
+            self._quarantine_until[name] = time.monotonic() + self._quarantine_seconds
             self._cooldown_until.pop(name, None)
             logger.warning(
                 "PROVIDER_QUARANTINED provider=%s failures=%d seconds=%.0f",
-                name, n, QUARANTINE_SECONDS,
+                name, n, self._quarantine_seconds,
             )
             return ProviderHealthState.QUARANTINED
 
@@ -312,7 +344,11 @@ class ProviderHealthTracker:
     def model_state(self, name: str, model: str) -> str:
         if not model:
             return ProviderHealthState.HEALTHY
-        until = self._model_until.get((name, model))
+        key = (name, model)
+        q_until = self._model_quarantine_until.get(key)
+        if q_until is not None and time.monotonic() < q_until:
+            return ProviderHealthState.QUARANTINED
+        until = self._model_until.get(key)
         if until is not None and time.monotonic() < until:
             return ProviderHealthState.COOLING_DOWN
         return ProviderHealthState.HEALTHY
@@ -329,6 +365,12 @@ class ProviderHealthTracker:
     def model_failure_streak(self, name: str, model: str) -> int:
         return self._model_failures.get((name, model), 0)
 
+    def model_quarantine_remaining(self, name: str, model: str) -> float:
+        until = self._model_quarantine_until.get((name, model))
+        if until is None:
+            return 0.0
+        return max(0.0, until - time.monotonic())
+
     def record_model_failure(
         self,
         name: str,
@@ -336,11 +378,25 @@ class ProviderHealthTracker:
         category: str = "unknown",
         retry_after: float | None = None,
     ) -> str:
-        """Cool down ONE (provider, model) pair; the provider keeps its state."""
+        """Cool down or quarantine ONE (provider, model) pair.
+
+        The provider keeps its state. Consecutive failures on the pair open
+        its model circuit for the configured quarantine duration; after that
+        the pair is eligible again and a success resets the streak.
+        """
         if not model:
             return ProviderHealthState.HEALTHY
         key = (name, model)
-        self._model_failures[key] = self._model_failures.get(key, 0) + 1
+        n = self._model_failures.get(key, 0) + 1
+        self._model_failures[key] = n
+        if n >= self._failure_threshold:
+            self._model_quarantine_until[key] = time.monotonic() + self._quarantine_seconds
+            self._model_until.pop(key, None)
+            logger.warning(
+                "PROVIDER_MODEL_QUARANTINED provider=%s model=%s failures=%d seconds=%.0f",
+                name, model, n, self._quarantine_seconds,
+            )
+            return ProviderHealthState.QUARANTINED
         if category == "rate_limited" and retry_after is not None:
             seconds = float(retry_after)
         else:
@@ -364,8 +420,15 @@ class ProviderHealthTracker:
         if not model:
             return
         key = (name, model)
+        was_quarantined = (
+            self._model_quarantine_until.get(key) is not None
+            and time.monotonic() < self._model_quarantine_until.get(key, 0.0)
+        )
         self._model_until.pop(key, None)
+        self._model_quarantine_until.pop(key, None)
         self._model_failures.pop(key, None)
+        if was_quarantined:
+            logger.info("PROVIDER_MODEL_RECOVERED provider=%s model=%s", name, model)
 
     # ── Concurrency ──
 

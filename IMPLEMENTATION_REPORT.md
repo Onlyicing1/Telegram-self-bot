@@ -1,32 +1,56 @@
-# Implementation Report — Outbound Bandwidth Optimizations (Batch 1)
+# Implementation Report — Shared Automatic Model Fallback and Recovery
 
-**Date:** 2026-12-12
+**Date:** 2026-12-15
 
 **Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS), branch `main`
 
-**Baseline commit:** `738cf8d01ef3c738bba6dab30de9b084bf4541c3`
+**Baseline commit:** `f6d6e6240ce088cd6c4e520aecb5ef1a403c35a8`
 
-**Status:** implemented, measured offline, reviewed, tested and pushed. No
-Supabase SQL, schema change, migration, Render change, environment-variable
-change or live Telegram/provider action was made. No optimization outside this
-batch was started.
+**Status:** implemented, tested and documented. No Supabase schema change,
+migration or SQL was made. No Render setting, environment variable or
+deployment was changed. No live provider or Telegram UI behavior is claimed as
+verified here.
 
 ---
 
-## 1. Scope of the batch
+## 1. What changed
 
-Six outbound-traffic paths plus one correction found by the review:
+The existing `ProviderManager` now owns one shared automatic fallback and
+recovery policy on top of the existing Model Testing results:
 
-1. Scheduler wake economy (`next_run_hint` skips the due-task query).
-2. Profile engine lifecycle (a stopped engine stops reading its state).
-3. Dashboard log polling (logs are fetched only while the Logs view is open).
-4. Event-task empty cache TTL (30 s → 300 s, write-through invalidated).
-5. Gemini 429 without `Retry-After` (no guessed retry window).
-6. Task model-routing validation (definition-time only).
-7. **Correction:** the scheduler read regression on an idle wake.
+1. **Primary priority** — the explicitly selected model is attempted first.
+   A healthy primary is never replaced. Manual and automatic routing order
+   stay intact.
+2. **Shared tested fallback pool** — Model Testing still publishes only live
+   `AVAILABLE` results through `set_model_candidates` (and the durable
+   `ai_model_candidates:v1` document restored at boot). `ProviderManager`
+   now also appends that pool after a manual task route's configured primary
+   and fallbacks, so a stored empty-fallback route such as Task #22 can use
+   tested models without editing its task row. Untested, failed, cached,
+   disabled, unavailable and quarantined models are never selected.
+3. **Configurable per-model quarantine** — `ProviderHealthTracker` tracks
+   consecutive failures per `(provider, model)`. Reaching the configured
+   threshold quarantines only that pair for the configured duration; the
+   model is skipped completely while quarantined and becomes eligible again
+   when it expires. A confirmed success resets the streak. Provider-wide
+   auth/quota/outage failures keep provider-wide scope; model-scoped rate
+   limits and timeouts do not quarantine the whole provider.
+4. **Bounded fallback** — each eligible pair is attempted at most once per
+   request (outside the existing one-retry policy), repeats are excluded by
+   `attempted_candidates`, and exhaustion returns the existing honest failure
+   with the matrix and errors. A manual empty-fallback route reports
+   `fallback_exhausted: true` only when the shared tested pool was actually
+   attempted and failed.
+5. **Settings UI** — Settings → AI → Model fallback exposes:
+   - Automatic Fallback (default On);
+   - Consecutive Failures Before Quarantine (default 5, range 1–20);
+   - Quarantine Duration (default 600 s, range 1–86400 s).
+   Values validate before writing, persist in the existing `bot_settings`
+   JSON document `ai_automatic_fallback:v1`, apply to the live manager
+   immediately, and load at startup through `RuntimeSupervisor`.
 
-All changes are local to the paths below. No second scheduler, executor,
-repository, cache or supervisor was added.
+No second provider manager, scheduler, executor, retry system or database
+object was added.
 
 ---
 
@@ -34,197 +58,76 @@ repository, cache or supervisor was added.
 
 | File | Change |
 |---|---|
-| `backend/ai/task_scheduler.py` | Wake hint reuse and correction; `_run_due_sweeps` now returns `(processed, progressed)`; one `_next_hint()` helper; `_wake_hint_known` flag. |
-| `backend/ai/database/task_repository.py` | `_EVENT_EMPTY_CACHE_TTL_SECONDS` 30 → 300 s; both `next_run_hint` implementations now include a boundary that is already due (the hint can never hide overdue work). |
-| `backend/profile/engine.py` | `stop_cron` unregisters the shared scheduler updater and clears `_registered`. |
-| `backend/ai/providers/gemini.py` | `_retry_after_seconds` returns `int \| None`; `retry_after` metadata is present only when Gemini actually sent the header. |
-| `backend/ai/task_model_routing.py` | `normalize_routing` refuses "fallback on with no alternate" at definition time (`require_catalog=True` only). |
-| `src/App.tsx` | `loadOverview` / `loadLogs` split; the logs effect returns early unless `tab === 'logs'`; `refresh` reloads logs only on the Logs tab. |
-| `tests/test_task_scheduler_next_hint.py` | **New.** Hint contract + read-count tests for all three wake types. |
-| `tests/test_dashboard_log_polling.py` | **New.** Source guard on `src/App.tsx` (not a browser test). |
-| `tests/test_profile_scheduler_inactive.py` | **New.** A stopped engine is unregistered; an active one keeps working. |
-| `tests/test_gemini_rate_limit_no_header.py` | **New.** One 429 without a header issues exactly one request. |
-| `tests/test_task_event_negative_cache.py` | TTL-agnostic boundary assertion (imports the real TTL). |
-| `tests/test_task_routing_snapshot.py` | Stored empty-fallback route stays readable; the same shape is refused for a new write. |
-| `tests/test_taskloom_model_routing.py` | New rejection, legacy-read, and wizard tests. |
+| `backend/ai/fallback_settings.py` | **New.** Validation, durable `bot_settings` persistence, in-memory runtime cache and live manager application. |
+| `backend/ai/providers/manager/health.py` | Configurable policy; per-model failure streaks and quarantine state/expiry; success reset; provider quarantine uses the same configured policy. |
+| `backend/ai/providers/manager/manager.py` | Applies fallback settings; appends the shared tested pool after configured manual routes when enabled; disables automatic expansion when off; precise quarantine skips; accurate exhaustion for shared-pool attempts; routing evidence includes automatic-fallback state. |
+| `backend/ai/model_tester.py` | The existing candidate feed also publishes an `AVAILABLE` provider that was not present in the provider-status list (existing default-model exclusion and cached-result rejection stay unchanged). |
+| `backend/bot/handlers/ai.py` | New Model Fallback panel, toggle action, threshold/duration inputs, registration and Settings link. |
+| `backend/runtime/supervisor.py` | Loads the persisted fallback policy at boot before routing starts. |
+| `AGENTS.md` | Documents the shared fallback system and Settings link. |
+| `tests/test_automatic_model_fallback.py` | **New.** 13 focused regression tests. |
 | `IMPLEMENTATION_REPORT.md` | This report (replaced). |
 
----
-
-## 3. Scheduler read counts (measured)
-
-Measured with a counting in-memory repository (`list_due_retry_occurrences`,
-`next_run_hint`, `list_due_tasks` each counted), one `run_once(now)` plus the
-`_sleep_seconds()` that follows it, exactly as `run()` calls them. "Before" is
-the file at baseline commit `738cf8d` executed in the same probe process;
-"after" is the working tree. Nothing here is assumed.
-
-| Wake type | Before | After | Detail (retries / hint / due) |
-|---|---:|---:|---|
-| Future boundary | 3 | **2** | 1 / 1 / 0 |
-| No active scheduled task (idle) | 3 | **3** | 1 / 1 / 1 |
-| Due task | 4 | **5** | 1 / 2 / 2 |
-
-Probe output:
-
-```text
-future  before=3 {'retries': 1, 'hint': 1, 'due': 1}  after=2 {'retries': 1, 'hint': 1, 'due': 0} processed=0 sleep=60
-idle    before=3 {'retries': 1, 'hint': 1, 'due': 1}  after=3 {'retries': 1, 'hint': 1, 'due': 1} processed=0 sleep=60
-due     before=4 {'retries': 1, 'hint': 1, 'due': 2}  after=5 {'retries': 1, 'hint': 2, 'due': 2} processed=1 sleep=60
-```
-
-### 3.1 What the correction fixed
-
-The batch version read the hint at the start of `run_once` and again inside
-`_sleep_seconds` on every wake that did not skip its due query. That made an
-idle wake cost 4 reads (review measurement) instead of 3. The correction:
-
-- `_run_due_sweeps` returns `(processed, progressed)`; `progressed` is true only
-  when at least one task boundary actually advanced.
-- If nothing advanced, `run_once` hands the pre-sweep hint to the sleep, so the
-  sleep makes no second read. `_wake_hint_known` distinguishes "this wake proved
-  there is no hint" from "no hint stored", so an idle wake (hint `None`) also
-  costs one read instead of two.
-- If the sweep advanced a boundary, the old hint is stale by construction. The
-  sweep had to skip its due query on the strength of that hint, and a fresh
-  read is the only way to know the new nearest boundary, so that path keeps one
-  re-read. This is why a due wake is 5, not 4: the alternative — sleeping the
-  fixed 60 s poll — would delay a boundary that lands a few seconds later, and
-  reusing the old (already-due) hint would do the same. Correctness wins over
-  one extra read on a wake that only happens at a boundary.
-
-### 3.2 Semantics preserved
-
-- Retry processing still runs first, before the hint, on every wake.
-- The hint query and `list_due_tasks` share `status = "active"`, and both
-  repositories' hints now include a boundary that is already due, so a future
-  hint can never hide overdue work.
-- A `TypeError` (naive hint) falls through to the due sweep.
-- A hint failure returns `None`, which also falls through to the due sweep.
-- The sleep stays capped at `WAKE_INTERVAL_SECONDS` (60 s) and floored at
-  `MIN_WAKE_SECONDS`; a non-positive delta returns the poll ceiling.
-- Stale-version rows cannot loop: the sweep stops when nothing advanced.
+No SQL is needed: both the candidate pool and the new settings document use
+the existing `bot_settings` key/value store through
+`backend.db.client.settings_document_state` / `settings_document_write`.
 
 ---
 
-## 4. Other implementation changes
+## 3. Validation coverage
 
-### 4.1 Event-task empty cache
+`tests/test_automatic_model_fallback.py` pins:
 
-`_EVENT_EMPTY_CACHE_TTL_SECONDS` is now 300 s. Correctness does not rest on the
-window: every mutation that can change "are there active event tasks" goes
-through the repository's `_invalidate_event_tasks` write-through
-(`create_task`, `update_task`, `delete_task` — durable and fallback paths, only
-on a real change), there is one process-wide `RepositoryManager` with one
-repository, and a degraded store or local-resource cooldown bypasses the cache.
-A global generation counter makes a concurrent read lose its cache write, never
-keep a stale answer.
+- healthy selected primary is always first and never replaced;
+- failed primary triggers automatic fallback;
+- every eligible Model Testing success can participate, including cross-provider;
+- untested, failed and cached models are never selected;
+- configured consecutive-failure threshold quarantines the model;
+- quarantined models are skipped completely while other eligible models serve;
+- primary becomes eligible again after quarantine expires;
+- successful execution resets the consecutive-failure counter;
+- model-scoped 429 quarantines only the model, while quota/auth failures keep
+  provider scope;
+- fallback exhaustion is bounded and reports accurate metadata;
+- Task #22-style manual routing with an empty fallback list uses the shared
+  tested pool without a task-row change;
+- Automatic Fallback Off disables the shared pool;
+- persisted settings round-trip, validate input, report write failures
+  honestly and apply to the live manager;
+- the Model Fallback panel and input validation render and save correctly.
 
-### 4.2 Profile engine lifecycle
-
-`ProfileEngine.stop_cron` unregisters its updater from the shared minute
-scheduler when it was registered, and clears `_registered`, so a stopped engine
-performs no state read while another engine keeps the loop alive. Every restart
-path (`bio_service`, `username_service`, `RuntimeSupervisor._resume_*`) goes
-through `engine.start_cron`, which registers again. No await sits between the
-check and the unregister, so `stop_cron` unregisters at most once.
-
-### 4.3 Dashboard log polling
-
-`/api/logs` is fetched by `loadLogs` only, called from an effect that returns
-early unless the Logs tab is active, and by `refresh` only on that tab. The
-30-second cadence and the overview poll (`/api/saves`, `/api/bio`) are
-unchanged, and the backend `dashboard_reads` gate is untouched.
-
-### 4.4 Gemini 429
-
-A 429 without `Retry-After` now yields `None`, no `retry_after` metadata key,
-and a zero-wait decision inside the `ProviderManager`. The manager stays the
-only retry/cooldown authority: it applies its own bounded cooldown and moves to
-the next candidate instead of resending the same exhausted request. An explicit
-header value is still reported unchanged (bounded 0–3600 s). `gemini.py` has no
-retry loop and no sleep of its own.
-
-### 4.5 Task model-routing validation
-
-"Fallback on with an empty alternate list" is refused when a definition is
-validated (`require_catalog=True`). Every read path passes
-`require_catalog=False` — row mapping, execution snapshot, wizard prefill,
-manager routing — so a route already stored in that shape still loads and still
-executes.
+Existing routing, candidate-pool, model-tester, provider-mesh and settings
+tests stay green.
 
 ---
 
-## 5. Tests and exact results
+## 4. Commands and exact results
 
 | Check | Result |
 |---|---|
-| Focused suites (scheduler ×3, dashboard polling, profile scheduler, Gemini 429, event cache, routing snapshot, Taskloom routing) | **130 passed** |
-| Scheduler-focused run (`test_task_scheduler_next_hint.py`, `test_task_scheduler.py`, `test_task_reliability_repair.py`) | **69 passed** |
-| Full suite (`pytest -q`, `PYTHONPATH=.`) | **8,442 passed, 27 skipped, 3 warnings in 175.68 s** |
-| `npm run build` | exit 0 (`dist/assets/index-Ckk4AK_w.js` 181.04 kB) |
-| `python -m compileall -q backend` | exit 0 |
+| `python3 -m compileall -q backend tests` | exit 0 |
 | `git diff --check` | exit 0 |
+| Full suite `python3 -m pytest -q` | **8,455 passed, 27 skipped, 3 warnings in 162.72 s** |
+| `git status --short --branch` | clean on `main` after commit; remote verified separately |
 
-New read-count tests in `tests/test_task_scheduler_next_hint.py`:
-
-- `test_a_future_boundary_wake_costs_two_reads` — 1 retry + 1 hint, no due query.
-- `test_an_idle_wake_with_no_task_costs_three_reads` — 1 retry + 1 hint + 1 due,
-  and the sleep reuses the proven-empty hint.
-- `test_a_due_wake_refreshes_the_hint_it_invalidated` — 2 due queries, exactly
-  one hint re-read after the boundary moved.
+No dependency, frontend build, environment, Render or Supabase change was
+needed.
 
 ---
 
-## 6. Known limitations and unverified behavior
+## 5. Known limits and unverified behavior
 
-- **The dashboard was not viewed in a browser.** No backend run with real
-  credentials was authorized in this batch. The logs change is verified at
-  source level only (`tests/test_dashboard_log_polling.py` pins the
-  `src/App.tsx` text, so it is sensitive to formatting). Unverified: the actual
-  request count while the tab is closed and reopened.
-- **The bandwidth reduction is not measured live.** The read counts in §3 are
-  in-process measurements against the real scheduler code. No Render, Supabase
-  or Telegram traffic was observed before/after.
-- **A due wake costs one read more than the baseline** (5 vs 4), because the
-  boundary it served invalidated the hint it used. See §3.1.
-- **A stored `fallback: true` with an empty list cannot be re-saved** in that
-  shape: editing such a task fails at save until an alternate model is added or
-  fallback is turned off. It is readable, executable and recoverable from the
-  model page. This is intentional (definition-time validation only).
-- **Cosmetic:** the Logs tab badge shows 0 until the tab is first opened.
-- **Pre-existing, unchanged:** `profile_scheduler.start_cron` returns early
-  while `_task` is set, so a start that lands inside `stop_cron`'s await can
-  leave an engine active with no interval. Not touched by this batch.
-- `tests/test_profile_scheduler_inactive.py` must import `backend.db.client`
-  before the profile package; the circular import
-  (`diagnostics → helper → panels → db.client → diagnostics`) is pre-existing.
-
----
-
-## 7. Files intentionally left untouched
-
-- `backend/web/app.py` and the optional-traffic gates (`dashboard_reads` and the
-  rest) — unchanged; the backend can still disable these reads entirely.
-- `DATABASE_ARCHITECTURE.md`, `INVESTIGATION.md`, `ROADMAP.md`,
-  `supabase/migrations/`, `AGENTS.md` — no schema, migration or policy change.
-- `backend/ai/providers/manager/manager.py` — the manager is already the only
-  retry authority; no change was needed.
-- `package.json`, `package-lock.json`, `backend/requirements.txt` — no
-  dependency change.
-- Render configuration, environment variables, the Telethon client
-  architecture — untouched. No deploy, no Supabase modification.
-
----
-
-## 8. Delivery
-
-| Item | Value |
-|---|---|
-| Branch | `main` |
-| Implementation commit (code + tests) | `f5cb660242233f6fa3b41e92f50ee235ed2bd115` — `perf: cut redundant outbound reads in scheduler, profile and dashboard` |
-| Report commit | The commit that adds this report. It is the tip of `main`; its literal SHA is printed by `git log -1 --format=%H` (a report cannot contain the hash of the commit that carries it, so it is not embedded here). |
-| Push | `git push` through the connected GitHub repository to `origin/main` — normal push, no force, no rebase, no history rewrite |
-| `origin/main` after push | Equal to local `HEAD` of `main` (the report commit). Verified with `git fetch origin`, `git rev-parse origin/main`, `git rev-parse HEAD` and `git merge-base --is-ancestor HEAD origin/main` (exit 0). |
-| Files in the implementation commit | exactly the 13 code/test files listed in §2 — this report is the only file in the report commit |
-| Final working tree | clean — no modified, staged or untracked files |
+- **No live provider reliability was verified.** Tests use scripted providers
+  and local doubles; no live provider calls, quota, latency or recovery were
+  observed.
+- **The Telegram UI was not opened interactively.** Panel and input handlers
+  are covered by unit tests only.
+- **Existing router contract kept:** a provider's configured/default model is
+  still dropped from the published candidate feed because the router already
+  tries that model first on its provider; all other proven `AVAILABLE` models
+  enter the shared pool.
+- **No deployment was performed.** Render state, environment variables and the
+  connected Supabase project were not touched.
+- **Quarantine is process-local in memory**, matching the existing provider
+  health tracker. Settings persist across restarts; live failure counters and
+  active quarantine timers start fresh on process start.

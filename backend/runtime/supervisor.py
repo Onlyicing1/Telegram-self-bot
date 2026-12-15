@@ -267,6 +267,7 @@ class RuntimeSupervisor:
 
         self._wire_ai_tools()
         await self._apply_ai_config_at_boot()
+        await self._restore_ai_fallback_settings()
         await self._restore_ai_model_candidates()
 
     async def _apply_ai_config_at_boot(self) -> None:
@@ -287,6 +288,31 @@ class RuntimeSupervisor:
         except Exception as exc:
             trace_exception("AI_CONFIG_APPLY_BOOT_FAILED", exc)
             logger.warning("AI config boot restore failed: %s", exc)
+
+    async def _restore_ai_fallback_settings(self) -> None:
+        """Load the owner's persisted automatic-fallback policy at boot.
+
+        The live provider manager owns routing and applies the policy through
+        ``apply_fallback_settings``; a missing or unreadable document keeps
+        the documented defaults. Never blocks startup.
+        """
+        try:
+            from backend.ai import fallback_settings
+
+            result = await asyncio.wait_for(
+                fallback_settings.load(), timeout=CANDIDATE_RESTORE_TIMEOUT_S,
+            )
+            logger.info(
+                "AI fallback settings restore at boot: enabled=%s threshold=%s quarantine_s=%s",
+                result.get("enabled"), result.get("failure_threshold"),
+                result.get("quarantine_seconds"),
+            )
+        except asyncio.TimeoutError:
+            logger.warning("AI fallback settings restore at boot: status=timeout")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — restore is never fatal
+            logger.warning("AI fallback settings restore failed: %s", type(exc).__name__)
 
     async def _restore_ai_model_candidates(self) -> None:
         """Restore the last COMPLETE Test Modules feed before updates can run.

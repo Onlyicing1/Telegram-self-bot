@@ -111,6 +111,7 @@ class ProviderManager:
     __slots__ = (
         "_registry", "_metrics", "_config_mgr", "_fallback_chain", "_health",
         "_unavailable_models", "_model_candidates", "_provider_model_failures",
+        "_fallback_settings",
     )
 
     def __init__(self, registry: ProviderRegistry | None = None) -> None:
@@ -118,9 +119,20 @@ class ProviderManager:
         self._metrics = ProviderMetricsRegistry()
         self._config_mgr = ProviderConfigManager()
         self._fallback_chain: list[str] = []
+        try:
+            from backend.ai.fallback_settings import current as _fallback_settings_current
+            self._fallback_settings = _fallback_settings_current()
+        except Exception:
+            self._fallback_settings = {
+                "enabled": True,
+                "failure_threshold": 5,
+                "quarantine_seconds": 600,
+            }
         self._health = ProviderHealthTracker(
             default_concurrency=_DEFAULT_CONCURRENCY,
             concurrency_overrides=_PROVIDER_CONCURRENCY,
+            failure_threshold=self._fallback_settings.get("failure_threshold"),
+            quarantine_seconds=float(self._fallback_settings.get("quarantine_seconds", 600)),
         )
         self._unavailable_models: dict[tuple[str, str], float] = {}
         self._model_candidates: dict[str, list[str]] = {}
@@ -170,6 +182,7 @@ class ProviderManager:
         # provider can never receive (or be configured by) task data.
         routing = kwargs.pop("routing", None)
         routing, routing_error = self._task_routing(routing)
+        auto_fallback_enabled = bool(self._fallback_settings.get("enabled", True))
         if routing_error:
             return ProviderResponse(
                 text=routing_error,
@@ -260,13 +273,38 @@ class ProviderManager:
             )
         )
 
+        if routing is None and not auto_fallback_enabled:
+            # Automatic fallback is OFF: only the selected primary model is
+            # attempted, never another provider or candidate model.
+            primary_model = self._effective_model(provider_candidates[0][1])
+            eligible = [
+                item for item in eligible
+                if item[1] == first and item[2] == primary_model
+            ][:1]
+
+        shared_fallback_pairs: set[tuple[str, str]] = set()
         if routing is not None:
-            # A task that named its model accepts EXACTLY the configured pairs,
-            # in the configured order. Nothing else from the mesh is eligible —
-            # no "best" provider, no discovery candidate, no global default.
-            eligible, matrix = self._routing_eligible(
-                routing, needs_tools, needs_json, matrix, excluded
+            # The task's configured pairs come first, in order. When automatic
+            # fallback is ON, the shared Model Testing pool extends the list
+            # AFTER them, so an old empty-fallback route still has a pool.
+            configured_pairs = set(
+                (routing["provider"], routing["model"])
             )
+            if routing.get("fallback"):
+                configured_pairs.update(
+                    (item["provider"], item["model"])
+                    for item in routing.get("fallbacks") or []
+                )
+            eligible, matrix = self._routing_eligible(
+                routing, needs_tools, needs_json, matrix, excluded,
+                auto_fallback=auto_fallback_enabled,
+            )
+            if auto_fallback_enabled:
+                shared_fallback_pairs = {
+                    pair for pair in self._automatic_fallback_pairs(
+                        priority_provider=routing["provider"]
+                    ) if pair not in configured_pairs
+                }
             first = routing["provider"]
             if not eligible:
                 from backend.ai.task_model_routing import (
@@ -329,11 +367,15 @@ class ProviderManager:
             # or the pair itself was just proved dead) is not contacted. The
             # pool was built up front; eligibility is re-proved per attempt.
             if not self._health.is_available(name) or self._model_unavailable(name, model):
-                reason = (
-                    f"state={self._health.state(name)}"
-                    if not self._health.is_available(name)
-                    else f"model={model}:unavailable"
+                from backend.ai.providers.manager.health import (
+                    ProviderHealthState as _HealthState,
                 )
+                if not self._health.is_available(name):
+                    reason = f"state={self._health.state(name)}"
+                elif self._health.model_state(name, model) == _HealthState.QUARANTINED:
+                    reason = "quarantined"
+                else:
+                    reason = f"model={model}:unavailable"
                 matrix.append({
                     "provider": name, "model": model or "-",
                     "outcome": "skipped", "reason": reason, "score": round(score, 3),
@@ -534,6 +576,13 @@ class ProviderManager:
                 reason=bound_text(response.text, 160), attempt=idx + 1, pool_size=total,
             )
 
+        automatic_pool_attempted = any(
+            (entry.get("provider"), entry.get("model")) in shared_fallback_pairs
+            and entry.get("outcome") in (
+                "failed", "empty_response", "malformed_json", "structured_output",
+            )
+            for entry in matrix
+        )
         response = await self._fallback(
             messages,
             failures=failures,
@@ -542,6 +591,7 @@ class ProviderManager:
             attempted=attempted_detail,
             configured_primary=(primary_provider, primary_model),
             routing=routing,
+            automatic_fallback_attempted=automatic_pool_attempted,
             **kwargs,
         )
         if routing is not None:
@@ -1157,6 +1207,39 @@ class ProviderManager:
             return None, f"The task's model selection is invalid: {exc}"
         return (normalized or None), ""
 
+    def _automatic_fallback_pairs(self, priority_provider: str = "") -> list[tuple[str, str]]:
+        """Every (provider, model) proven AVAILABLE by Model Testing.
+
+        The source is the existing candidate pool fed by Test Modules and
+        restored from its durable document; untested or failed models are
+        never present. The request's primary provider is ordered first so
+        same-provider fallback is tried before cross-provider fallback.
+        """
+        provider_order: list[str] = []
+        if priority_provider:
+            provider_order.append(priority_provider)
+        for name, _provider in self._ordered_candidates(include_all=True):
+            if name and name not in provider_order:
+                provider_order.append(name)
+        for name in self._model_candidates:
+            if name not in provider_order:
+                provider_order.append(name)
+        pairs: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for provider_name in provider_order:
+            if not provider_name or provider_name == "dummy":
+                continue
+            for raw_model in self._model_candidates.get(provider_name, []):
+                model = str(raw_model or "").strip()
+                if not model:
+                    continue
+                pair = (provider_name, model)
+                if pair in seen:
+                    continue
+                seen.add(pair)
+                pairs.append(pair)
+        return pairs
+
     def _routing_eligible(
         self,
         routing: dict[str, Any],
@@ -1164,15 +1247,20 @@ class ProviderManager:
         needs_json: bool,
         matrix: list[dict[str, Any]],
         excluded: set[tuple[str, str]] | None = None,
+        *,
+        auto_fallback: bool = True,
     ) -> tuple[list[tuple[float, str, str, BaseProvider]], list[dict[str, Any]]]:
-        """The EXACT configured attempts, in order, for one task request.
+        """The configured attempts, in order, plus the shared fallback pool.
 
-        Same-provider scope keeps only the primary provider's entries;
-        cross-provider scope keeps the configured order. Fallback off already
-        collapsed the list to the primary. A pair that is not registered or
-        not currently eligible is recorded as skipped and the NEXT configured
-        alternate is tried — never an unconfigured one.
+        Same-provider scope keeps only the primary provider's configured
+        entries; cross-provider scope keeps the configured order. When
+        automatic fallback is ON, every AVAILABLE Model Testing pair is
+        appended after the configured pairs (deduped) so a manual route with
+        an empty fallback list still has a shared tested pool. Capabilities,
+        credentials (registration), health and exclusions are checked per
+        pair before any call.
         """
+        from backend.ai.providers.manager.health import ProviderHealthState
         from backend.ai.task_model_routing import (
             FALLBACK_SCOPE_SAME_PROVIDER,
             routing_pairs,
@@ -1182,8 +1270,17 @@ class ProviderManager:
         if routing.get("fallback_scope") == FALLBACK_SCOPE_SAME_PROVIDER:
             primary_provider = routing["provider"]
             pairs = [(p, m) for p, m in pairs if p == primary_provider]
+        candidates = list(pairs)
+        if auto_fallback:
+            primary_pair = (routing["provider"], routing["model"])
+            for pair in self._automatic_fallback_pairs(
+                priority_provider=routing["provider"]
+            ):
+                if pair == primary_pair or pair in candidates:
+                    continue
+                candidates.append(pair)
         eligible: list[tuple[float, str, str, BaseProvider]] = []
-        for provider_name, model in pairs:
+        for provider_name, model in candidates:
             if excluded and (provider_name, model) in excluded:
                 # Already attempted in THIS execution: never ask the same pair
                 # again, and record the skip instead of silently reordering.
@@ -1205,13 +1302,19 @@ class ProviderManager:
                 })
                 continue
             if self._model_unavailable(provider_name, model):
+                model_state = self._health.model_state(provider_name, model)
+                reason = (
+                    "quarantined"
+                    if model_state == ProviderHealthState.QUARANTINED
+                    else "cooling_down"
+                )
                 matrix.append({
                     "provider": provider_name, "model": model,
-                    "outcome": "skipped", "reason": "cooling_down",
+                    "outcome": "skipped", "reason": reason,
                 })
                 logger.info(
-                    "PROVIDER_SKIPPED provider=%s model=%s reason=cooling_down",
-                    provider_name, model,
+                    "PROVIDER_SKIPPED provider=%s model=%s reason=%s",
+                    provider_name, model, reason,
                 )
                 continue
             skip = self._skip_reason(provider_name, provider, needs_tools, needs_json)
@@ -1265,8 +1368,8 @@ class ProviderManager:
                 return reason
         return ROUTING_REASON_NO_CANDIDATE
 
-    @staticmethod
     def _with_routing_evidence(
+        self,
         response: ProviderResponse,
         routing: dict[str, Any],
         matrix: list[dict[str, Any]],
@@ -1315,6 +1418,9 @@ class ProviderManager:
                 f"{item['provider']}/{item['model']}"
                 for item in routing.get("fallbacks") or []
             ],
+            "automatic_fallback_enabled": bool(
+                self._fallback_settings.get("enabled", True)
+            ),
             "actual_provider": used_provider,
             "actual_model": used_model,
             "fallback_occurred": fallback_occurred,
@@ -1335,6 +1441,31 @@ class ProviderManager:
             self._model_candidates[provider_name] = [str(m) for m in models if m]
         else:
             self._model_candidates.pop(provider_name, None)
+
+    def apply_fallback_settings(self, settings: dict[str, Any]) -> None:
+        """Apply the owner's automatic-fallback policy at runtime."""
+        try:
+            from backend.ai.fallback_settings import normalize
+            normalized = normalize(settings)
+        except Exception:
+            normalized = {
+                "enabled": True,
+                "failure_threshold": 5,
+                "quarantine_seconds": 600,
+            }
+        self._fallback_settings = normalized
+        self._health.configure_policy(
+            failure_threshold=normalized["failure_threshold"],
+            quarantine_seconds=float(normalized["quarantine_seconds"]),
+        )
+        logger.info(
+            "AI_FALLBACK_POLICY enabled=%s threshold=%s quarantine_s=%s",
+            normalized["enabled"], normalized["failure_threshold"],
+            normalized["quarantine_seconds"],
+        )
+
+    def fallback_settings_snapshot(self) -> dict[str, Any]:
+        return dict(self._fallback_settings)
 
     async def _call_once(
         self,
@@ -1727,6 +1858,7 @@ class ProviderManager:
         attempted: list[dict[str, Any]] | None = None,
         configured_primary: tuple[str, str] | None = None,
         routing: dict[str, Any] | None = None,
+        automatic_fallback_attempted: bool = False,
         **kwargs: Any,
     ) -> ProviderResponse:
         """Terminal exhaustion — honest failure built by the manager.
@@ -1749,10 +1881,13 @@ class ProviderManager:
             and routing.get("fallback")
             and routing.get("fallbacks")
         )
-        # Manual routing: an empty configured fallback list is NOT exhaustion.
-        # The primary failed and nothing else was configured — report exactly
-        # that. Auto routing keeps its existing exhaustion contract.
-        if routing is not None and not configured_fallbacks:
+        # Manual routing: an empty configured fallback list is NOT exhaustion
+        # unless the shared tested-model pool was actually attempted and also
+        # failed. Then the pool is genuinely exhausted.
+        if routing is not None and not configured_fallbacks and automatic_fallback_attempted:
+            reason = ROUTING_REASON_REQUEST_FAILED
+            exhausted = True
+        elif routing is not None and not configured_fallbacks:
             reason = ROUTING_REASON_NO_CANDIDATE
             exhausted = False
         elif routing is not None:

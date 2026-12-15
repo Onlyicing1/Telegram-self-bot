@@ -604,6 +604,7 @@ async def _ai_settings_panel_handler(event, extra: str) -> tuple[str, str, list]
         f"Output language: {content_language['label']} → next",
         "action:ai_content_language",
     )
+    builder.add_row("Model fallback", "panel:ai_model_fallback")
     builder.add_row("Advanced", "panel:ai_settings_adv")
     _nav_buttons(builder)
     return "Settings", "\n".join(lines), builder.build()
@@ -707,6 +708,99 @@ async def _ai_settings_adv_inline_builder(event, extra: str) -> list:
         return [render("Advanced", "Error.", [])]
     title, body, buttons = result
     return [render(title, body, buttons)]
+
+
+def _format_quarantine_duration(seconds: int) -> str:
+    if seconds >= 60 and seconds % 60 == 0:
+        minutes = seconds // 60
+        return f"{seconds}s ({minutes} min)"
+    return f"{seconds}s"
+
+
+async def _ai_model_fallback_panel_handler(event, extra: str) -> tuple[str, str, list] | None:
+    """Settings -> AI -> Model fallback: shared tested-model fallback policy."""
+    from backend.ai import fallback_settings
+
+    settings = fallback_settings.current()
+    enabled = bool(settings.get("enabled", True))
+    threshold = int(settings.get("failure_threshold", 5))
+    quarantine = int(settings.get("quarantine_seconds", 600))
+    lines = [
+        "**Model Fallback**",
+        "",
+        f"Automatic Fallback · {'On' if enabled else 'Off'}",
+        f"Consecutive Failures Before Quarantine · {threshold}",
+        f"Quarantine Duration · {_format_quarantine_duration(quarantine)}",
+        "",
+        "_The selected model is always tried first. If it fails, models that "
+        "passed Model Testing are tried automatically._",
+    ]
+    builder = InlinePanelBuilder()
+    builder.add_row(
+        f"Turn automatic fallback {'off' if enabled else 'on'}",
+        "action:ai_toggle_auto_fallback",
+    )
+    builder.add_row("Consecutive Failures Before Quarantine…", "input:ai_fallback:failure_threshold")
+    builder.add_row("Quarantine Duration…", "input:ai_fallback:quarantine_seconds")
+    _nav_buttons(builder)
+    return "Model Fallback", "\n".join(lines), builder.build()
+
+
+async def _ai_model_fallback_inline_builder(event, extra: str) -> list:
+    result = await _ai_model_fallback_panel_handler(event, extra)
+    if result is None:
+        return [render("Model Fallback", "Error.", [])]
+    title, body, buttons = result
+    return [render(title, body, buttons)]
+
+
+async def _ai_toggle_auto_fallback_action(event, extra: str, chat_id: int):
+    from backend.ai import fallback_settings
+
+    current = fallback_settings.current()
+    ok, detail = await fallback_settings.update(enabled=not bool(current.get("enabled", True)))
+    title, body, buttons = await _ai_model_fallback_panel_handler(event, "")
+    if not ok:
+        body = f"! {detail}\n\n{body}"
+    return title, body, buttons
+
+
+async def _ai_fallback_threshold_input(text, chat_id, msg_id, inline_chat_id, inline_msg_id):
+    from backend.ai import fallback_settings
+
+    try:
+        value = int(text.strip())
+    except ValueError:
+        result = f"{sym.STATE_FAILED} Enter a whole number like 5"
+    else:
+        ok, detail = await fallback_settings.update(failure_threshold=value)
+        result = (
+            f"{sym.OP_SAVE} Failure threshold set to {value}"
+            if ok else f"{sym.STATE_FAILED} {detail}"
+        )
+    await _finish_input(
+        result, _ai_model_fallback_panel_handler,
+        chat_id, msg_id, inline_chat_id, inline_msg_id,
+    )
+
+
+async def _ai_fallback_quarantine_input(text, chat_id, msg_id, inline_chat_id, inline_msg_id):
+    from backend.ai import fallback_settings
+
+    try:
+        value = int(text.strip())
+    except ValueError:
+        result = f"{sym.STATE_FAILED} Enter a whole number of seconds like 600"
+    else:
+        ok, detail = await fallback_settings.update(quarantine_seconds=value)
+        result = (
+            f"{sym.OP_SAVE} Quarantine duration set to {_format_quarantine_duration(value)}"
+            if ok else f"{sym.STATE_FAILED} {detail}"
+        )
+    await _finish_input(
+        result, _ai_model_fallback_panel_handler,
+        chat_id, msg_id, inline_chat_id, inline_msg_id,
+    )
 
 
 _USAGE_RANGES = (("today", "Today"), ("7d", "7 days"), ("30d", "30 days"))
@@ -2084,6 +2178,8 @@ def register(client, owner_id: int) -> None:
         register_inline_builder("ai_settings", _ai_settings_inline_builder)
         register_panel("ai_settings_adv", _ai_settings_adv_panel_handler, parent="ai_settings", title="Advanced")
         register_inline_builder("ai_settings_adv", _ai_settings_adv_inline_builder)
+        register_panel("ai_model_fallback", _ai_model_fallback_panel_handler, parent="ai_settings", title="Model Fallback")
+        register_inline_builder("ai_model_fallback", _ai_model_fallback_inline_builder)
         register_panel("ai_usage", _ai_usage_panel_handler, parent="ai", title="Usage")
         register_inline_builder("ai_usage", _ai_usage_inline_builder)
         register_panel("ai_health", _ai_health_panel_handler, parent="ai", title="Health")
@@ -2107,6 +2203,7 @@ def register(client, owner_id: int) -> None:
         register_action("ai_toggle_telemetry", _ai_toggle_telemetry_action)
         register_action("ai_toggle_show_question", _ai_toggle_show_question_action)
         register_action("ai_content_language", _ai_content_language_action)
+        register_action("ai_toggle_auto_fallback", _ai_toggle_auto_fallback_action)
         register_input("ai_settings", "trigger_en", {
             "handler": _ai_trigger_en_input,
             "prompt": "**English wake word**\n\nOne word, said before your message.\nSend 'clear' to remove.\n\n_Reply below._",
@@ -2130,6 +2227,16 @@ def register(client, owner_id: int) -> None:
         register_input("ai_settings", "system_prompt", {
             "handler": _ai_system_prompt_input,
             "prompt": "**Personality prompt**\n\nDescribe how the assistant should talk.\nSend 'reset' to go back to default.\n\n_Reply below._",
+        })
+        register_input("ai_fallback", "failure_threshold", {
+            "handler": _ai_fallback_threshold_input,
+            "prompt": "**Consecutive failures before quarantine**\n\nEnter a whole number from 1 to 20.\n\n_Reply below._",
+            "back": "panel:ai_model_fallback",
+        })
+        register_input("ai_fallback", "quarantine_seconds", {
+            "handler": _ai_fallback_quarantine_input,
+            "prompt": "**Quarantine duration**\n\nEnter seconds from 1 to 86400 (for example 600 = 10 minutes).\n\n_Reply below._",
+            "back": "panel:ai_model_fallback",
         })
         logger.info("AI panels registered OK (simplified UX)")
     except Exception as exc:
