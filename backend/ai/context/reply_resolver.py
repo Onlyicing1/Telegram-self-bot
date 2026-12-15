@@ -7,6 +7,10 @@ message therefore *is* the container for the AI response.  This module
 records that mapping so that when the owner later replies to that message,
 the full AI content can be retrieved and injected as high-priority context.
 
+Mappings are keyed by ``(chat_id, message_id)``: Telegram message ids are
+only unique inside one chat, so a bare id could point into another chat's
+conversation.
+
 The resolver is a process-wide in-memory singleton.  It does NOT depend on
 Supabase and does NOT require any schema change.  Mappings persist as long
 as the bot process is running.  A bounded LRU-style cap prevents unbounded
@@ -63,19 +67,19 @@ class ResolvedAIContent:
 
 
 class ReplyResolver:
-    """Thread-safe in-memory registry mapping Telegram msg IDs to AI content.
+    """Thread-safe in-memory registry mapping ``(chat, msg)`` to AI content.
 
     Public API:
         register(telegram_msg_id, session_id, role, content, provider, model,
                  input_tokens, output_tokens, total_tokens, token_source,
-                 latency_s, retry_count, fallback_used)
-        resolve(telegram_msg_id) → ResolvedAIContent | None
+                 latency_s, retry_count, fallback_used, chat_id)
+        resolve(telegram_msg_id, chat_id) → ResolvedAIContent | None
     """
 
     __slots__ = ("_map", "_lock")
 
     def __init__(self, max_entries: int = _MAX_ENTRIES) -> None:
-        self._map: dict[int, ResolvedAIContent] = {}
+        self._map: dict[tuple[int, int], ResolvedAIContent] = {}
         self._lock = threading.Lock()
 
     def register(
@@ -93,12 +97,15 @@ class ReplyResolver:
         latency_s: float = 0.0,
         retry_count: int = 0,
         fallback_used: bool = False,
+        chat_id: int = 0,
     ) -> None:
-        """Record that ``telegram_msg_id`` now contains ``content``.
+        """Record that ``(chat_id, telegram_msg_id)`` now contains ``content``.
 
         Called after the AI response is edited into the triggering message.
         If ``telegram_msg_id`` is zero or negative, the call is a no-op
-        (the handler could not determine the message ID).
+        (the handler could not determine the message ID). ``chat_id`` is the
+        Telegram chat that owns the message; without it two chats that use
+        the same message id would resolve to each other's content.
 
         The optional usage fields come from the normalized execution result
         and feed the per-message Details surface. Defaults keep every
@@ -121,22 +128,25 @@ class ReplyResolver:
             retry_count=int(retry_count or 0),
             fallback_used=bool(fallback_used),
         )
+        key = (int(chat_id or 0), int(telegram_msg_id))
         with self._lock:
-            if len(self._map) >= _MAX_ENTRIES and telegram_msg_id not in self._map:
+            if len(self._map) >= _MAX_ENTRIES and key not in self._map:
                 oldest_key = next(iter(self._map))
                 del self._map[oldest_key]
-            self._map[telegram_msg_id] = entry
+            self._map[key] = entry
 
-    def resolve(self, telegram_msg_id: int) -> Optional[ResolvedAIContent]:
-        """Look up the AI content for a Telegram message ID.
+    def resolve(
+        self, telegram_msg_id: int, chat_id: int = 0
+    ) -> Optional[ResolvedAIContent]:
+        """Look up the AI content for ``(chat_id, telegram_msg_id)``.
 
-        Returns ``None`` if no AI message is registered for that ID (the
+        Returns ``None`` if no AI message is registered for that pair (the
         replied message was not AI-generated, or the mapping was evicted).
         """
         if telegram_msg_id <= 0:
             return None
         with self._lock:
-            return self._map.get(telegram_msg_id)
+            return self._map.get((int(chat_id or 0), int(telegram_msg_id)))
 
     def clear(self) -> None:
         """Remove all mappings (useful for tests)."""

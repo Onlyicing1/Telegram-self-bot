@@ -1,5 +1,5 @@
 """
-Web search service — You.com Search results for the AI pipeline.
+Web search service — Exa Search results for the AI pipeline.
 
 Thin bridge between the ToolRegistry and the ProviderManager's retrieval
 capability. The provider never touches Telegram; this module only formats

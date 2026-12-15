@@ -537,6 +537,19 @@ error.
 
 - **Entry point**: trigger/reply activation (via `ai_unified.py`), which
   delegates to `_execute_ai`. Default English trigger word is `Nova`.
+- **Conversation scope**: one runtime session per `(owner, chat)`, persisted
+  as `owner-<id>-chat-<chat_id>`. Two chats of one owner never share history.
+  The reply resolver keys on `(chat_id, message_id)` for the same reason:
+  Telegram message ids are unique only inside one chat. A reply to a non-AI
+  message carries the actual bounded text (2000 chars) plus its `reply_to`
+  chain: at most 15 messages TOTAL (the replied-to one included), read one
+  bounded `get_messages(chat_id, ids=…)` per hop inside the same chat (3 s per
+  hop, 6 s whole walk, no history scan), rendered oldest → newest. The walk
+  stops at no parent, the limit, an unavailable message, a hop that belongs to
+  another chat or another id, a repeated/cyclic id, a failed read, or the
+  deadline. History written before this scope under `owner-<id>` has no
+  chat attribution, so it stays in the database and is never restored or
+  misattributed to a chat.
 - **Native tools**: the dispatcher passes OpenAI-format tool definitions to
   providers (Gemini translates them to `functionDeclarations`), so the model
   emits real function calls that the `ToolExecutor` runs.
@@ -570,10 +583,26 @@ error.
   values persist in the existing `ai_automatic_fallback:v1` `bot_settings`
   document (`backend/ai/fallback_settings.py`), apply to the live manager
   immediately and load at boot — no schema change, env change or redeploy.
-- **Web search capability**: the `you` provider (You.com Search API,
-  env `YDC_API_KEY`) is a retrieval capability, not a chat LLM — it is
-  never selected as a reasoning engine and serves results only through
-  the `web_search` tool (`backend/ai/tools/websearch.py`).
+- **Per-model fallback evidence**: capability flags are provider-wide, but a
+  discovery-fed pool is per model. `ProviderManager` therefore remembers two
+  pieces of per-pair evidence, both bounded and both about ONE model: a model
+  that rejected tool/function calling leaves only tool-requiring pools for 1 h
+  (plain chat keeps it), and a model whose id is missing/retired (404, or a
+  400/422 whose own message names it) is unavailable for 1 h. When a 429 proves
+  the REQUEST itself is above the provider's own token-per-minute limit
+  (`Requested > Limit`), that pair is marked and the remaining models of the
+  SAME provider are skipped for that one `chat()` call only — never a
+  provider-wide cooldown, so a later request still reaches its other models. An
+  HTTP 413 (context window) marks only the pair and keeps siblings eligible: a
+  token budget and a context window are separate categories. Retry, cooldown,
+  quarantine and fallback order stay owned by `ProviderManager`.
+- **Web search capability**: the `exa` provider (Exa Search API,
+  `POST https://api.exa.ai/search`, env `EXA_API_KEY`) is a retrieval
+  capability, not a chat LLM — it is never selected as a reasoning engine
+  and serves results only through the `web_search` tool
+  (`backend/ai/tools/websearch.py`). A confirmed billing (402) or
+  authentication (401/403) failure disables it through the shared health
+  tracker and is latched in the adapter, so it is never retried.
 - **Intent boundary**: natural-language intent is decided by the AI alone.
   Immediate workflow vs durable task is a prompt-contract distinction
   (`backend/ai/prompt/template.py`), not a keyword detector — `weekly`,
@@ -713,7 +742,11 @@ error.
   replanning, no chat history ever enters the execution context).
 - **Persistence**: `backend/ai/persistence.py` + `backend/ai/database/`
   record config, sessions, usage, tool history, and provider stats with the
-  same Supabase-or-fallback pattern. **Scheduled History state is the one
+  same Supabase-or-fallback pattern. Message-history restoration reads a
+  bounded window of a session's NEWEST messages (descending `created_at`,
+  then reversed to chronological order), so a restart or the idle reap
+  restores the recent turns instead of the oldest page.
+  **Scheduled History state is the one
   durable-only exception** (Phase 3B): `history_schedules` is written through
   owner-scoped CAS repository primitives that raise `HistoryStorageUnavailable`
   when Supabase is unavailable or the migration is unapplied. There is no
@@ -766,10 +799,10 @@ treated as a disconnect or trigger recovery.
 | `AI_CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_API_TOKEN` | `""` | Cloudflare API token (Workers AI Read). Empty → provider unregistered |
 | `AI_CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_ACCOUNT_ID` | `""` | Cloudflare account id for the account-scoped Workers AI endpoint. Empty → provider unregistered (or set `AI_CLOUDFLARE_BASE_URL` explicitly) |
 | `AI_CLOUDFLARE_MODEL` | `@cf/meta/llama-3.3-70b-instruct-fp8-fast` | Workers AI model override (full `@cf/...` id) |
-| `YDC_API_KEY` | `""` | You.com Web Search API key; empty → search capability unregistered |
+| `EXA_API_KEY` | `""` | Exa Search API key (`POST https://api.exa.ai/search`); empty → search capability unregistered |
 | `RENDER_API_KEY` | `""` | Workspace-scoped, read-only Render API key for this service outbound-bandwidth metrics; empty → Render metrics unavailable |
 | `SAVE_TRACE` | `""` | `1/true/yes/on` enables bounded `[SAVE_TRACE]` instrumentation of one Save attempt; empty → tracing fully off |
-| `RENDER_EGRESS_ATTRIBUTION` | `""` | Exactly `1` enables bounded `[RENDER_EGRESS]` payload attribution (process-local counters, a summary at most every 5 minutes) plus fixed-vocabulary Supabase call-site labels, HTTP method counts and Telegram new-message/update-constructor counts; any other value → measurement fully off |
+| `RENDER_EGRESS_ATTRIBUTION` | `""` | Exactly `1` enables bounded `[RENDER_EGRESS]` payload attribution (process-local counters, a summary at most every 5 minutes) plus FastAPI/ASGI response-body bytes per fixed route class, fixed-vocabulary Supabase call-site labels, HTTP method counts and Telegram new-message/update-constructor counts; any other value → measurement fully off |
 
 RENDER_SERVICE_ID is injected automatically by Render at runtime. Do not hardcode it or copy it between accounts.
 

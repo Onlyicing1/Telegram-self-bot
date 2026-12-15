@@ -25,8 +25,10 @@ from typing import Any
 
 from backend.helper import symbols as sym
 
+from backend.ai.task_contract import SCHEDULED_OCCURRENCE_EXTRA
 from backend.ai.tools.base import PermissionLevel, Tool, ToolResult
 from backend.ai.tools.context import ToolContext
+from backend.services.scheduled_message_origin import note_scheduled_send
 
 MAX_SEND_TEXT_CHARS = 4096
 SEND_TIMEOUT_SECONDS = 30.0
@@ -170,6 +172,13 @@ class SendMessageTool(Tool):
                     **({"uncertain": True} if timed_out else {}),
                 },
             )
+        # Trusted provenance: a message emitted for a CLAIMED SCHEDULED
+        # occurrence is recorded by the exact identity Telegram assigned it,
+        # so Intelligent Reaction can refuse it before any cost. The marker
+        # comes from the coordinator's runtime context — never from the text
+        # or a task argument. A failed send records nothing.
+        if extra.get(SCHEDULED_OCCURRENCE_EXTRA):
+            note_scheduled_send(sent)
         message_id = sent.get("id") if isinstance(sent, dict) else getattr(sent, "id", None)
         sent_chat = sent.get("chat_id") if isinstance(sent, dict) else getattr(sent, "chat_id", None)
         if not isinstance(sent_chat, int) or sent_chat == 0:

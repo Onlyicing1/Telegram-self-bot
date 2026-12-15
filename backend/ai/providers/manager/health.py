@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from typing import Any
 
@@ -33,8 +34,9 @@ logger = logging.getLogger(__name__)
 
 #: Failures eligible for ONE immediate retry before cooldown.
 RETRYABLE_FAILURES = frozenset({"network", "timeout", "server"})
-#: Auth failures are terminal for the provider until configuration changes.
-AUTH_FAILURES = frozenset({"auth"})
+#: Auth and billing failures are terminal for the provider until
+#: configuration changes — retrying them only spends traffic on a wall.
+AUTH_FAILURES = frozenset({"auth", "billing"})
 
 DEFAULT_COOLDOWN_SECONDS = 60.0
 MAX_COOLDOWN_SECONDS = 300.0
@@ -66,6 +68,7 @@ FAILURE_PENALTIES: dict[str, float] = {
 #: this layer — the rest of LifeOS reasons about these categories only.
 FAILURE_CATEGORIES: frozenset[str] = frozenset({
     "auth",              # 401/403 — disabled until configuration changes
+    "billing",           # 402 — disabled; credits/budget must be restored
     "rate_limited",      # 429 / quota — cooldown, honor Retry-After
     "model_not_found",   # 404 dead/retired model — (provider, model) unavailable
     "timeout",           # request timeout — retry once, then fail over
@@ -102,6 +105,87 @@ _MODEL_SCOPE_MARKERS: tuple[str, ...] = (
     "requests per minute for",
     "tokens per minute for",
 )
+
+
+#: What a provider's own error text says when a MODEL cannot accept a
+#: tool/function-calling request. Provider capability flags are provider-wide;
+#: these markers are the per-model evidence the router can act on.
+_TOOL_REJECTION_MARKERS: tuple[str, ...] = (
+    "does not support tool",
+    "does not support function",
+    "tool calling is not supported",
+    "tool use is not supported",
+    "tools are not supported",
+    "function calling is not supported",
+    "unsupported tool",
+    "no endpoints found that support tool",
+)
+
+#: The provider's own numbers in a token-per-minute rejection.
+_LIMIT_NUMBER_RE = re.compile(r"limit\s+([\d,]+)")
+_REQUESTED_NUMBER_RE = re.compile(r"requested\s+([\d,]+)")
+
+
+def _error_text(metadata: dict[str, Any] | None, text: str = "") -> str:
+    """Bounded provider error text (never the raw response body)."""
+    meta = metadata or {}
+    parts = [
+        str(meta.get(key) or "")
+        for key in (
+            "provider_error_message",
+            "provider_error_code",
+            "provider_error_type",
+            "provider_error_reasons",
+            "error",
+            "text",
+        )
+    ]
+    parts.append(str(text or ""))
+    return " ".join(parts).lower()
+
+
+def is_tool_capability_rejection(
+    metadata: dict[str, Any] | None, text: str = "",
+) -> bool:
+    """True when the provider says THIS model cannot accept tool calling.
+
+    Only a tool/function rejection qualifies: an ordinary invalid request must
+    never be read as a missing capability. The caller still decides the scope
+    — evidence about one model is never a provider-wide verdict.
+    """
+    blob = _error_text(metadata, text)
+    if "tool" not in blob and "function" not in blob:
+        return False
+    return any(marker in blob for marker in _TOOL_REJECTION_MARKERS)
+
+
+def _first_number(pattern: re.Pattern[str], blob: str) -> int:
+    match = pattern.search(blob)
+    if match is None:
+        return 0
+    try:
+        return int(match.group(1).replace(",", ""))
+    except ValueError:
+        return 0
+
+
+def request_exceeds_rate_limit(metadata: dict[str, Any] | None, text: str = "") -> bool:
+    """True when ONE request is larger than the provider's own token budget.
+
+    A token-per-minute limit is a per-minute budget, not a context window.
+    Only the provider's own numbers count, and only the case that no wait can
+    fix: the request's own token count is ABOVE the stated limit. A window
+    that is merely used up (``requested <= limit``) is not a size problem and
+    is left to the existing cooldown/failover rules.
+    """
+    blob = _error_text(metadata, text)
+    if "token" not in blob:
+        return False
+    limit = _first_number(_LIMIT_NUMBER_RE, blob)
+    requested = _first_number(_REQUESTED_NUMBER_RE, blob)
+    if limit <= 0 or requested <= 0:
+        return False
+    return requested > limit
 
 
 def classify_rate_limit_scope(metadata: dict[str, Any] | None, model: str = "") -> str:

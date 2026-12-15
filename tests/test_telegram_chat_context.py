@@ -33,6 +33,7 @@ from backend.ai.conversation.state import ConversationState
 from backend.ai.conversation.telegram_context import (
     MAX_CONTEXT_MESSAGES,
     MAX_MESSAGE_CHARS,
+    MAX_READ_PAGES,
     MAX_TOTAL_CHARS,
     TelegramChatContext,
     build_chat_context,
@@ -77,8 +78,10 @@ class _FakeMsg:
         media: Any = None,
         sender: Any = None,
         sender_entity: Any = None,
+        chat_id: int = 0,
     ) -> None:
         self.id = msg_id
+        self.chat_id = chat_id
         self.message = text
         self.sender_id = sender_id
         self.out = out
@@ -791,3 +794,147 @@ async def test_requests_without_telegram_context_are_unchanged():
     )
     assert request.telegram_context is None
     assert TelegramChatContext().render() == ""
+
+
+# ── 20. Ordinary messages are read past ineligible newest rows ──
+
+
+def _marked(msg_id: int, text: str) -> _FakeMsg:
+    from backend.ai.context.provenance import apply_ai_provenance_marker
+
+    return _FakeMsg(msg_id, apply_ai_provenance_marker(text), out=True, sender_id=99)
+
+
+@pytest.mark.asyncio
+async def test_ordinary_messages_are_read_past_the_newest_ai_answers():
+    """Ten newest rows are the AI's own in-place answers; ordinary ones still arrive."""
+    client = _FakeClient(
+        [_FakeMsg(80 + i, f"ordinary-{i}", sender_id=11) for i in range(2)]
+        + [_marked(82 + i, f"answer-{i}") for i in range(10)]
+    )
+
+    snapshot = await fetch_telegram_chat_context(client, CHAT, 92)
+
+    assert [m.message_id for m in snapshot.messages] == [80, 81]
+    assert "ordinary-0" in snapshot.render()
+    assert "answer-0" not in snapshot.render()
+    # Bounded: the first page was full, so exactly one extra read was issued.
+    assert 1 < len(client.calls) <= MAX_READ_PAGES
+
+
+@pytest.mark.asyncio
+async def test_the_ordinary_window_reaches_the_final_provider_payload():
+    payloads: list[list[dict[str, Any]]] = []
+    engine = _engine(payloads)
+    client = _FakeClient(
+        [_FakeMsg(80, "فردا ساعت ۵ میای؟", sender_id=11, sender=_FakeSender("Ali"))]
+        + [_marked(81 + i, f"answer-{i}") for i in range(10)]
+    )
+
+    snapshot = await fetch_telegram_chat_context(client, CHAT, 92)
+    result = await _dispatch(engine, telegram_context=snapshot)
+
+    assert result.success is True
+    block = _chat_block(payloads[0])
+    assert "فردا ساعت ۵ میای؟" in block
+    assert "Ali:" in block
+    assert _user_turn(payloads[0]) == "[Current Request]\nپس کجا همدیگه رو ببینیم؟"
+
+
+@pytest.mark.asyncio
+async def test_the_paging_read_budget_stays_bounded():
+    """A chat of nothing but ineligible rows costs the fixed read bound, never more."""
+    client = _FakeClient([_marked(80 + i, f"answer-{i}") for i in range(40)])
+
+    snapshot = await fetch_telegram_chat_context(client, CHAT, 200)
+
+    assert snapshot.is_empty is True
+    assert len(client.calls) == MAX_READ_PAGES
+
+
+def test_a_message_from_another_chat_is_never_rendered():
+    raw = [
+        _FakeMsg(38, "same chat line", sender_id=11, chat_id=CHAT),
+        _FakeMsg(39, "other chat line", sender_id=12, chat_id=CHAT + 1),
+        _FakeMsg(40, "no chat id line", sender_id=13),
+    ]
+
+    ctx = build_chat_context(raw, current_message_id=99, chat_id=CHAT)
+
+    assert [m.message_id for m in ctx.messages] == [38, 40]
+    assert "other chat line" not in ctx.render()
+
+
+class _OverlappingFakeClient(_FakeClient):
+    """A client that repeats the page boundary message on the next page."""
+
+    def iter_messages(self, chat_id, limit=None, max_id=None, **kwargs):
+        self.calls.append(
+            {"chat_id": chat_id, "limit": limit, "max_id": max_id, **kwargs}
+        )
+        selected = [m for m in self.messages if m.id <= (max_id or 10**9)]
+        selected.sort(key=lambda m: -m.id)
+        selected = selected[: limit or MAX_CONTEXT_MESSAGES]
+
+        async def _gen():
+            for message in selected:
+                yield message
+
+        return _gen()
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_page_boundary_never_duplicates_context():
+    # Every row is AI output, so all three pages run; the overlapping client
+    # returns the boundary message again on the next page.
+    client = _OverlappingFakeClient(
+        [_marked(80 + i, f"answer-{i}") for i in range(40)]
+    )
+
+    snapshot = await fetch_telegram_chat_context(client, CHAT, 200)
+
+    assert snapshot.is_empty is True
+    assert len(client.calls) == MAX_READ_PAGES
+
+    ordinary = _OverlappingFakeClient(
+        [_FakeMsg(80 + i, f"ordinary-{i}", sender_id=11) for i in range(25)]
+    )
+    populated = await fetch_telegram_chat_context(ordinary, CHAT, 200)
+    ids = [m.message_id for m in populated.messages]
+    assert ids == sorted(set(ids))
+    assert len(ids) == MAX_CONTEXT_MESSAGES
+
+
+@pytest.mark.asyncio
+async def test_a_reply_chain_outside_the_window_still_yields_messages():
+    """The chat-scoped reply chain excludes many ids; older rows still fill the window.
+
+    The reconciled handler excludes the replied-to message, its parent and every
+    ancestor of the reply chain (up to 15 ids). All of them can sit in the first
+    raw page, so reading exactly the window size used to return an empty block.
+    """
+    client = _FakeClient(
+        [_FakeMsg(70 + i, f"line-{i}", sender_id=11) for i in range(22)]
+    )
+    reply_chain = tuple(range(82, 92))
+
+    snapshot = await fetch_telegram_chat_context(
+        client, CHAT, 92, exclude_message_ids=reply_chain
+    )
+
+    ids = [m.message_id for m in snapshot.messages]
+    assert ids == list(range(72, 82))
+    assert not set(ids) & set(reply_chain)
+    # One full page was ineligible, so exactly one extra read was needed.
+    assert 1 < len(client.calls) <= MAX_READ_PAGES
+
+
+def test_a_different_chat_never_reaches_the_prompt():
+    snapshot = build_chat_context(
+        [_FakeMsg(39, "other chat line", sender_id=12, chat_id=CHAT + 1)],
+        current_message_id=99,
+        chat_id=CHAT,
+    )
+
+    assert snapshot.is_empty is True
+    assert snapshot.render() == ""

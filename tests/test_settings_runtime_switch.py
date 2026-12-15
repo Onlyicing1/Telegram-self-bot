@@ -306,7 +306,7 @@ async def test_unknown_provider_fails_closed():
 @pytest.mark.asyncio
 async def test_non_chat_capability_provider_rejected():
     executor, ctx = make_executor(owner_id=OWNER_NON_CHAT)
-    result = await confirmed_set(executor, ctx, "provider", "you")
+    result = await confirmed_set(executor, ctx, "provider", "exa")
     assert result.success is False
     assert (await get_ai_config(OWNER_NON_CHAT))["provider"] == ""
 

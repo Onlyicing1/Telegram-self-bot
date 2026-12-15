@@ -3,10 +3,12 @@ Context Resolution Layer — maps Telegram reply targets to AI messages.
 
 This package provides two complementary provenance mechanisms:
 
-  * ``ReplyResolver`` — an in-memory registry that maps Telegram message IDs to
-    the AI-generated content that was edited into them. When the owner replies
-    to an AI message, the resolver deterministically retrieves the full AI
-    content — not a truncated preview. Process-scoped.
+  * ``ReplyResolver`` — an in-memory registry that maps ``(chat_id,
+    message_id)`` to the AI-generated content that was edited into that
+    message. Telegram ids are only unique inside one chat, so the chat is
+    part of the key. When the owner replies to an AI message, the resolver
+    deterministically retrieves the full AI content — not a truncated
+    preview. Process-scoped.
   * ``provenance`` — the durable, invisible AI provenance marker carried inside
     the Telegram message text itself. It survives restarts, which is what lets
     the surrounding-message context collector recognise AI-answered/AI-modified

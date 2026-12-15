@@ -340,11 +340,16 @@ Classification legend:
   every added message persists via `persistence.add_message`
   (fire-and-forget `guarded_create_task`, `_add_message`), and
   `restore_history` rebuilds RAM history from `persistence.get_messages`
-  after a restart. `ai_sessions` rows are created/updated via
+  after a restart; that read returns the session's NEWEST 50 messages
+  (descending `created_at`, reversed to chronological order).
+  `ai_sessions` rows are created/updated via
   `persistence.create_session/update_session`.
-- **Ownership:** owner-scoped (`owner_id` + `session_id`); **Lifecycle:**
-  created per conversation, messages appended, restored on restart,
-  **no expiry/cleanup code exists** for old sessions/messages.
+- **Ownership:** owner-and-chat scoped (`owner_id` + `session_id` where
+  `session_id = owner-<id>-chat-<chat_id>`); **Lifecycle:** created per
+  conversation, messages appended, restored on restart,
+  **no expiry/cleanup code exists** for old sessions/messages. Pre-scoping
+  `owner-<id>` rows carry no chat attribution: they are retained and never
+  restored into a chat session.
 
 ### 4.15 AI memory — **DATABASE_REQUIRED**
 

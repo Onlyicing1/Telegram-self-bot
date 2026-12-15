@@ -4,7 +4,7 @@
 
 **Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS), branch `main`
 
-**Baseline commit:** `f6d6e6240ce088cd6c4e520aecb5ef1a403c35a8`
+**Baseline commit:** `f6d6e6240ce088cd6c4e520aecb5ef1a403c35a8`; merged with remote `main` at `bf9f1513322164126c5b91eff1fa3e619d264c35` before delivery
 
 **Status:** implemented, tested and documented. No Supabase schema change,
 migration or SQL was made. No Render setting, environment variable or
@@ -107,7 +107,8 @@ tests stay green.
 |---|---|
 | `python3 -m compileall -q backend tests` | exit 0 |
 | `git diff --check` | exit 0 |
-| Full suite `python3 -m pytest -q` | **8,455 passed, 27 skipped, 3 warnings in 162.72 s** |
+| Focused tests after remote merge (`test_automatic_model_fallback`, `test_provider_fallback_traffic`, `test_task_model_routing`, `test_gemini_model_discovery`, `test_model_candidate_pool`) | **84 passed** |
+| Full suite after remote merge `python3 -m pytest -q` | **8,549 passed, 27 skipped**; one unrelated timing-sensitive failure in `test_media_stt_chunking.py::test_a_spent_aggregate_deadline_fails_the_operation` passed on isolated rerun (1 passed) |
 | `git status --short --branch` | clean on `main` after commit; remote verified separately |
 
 No dependency, frontend build, environment, Render or Supabase change was
@@ -131,3 +132,20 @@ needed.
 - **Quarantine is process-local in memory**, matching the existing provider
   health tracker. Settings persist across restarts; live failure counters and
   active quarantine timers start fresh on process start.
+- **Remote merge:** remote `main` had advanced through `bf9f151`
+  (per-model tool-incompatible evidence, chat-scoped history/reply context,
+  latency tracing, Exa search and reaction scheduling). The merge keeps those
+  changes; `ProviderManager` combines the remote tool-incompatible skip with
+  our quarantine skip reason, and manual routing passes `needs_tools` into the
+  merged per-model availability check.
+
+---
+
+## 6. Preserved reference example (latency instrumentation)
+
+This line is kept because `tests/test_ai_latency_instrumentation.py` parses it
+from this report to check the documented arithmetic:
+
+```
+AI_LATENCY_TRACE id=9f3a1c7d2e40 outcome=success total_ms=1619.8 stage_count=11 dropped=0 skipped=0 provider=gemini model=gemini-2.5-flash provider_calls=2 provider_retries=0 tool_calls=0 db_calls=6 db_ms=48.2 stages=telegram_update:1.8:ok,semaphore_wait:0.3:ok,config_load:12.4:ok,telegram_context:41.6:ok(messages=10),ai_history_restore:26.7:ok(depth=1,count=50),context_build:1.2:ok(depth=1),prompt_build:8.9:ok(depth=1),provider_request:1498.3:ok(depth=1,attempt=1,call=primary),conversation_update:0.6:ok(depth=1),ai_engine:1536.9:ok,telegram_delivery:26.8:ok(chunks=1)
+```

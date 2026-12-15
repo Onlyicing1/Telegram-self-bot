@@ -48,6 +48,7 @@ from backend.bot.handlers.guard import is_owner
 from backend.diagnostics import record_event
 from backend.runtime.tracer import trace
 from backend.ai import diagnostics as ai_diag
+from backend.ai import latency as ai_latency
 
 logger = logging.getLogger(__name__)
 
@@ -490,6 +491,156 @@ def _humanize_error(error: str) -> str:
     return error[:200] if error else "Unknown error."
 
 
+def _conversation_session_id(owner_id: int, chat_id: Any) -> str:
+    """Stable conversation identity for one owner in one Telegram chat.
+
+    The id is deterministic across restarts, so persisted history restores
+    into the same chat-scoped session. Different chats of the same owner
+    always produce different ids and can never share history.
+    """
+    return f"owner-{int(owner_id)}-chat-{int(chat_id or 0)}"
+
+
+# How much replied-to text reaches the prompt. This is the ACTUAL message
+# (bounded), not the old 200-character snippet.
+_REPLY_TEXT_LIMIT = 2000
+# Recursive reply chain: at most 15 messages TOTAL, counting the message the
+# owner replied to, read one bounded hop at a time inside that same chat.
+_REPLY_CHAIN_MESSAGES = 15
+# Per-ancestor text and whole-chain text bounds, so a long chain cannot
+# outgrow the reply context it belongs to.
+_REPLY_CHAIN_TEXT_LIMIT = 700
+_REPLY_CHAIN_TOTAL_CHARS = 7000
+# Wall-clock bounds for the whole chain walk and for one hop. A slow or
+# missing message degrades to the chain read so far; it never blocks the
+# request and it never reads chat history.
+_REPLY_CHAIN_DEADLINE_S = 6.0
+_REPLY_HOP_TIMEOUT_S = 3.0
+
+
+def _reply_message_text(message: Any) -> str:
+    text = getattr(message, "message", None)
+    if text is None:
+        text = getattr(message, "text", None)
+    return text.strip() if isinstance(text, str) else ""
+
+
+def _reply_message_timestamp(message: Any) -> str:
+    from datetime import timezone
+
+    try:
+        dt = getattr(message, "date", None)
+        if not dt:
+            return ""
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.isoformat()
+    except Exception:
+        return ""
+
+
+async def _fetch_reply_chain(
+    client: Any,
+    chat_id: int,
+    first_parent_id: int,
+    *,
+    stop_ids: tuple[int, ...] = (),
+    max_messages: int = _REPLY_CHAIN_MESSAGES - 1,
+) -> list[Any]:
+    """Read the replied-to message's ``reply_to`` chain, oldest first.
+
+    One bounded ``get_messages(chat_id, ids=...)`` call per hop, never a
+    history scan. The walk stops at the first of: no parent, the per-request
+    message limit, an unavailable message, a hop whose message belongs to
+    another chat, a repeated/cyclic id, a failed read, or the deadline. The
+    returned list is chronological (oldest ancestor first) and each entry is
+    a real Telegram message object.
+    """
+    chain: list[Any] = []
+    seen = {int(value) for value in stop_ids if value}
+    current_id = int(first_parent_id or 0)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _REPLY_CHAIN_DEADLINE_S
+
+    while current_id > 0 and len(chain) < max_messages:
+        if current_id in seen:
+            logger.debug("AI handler: reply chain cycle at %s", current_id)
+            break
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            logger.debug("AI handler: reply chain deadline reached")
+            break
+        seen.add(current_id)
+        try:
+            fetched = await asyncio.wait_for(
+                client.get_messages(chat_id, ids=current_id),
+                timeout=min(_REPLY_HOP_TIMEOUT_S, remaining),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — optional context
+            logger.debug("AI handler: reply chain hop %s failed: %s", current_id, exc)
+            break
+        message = fetched[0] if isinstance(fetched, list) else fetched
+        if message is None:
+            break
+        message_chat = getattr(message, "chat_id", None)
+        if message_chat is not None and int(message_chat or 0) != int(chat_id):
+            logger.debug(
+                "AI handler: reply chain hop %s left chat %s", current_id, chat_id
+            )
+            break
+        if int(getattr(message, "id", 0) or 0) != current_id:
+            # A read that returns a different message is not this hop: stop
+            # rather than attach content to the wrong id.
+            logger.debug(
+                "AI handler: reply chain hop %s returned another message",
+                current_id,
+            )
+            break
+        chain.append(message)
+        next_id = getattr(message, "reply_to_msg_id", None)
+        current_id = int(next_id) if isinstance(next_id, int) and next_id > 0 else 0
+
+    chain.reverse()
+    return chain
+
+
+def _build_reply_chain(messages: list[Any]) -> tuple[Any, ...]:
+    """Bound the fetched chain into model-facing records (oldest → newest)."""
+    from backend.ai.conversation.context_builder import ReplyChainMessage
+    from backend.ai.media import classify_message
+
+    records: list[Any] = []
+    for message in messages:
+        try:
+            info = classify_message(message)
+            media_type = info.media_type or ""
+            text = (info.text or info.caption or "")[:_REPLY_CHAIN_TEXT_LIMIT]
+        except Exception:
+            media_type = ""
+            text = _reply_message_text(message)[:_REPLY_CHAIN_TEXT_LIMIT]
+        sender = getattr(message, "sender", None)
+        first = getattr(sender, "first_name", "") or ""
+        last = getattr(sender, "last_name", "") or ""
+        sender_name = (f"{first} {last}").strip()
+        records.append(ReplyChainMessage(
+            message_id=int(getattr(message, "id", 0) or 0),
+            sender_name=sender_name,
+            media_type=media_type,
+            text=text,
+            timestamp=_reply_message_timestamp(message),
+        ))
+
+    # Drop the OLDEST ancestors first when the whole chain is too long: the
+    # nearest messages are what the replied-to message was answering.
+    total = sum(len(record.text) for record in records)
+    while len(records) > 1 and total > _REPLY_CHAIN_TOTAL_CHARS:
+        total -= len(records[0].text)
+        records.pop(0)
+    return tuple(records)
+
+
 async def _extract_reply_context(
     event, client, user_text: str, reply_msg: Any = _REPLY_UNFETCHED,
 ) -> tuple[str, "ReplyContext", str]:
@@ -567,9 +718,46 @@ async def _extract_reply_context(
         pass
 
     # ── Resolve AI message if the replied-to message is a known AI response ──
+    # The lookup is chat-scoped: Telegram message ids are only unique inside
+    # one chat, so the same id in another chat must resolve independently.
     from backend.ai.context.reply_resolver import get_resolver
 
-    resolved = get_resolver().resolve(reply_msg.id or 0)
+    resolved = get_resolver().resolve(reply_msg.id or 0, chat_id=chat_id or 0)
+
+    # ── Recursive reply chain for a NON-AI reply ──
+    # The replied-to message may itself be a reply. Walk its reply_to chain
+    # once, strictly inside THIS chat, and read at most 15 messages total
+    # (the replied-to message included) with one bounded fetch per hop.
+    chain_messages: list[Any] = []
+    if resolved is None and client is not None and chat_id:
+        raw_parent_id = getattr(reply_msg, "reply_to_msg_id", None)
+        if (
+            isinstance(raw_parent_id, int)
+            and raw_parent_id > 0
+            and raw_parent_id != (reply_msg.id or 0)
+        ):
+            chain_messages = await _fetch_reply_chain(
+                client,
+                chat_id,
+                raw_parent_id,
+                stop_ids=(int(reply_msg.id or 0),),
+                max_messages=_REPLY_CHAIN_MESSAGES - 1,
+            )
+
+    reply_chain = _build_reply_chain(chain_messages)
+
+    # The nearest ancestor keeps the existing single-parent fields, so every
+    # caller that reads only ``parent_*`` keeps working.
+    parent_message_id = 0
+    parent_media_type = ""
+    parent_text_preview = ""
+    parent_timestamp = ""
+    if reply_chain:
+        nearest = reply_chain[-1]
+        parent_message_id = nearest.message_id
+        parent_media_type = nearest.media_type
+        parent_text_preview = nearest.text
+        parent_timestamp = nearest.timestamp
 
     # ── Determine the user's actual message ──
     # The user_text is what the owner typed after the trigger word.
@@ -599,8 +787,13 @@ async def _extract_reply_context(
         chat_id=chat_id,
         chat_title=chat_title,
         media_type=media_info.media_type,
-        text_preview=(media_info.text or media_info.caption or "")[:200],
+        text_preview=(media_info.text or media_info.caption or "")[:_REPLY_TEXT_LIMIT],
         timestamp=msg_timestamp,
+        parent_message_id=parent_message_id,
+        parent_media_type=parent_media_type,
+        parent_text_preview=parent_text_preview,
+        parent_timestamp=parent_timestamp,
+        reply_chain=reply_chain,
         is_ai_message=resolved is not None,
         ai_session_id=resolved.session_id if resolved else "",
         ai_role=resolved.role if resolved else "",
@@ -632,7 +825,15 @@ async def _load_telegram_chat_context(client, chat_id, message_id, reply_context
 
     exclude: tuple[int, ...] = ()
     if reply_context is not None and getattr(reply_context, "exists", False):
-        exclude = (int(getattr(reply_context, "message_id", 0) or 0),)
+        ids = [int(getattr(reply_context, "message_id", 0) or 0)]
+        parent_id = int(getattr(reply_context, "parent_message_id", 0) or 0)
+        if parent_id:
+            ids.append(parent_id)
+        for ancestor in getattr(reply_context, "reply_chain", ()) or ():
+            ancestor_id = int(getattr(ancestor, "message_id", 0) or 0)
+            if ancestor_id:
+                ids.append(ancestor_id)
+        exclude = tuple(dict.fromkeys(ids))
 
     snapshot = await fetch_telegram_chat_context(
         client, chat_id, message_id, tz_str=tz_str, exclude_message_ids=exclude,
@@ -691,6 +892,19 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
     request_message_id = getattr(getattr(event, "message", None), "id", None)
     rid = ai_diag.new_request_id()
     ai_diag.register_start(rid, owner_id=owner_id)
+    # The trace starts at the Telegram update receipt, so the dispatch work the
+    # handler already did is part of the measured request, not a blind spot.
+    received_at = ai_latency.take_update_at()
+    latency_trace = ai_latency.begin(rid, started_at=received_at)
+    if received_at:
+        ai_latency.record_stage(
+            "telegram_update", (time.perf_counter() - received_at) * 1000.0
+        )
+    else:
+        # No receipt marker (a test harness or a direct call): "not measured"
+        # must never look like "measured 0 ms".
+        ai_latency.mark_skipped("telegram_update", "no_receipt_marker")
+    trace_outcome = "unknown"
     logger.info("AI_REQUEST_START id=%s owner=%d", rid, owner_id)
     logger.info(
         "TELEGRAM_CHAT_RESOLVE id=%s chat_id=%s request_message_id=%s",
@@ -702,19 +916,29 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
     _PREFETCHED_CONFIG.set(None)
     engine = _get_engine()
     if engine is None:
+        trace_outcome = "rejected"
+        for skipped in ("config_load", "telegram_context", "ai_engine"):
+            ai_latency.mark_skipped(skipped, "no_engine")
+        ai_latency.mark_skipped("telegram_delivery", "no_engine")
         try:
             await event.edit(_format_error(prompt_text, "AI engine not available.", show_question))
         except Exception as exc:
             logger.error("AI handler: failed to edit error state (no engine): %s", exc)
         ai_diag.register_end(rid)
+        ai_latency.finish(latency_trace, outcome="rejected")
         logger.info("AI_REQUEST_END id=%s", rid)
         return
 
     sem = _get_concurrency_semaphore()
     try:
-        await asyncio.wait_for(sem.acquire(), timeout=_AI_TIMEOUT)
+        async with ai_latency.stage("semaphore_wait"):
+            await asyncio.wait_for(sem.acquire(), timeout=_AI_TIMEOUT)
     except asyncio.TimeoutError:
+        trace_outcome = "rejected"
+        ai_latency.mark_skipped("ai_engine", "concurrency_limit")
+        ai_latency.mark_skipped("telegram_delivery", "concurrency_limit")
         ai_diag.register_end(rid)
+        ai_latency.finish(latency_trace, outcome="rejected")
         logger.warning("AI handler: rejecting request id=%s (concurrency limit reached)", rid)
         try:
             await event.edit(_format_error(
@@ -731,7 +955,8 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
     try:
         ai_diag.set_stage(rid, "CONFIG_LOAD")
         logger.info("AI_CONFIG_LOAD_START id=%s", rid)
-        await _restore_config(owner_id, config=config)
+        async with ai_latency.stage("config_load"):
+            await _restore_config(owner_id, config=config)
         ai_diag.mark_success("CONFIG_LOAD")
         logger.info("AI_CONFIG_LOAD_END id=%s", rid)
 
@@ -747,13 +972,22 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
         except Exception as exc:
             logger.debug("AI handler: provider resolve log failed: %s", exc)
 
-        session_id = f"owner-{owner_id}"
+        # Stable owner-and-chat identity: one conversation per Telegram chat,
+        # so messages from different chats can never share a history.
+        session_id = _conversation_session_id(owner_id, request_chat_id)
         # One bounded Telegram read per request, threaded forward as a snapshot;
         # no later layer (ContextBuilder, PromptBuilder, dispatcher, tools,
         # delivery) reads these messages again.
-        telegram_context = await _load_telegram_chat_context(
-            client, request_chat_id, request_message_id, reply_context, tz_str,
-        )
+        async with ai_latency.stage("telegram_context") as context_span:
+            telegram_context = await _load_telegram_chat_context(
+                client, request_chat_id, request_message_id, reply_context, tz_str,
+            )
+            context_span.add_meta(
+                messages=(
+                    len(telegram_context.messages)
+                    if telegram_context is not None else 0
+                )
+            )
         request = AIRequest(
             session_id=session_id,
             user_message=prompt_text,
@@ -780,9 +1014,20 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
         except Exception as exc:
             logger.warning("AI handler: failed to edit thinking state: %s", exc)
 
-        result = await asyncio.wait_for(
-            engine.execute(request, status_callback=_status_callback),
-            timeout=request.timeout_s or _AI_EXECUTE_TIMEOUT,
+        async with ai_latency.stage("ai_engine"):
+            result = await asyncio.wait_for(
+                engine.execute(request, status_callback=_status_callback),
+                timeout=request.timeout_s or _AI_EXECUTE_TIMEOUT,
+            )
+        result_metadata = result.metadata or {}
+        ai_latency.set_meta(
+            provider=result.provider or None,
+            model=result.model or None,
+            provider_calls=int(result_metadata.get("provider_call_count", 0) or 0),
+            provider_retries=int(result_metadata.get("retry_count", 0) or 0),
+            tool_calls=int(result_metadata.get("tool_call_count", 0) or 0),
+            finish_state=str(result_metadata.get("finish_state", "") or None),
+            failure_type=str(result_metadata.get("failure_type", "") or None),
         )
         record_event("ai", "execute", 0, "SUCCESS" if result.success else "FAILED",
                      f"provider={result.provider}")
@@ -814,6 +1059,8 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
             if wizard is not None:
                 ai_diag.set_stage(rid, "TASK_WIZARD")
                 if await _open_task_wizard(event, client, owner_id, wizard):
+                    trace_outcome = "success"
+                    ai_latency.mark_skipped("telegram_delivery", "task_wizard")
                     ai_diag.mark_success("TASK_WIZARD")
                     logger.info(
                         "AI_EXEC_TRACE request_id=%s stage=task_wizard_opened reason=%s",
@@ -844,6 +1091,8 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                     "AI_EXEC_TRACE request_id=%s stage=delete_silent tools=%s",
                     rid, tools,
                 )
+                trace_outcome = "success"
+                ai_latency.mark_skipped("telegram_delivery", "silent_delete")
                 ai_diag.set_stage(rid, "DELETE_SILENT")
                 ai_diag.mark_success("DELETE_SILENT")
                 try:
@@ -885,14 +1134,23 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                 # A media answer is ONE logical result: delivered as ONE
                 # controlled response (the complete result attached when it
                 # cannot fit one message), never as one message per page.
-                delivery_result = await deliver_single_message(
-                    event, display_prompt, response_text, show_question,
-                    client=client, notes=tuple(notes),
-                )
+                async with ai_latency.stage("telegram_delivery") as delivery_span:
+                    delivery_result = await deliver_single_message(
+                        event, display_prompt, response_text, show_question,
+                        client=client, notes=tuple(notes),
+                    )
+                    delivery_span.add_meta(
+                        chunks=delivery_result.chunks_delivered
+                    )
             else:
-                delivery_result = await deliver_response(
-                    event, display_prompt, response_text, show_question,
-                )
+                async with ai_latency.stage("telegram_delivery") as delivery_span:
+                    delivery_result = await deliver_response(
+                        event, display_prompt, response_text, show_question,
+                    )
+                    delivery_span.add_meta(
+                        chunks=delivery_result.chunks_delivered
+                    )
+            trace_outcome = "success" if delivery_result.success else "failed"
             if delivery_result.success:
                 ai_diag.mark_success("TELEGRAM_REPLY")
             logger.info(
@@ -907,6 +1165,7 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
             meta = result.metadata or {}
             get_resolver().register(
                 telegram_msg_id=event.message.id,
+                chat_id=getattr(event, "chat_id", 0) or 0,
                 session_id=session_id,
                 role="assistant",
                 content=result.response,
@@ -921,6 +1180,8 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                 fallback_used=bool(meta.get("fallback_used", False)),
             )
         elif result.errors or result.response:
+            trace_outcome = "failed"
+            ai_latency.mark_skipped("telegram_delivery", "provider_failure")
             logger.info(
                 "AI_PROVIDER_FAILURE id=%s provider=%s model=%s",
                 rid, result.provider, result.model,
@@ -937,6 +1198,8 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                 except Exception:
                     pass
         else:
+            trace_outcome = "failed"
+            ai_latency.mark_skipped("telegram_delivery", "empty_result")
             error_msg = _describe_empty_result(result)
             final_text = _format_error(display_prompt, error_msg, show_question)
             try:
@@ -945,6 +1208,8 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                 logger.warning("AI handler: failed to edit no-response error: %s", exc)
 
     except asyncio.TimeoutError:
+        trace_outcome = "timeout"
+        ai_latency.mark_skipped("telegram_delivery", "timeout")
         # The module constant, never ``request.timeout_s``: an earlier bounded
         # await in this block can raise TimeoutError before the request object
         # exists.
@@ -961,9 +1226,11 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
             logger.error("AI handler: failed to edit timeout error: %s", exc)
 
     except asyncio.CancelledError:
+        trace_outcome = "cancelled"
         raise
 
     except Exception as exc:
+        trace_outcome = "failed"
         logger.exception("AI handler error: %s (id=%s)", exc, rid)
         trace("AI_HANDLER_ERROR", error=str(exc))
         error_text = _format_error(display_prompt, _humanize_error(str(exc)), show_question)
@@ -975,6 +1242,7 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
     finally:
         ai_diag.register_end(rid)
         sem.release()
+        ai_latency.finish(latency_trace, outcome=trace_outcome)
         logger.info("AI_REQUEST_END id=%s", rid)
 
 
@@ -1013,6 +1281,7 @@ def register(client, owner_id: int, tz_str: str):
 
     @client.on(events.NewMessage(outgoing=True))
     async def ai_unified_handler(event):
+        ai_latency.begin_update()
         if not is_owner(event, owner_id):
             return
 
@@ -1054,7 +1323,10 @@ def register(client, owner_id: int, tz_str: str):
             try:
                 reply_message = await event.get_reply_message()
                 if reply_message is not None:
-                    resolved = get_resolver().resolve(reply_message.id or 0)
+                    resolved = get_resolver().resolve(
+                        reply_message.id or 0,
+                        chat_id=getattr(reply_message, "chat_id", 0) or 0,
+                    )
                     if resolved is not None:
                         reply_to_ai = True
             except Exception as exc:

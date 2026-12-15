@@ -287,11 +287,11 @@ def _custom_default() -> ProviderConfig:
     )
 
 
-def _you_default() -> ProviderConfig:
-    # You.com Web Search — a retrieval capability, not a chat provider.
+def _exa_default() -> ProviderConfig:
+    # Exa Search — a retrieval capability, not a chat provider.
     return ProviderConfig(
-        provider_name="you",
-        base_url="https://ydc-index.io",
+        provider_name="exa",
+        base_url="https://api.exa.ai",
         api_key="",
         default_model="",
         temperature=1.0,
@@ -322,7 +322,7 @@ _PROVIDER_DEFAULTS: dict[str, callable] = {
     "fireworks": _fireworks_default,
     "nararouter": _nararouter_default,
     "cloudflare": _cloudflare_default,
-    "you": _you_default,
+    "exa": _exa_default,
 }
 
 

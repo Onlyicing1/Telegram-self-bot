@@ -434,7 +434,9 @@ async def test_tool_context_reports_the_last_recorded_tool():
     assert "Last Tool: None" in _payload_text(payloads[0])
 
     # Exactly what the dispatcher records after a tool round.
-    engine.conversation_manager.add_tool_result(owner, "get_bio", "🕒 12:00 | 💭 calm")
+    engine.conversation_manager.add_tool_result(
+        owner, "get_bio", "🕒 12:00 | 💭 calm", chat_id=CHAT
+    )
 
     payloads.clear()
     await _dispatch(engine, owner_id=owner, session_id="tool-session", message_id=13)
@@ -452,7 +454,9 @@ async def test_tool_results_are_not_duplicated_into_a_tool_results_block():
     owner = 841014
 
     await _dispatch(engine, owner_id=owner, session_id="tool-session-2")
-    engine.conversation_manager.add_tool_result(owner, "get_bio", "BIO-RESULT-CANARY")
+    engine.conversation_manager.add_tool_result(
+        owner, "get_bio", "BIO-RESULT-CANARY", chat_id=CHAT
+    )
 
     payloads.clear()
     await _dispatch(engine, owner_id=owner, session_id="tool-session-2", message_id=14)
@@ -610,7 +614,7 @@ async def test_internal_session_state_and_env_secrets_never_reach_the_payload(mo
 
     await _dispatch(engine, owner_id=owner)
 
-    session = engine.conversation_manager.get_session(owner)
+    session = engine.conversation_manager.get_session(owner, chat_id=CHAT)
     assert session is not None
     # Unrestricted runtime objects must never be serialized into a prompt.
     session.session_string = "SESSION-STRING-CANARY"  # type: ignore[attr-defined]

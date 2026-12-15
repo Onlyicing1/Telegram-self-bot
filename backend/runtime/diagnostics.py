@@ -29,6 +29,7 @@ import traceback
 
 from backend.runtime.tracer import trace
 from backend.runtime.task_guard import immortal_create_task
+from backend.runtime.telethon_traffic import maybe_emit as _emit_telethon_traffic
 
 logger = logging.getLogger("backend.diagnostics_loop")
 
@@ -483,6 +484,10 @@ async def _diagnostics_loop() -> None:
             raise
         except Exception as exc:
             logger.warning("Diagnostics dump error: %s", exc)
+        try:
+            _emit_telethon_traffic()
+        except Exception:
+            pass
 
 
 def start_diagnostics() -> None:

@@ -31,8 +31,10 @@ from backend.ai.task_contract import (
     MAX_QUESTION_CHARS,
     QUESTION_CHAT_ID_KEY,
     QUESTION_MESSAGE_ID_KEY,
+    SCHEDULED_OCCURRENCE_EXTRA,
     validate_question_text,
 )
+from backend.services.scheduled_message_origin import note_scheduled_send
 
 QUESTION_TIMEOUT_SECONDS = 30.0
 
@@ -128,6 +130,10 @@ class AskOwnerTool(Tool):
                 message=f"Telegram send failed: {type(exc).__name__}: {exc}",
                 data={"error_class": type(exc).__name__},
             )
+        # A question is a message emitted by a scheduled occurrence too: its
+        # exact identity is recorded so Intelligent Reaction never evaluates it.
+        if extra.get(SCHEDULED_OCCURRENCE_EXTRA):
+            note_scheduled_send(sent)
         message_id = sent.get("id") if isinstance(sent, dict) else None
         sent_chat = sent.get("chat_id") if isinstance(sent, dict) else None
         if not isinstance(message_id, int) or message_id <= 0:

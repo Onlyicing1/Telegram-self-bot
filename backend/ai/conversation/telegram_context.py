@@ -20,10 +20,14 @@ Design rules:
     objects plus an already-resolved sender-name mapping and performs no I/O.
     Every bound (window size, per-message text, total text) is applied there.
   * ``fetch_telegram_chat_context()`` is the ONLY I/O in this module. It issues
-    exactly one ``iter_messages`` call and a bounded number of entity
-    resolutions, and degrades to an empty context on any failure or timeout —
-    surrounding context is optional enrichment and must never fail an AI
-    request.
+    a BOUNDED number of ``iter_messages`` calls (one page per read, at most
+    ``MAX_READ_PAGES``) plus a bounded number of entity resolutions, and
+    degrades to an empty context on any failure or timeout — surrounding
+    context is optional enrichment and must never fail an AI request.
+  * Eligibility (anchor, excluded ids, AI provenance, same chat) is decided by
+    ONE predicate, used both while reading and while building, so the window is
+    filled with eligible messages instead of being starved by the newest raw
+    rows (the AI's own in-place answers are excluded by design).
   * Nothing here is user-configurable; the bounds are hard constants.
 
 AI provenance:
@@ -65,6 +69,11 @@ MAX_TOTAL_CHARS = 1500
 #: Maximum distinct sender entities resolved per request. Sender ids already
 #: present on the message cost nothing; this only bounds the lookups.
 MAX_SENDER_RESOLVES = 4
+#: Maximum Telegram reads issued for ONE request. The first read normally
+#: satisfies the window; more are issued only when the newest raw messages are
+#: ineligible (AI provenance, the excluded reply target, another chat), because
+#: reading exactly the window size used to leave ordinary older messages unseen.
+MAX_READ_PAGES = 3
 #: Wall-clock bound for the whole Telegram read. A slow RPC degrades to an
 #: empty context instead of delaying the reply. Not a retry mechanism.
 FETCH_TIMEOUT_S = 3.0
@@ -258,6 +267,53 @@ def _enforce_total_budget(
     return records, dropped
 
 
+def _excluded_ids(
+    current_message_id: int,
+    exclude_message_ids: Iterable[int],
+) -> set[int]:
+    """The concrete ids that never appear inside the surrounding window."""
+    excluded = {_coerce_id(value) for value in exclude_message_ids}
+    excluded.discard(0)
+    if current_message_id:
+        excluded.add(_coerce_id(current_message_id))
+    return excluded
+
+
+def _is_eligible(
+    msg: Any,
+    *,
+    current_message_id: int,
+    excluded: set[int],
+    chat_id: int,
+) -> bool:
+    """True when ``msg`` may join the surrounding window.
+
+    The SINGLE predicate used by both the reader (to know when the window is
+    full) and the builder (to render it), so the two can never disagree.
+    """
+    msg_id = _coerce_id(getattr(msg, "id", 0))
+    if msg_id in excluded:
+        return False
+    # Never invent future context: with an anchor, only strictly earlier
+    # messages qualify, whatever the client returned.
+    if current_message_id and msg_id > current_message_id:
+        return False
+    # Cross-chat guard: a message that names a different chat is never part of
+    # this chat's surrounding conversation. Messages that carry no chat id at
+    # all (a client that does not expose it) stay trusted from the read that
+    # was scoped to this chat.
+    msg_chat = _coerce_id(getattr(msg, "chat_id", 0))
+    if chat_id and msg_chat and msg_chat != chat_id:
+        return False
+    # Durable AI provenance: a message the AI answered/overwrote in place is
+    # excluded from the surrounding semantic context. This is the only
+    # authorship signal the window trusts — sender identity and `out` are
+    # identical for genuine owner messages and AI output.
+    if has_ai_provenance_marker(_message_text(msg)):
+        return False
+    return True
+
+
 def build_chat_context(
     raw_messages: Sequence[Any],
     *,
@@ -287,26 +343,16 @@ def build_chat_context(
     Returns:
         A frozen ``TelegramChatContext`` (possibly empty).
     """
-    excluded = {_coerce_id(value) for value in exclude_message_ids}
-    excluded.discard(0)
-    if current_message_id:
-        excluded.add(_coerce_id(current_message_id))
+    anchor = _coerce_id(current_message_id)
+    chat = _coerce_id(chat_id)
+    excluded = _excluded_ids(anchor, exclude_message_ids)
     names = dict(sender_names or {})
 
     window: list[Any] = []
     for msg in raw_messages or ():
-        msg_id = _coerce_id(getattr(msg, "id", 0))
-        if msg_id in excluded:
-            continue
-        # Durable AI provenance: a message the AI answered/overwrote in place
-        # is excluded from the surrounding semantic context. This is the only
-        # authorship signal the window trusts — sender identity and `out` are
-        # identical for genuine owner messages and AI output.
-        if has_ai_provenance_marker(_message_text(msg)):
-            continue
-        # Never invent future context: with an anchor, only strictly earlier
-        # messages qualify, whatever the client returned.
-        if current_message_id and msg_id > _coerce_id(current_message_id):
+        if not _is_eligible(
+            msg, current_message_id=anchor, excluded=excluded, chat_id=chat
+        ):
             continue
         window.append(msg)
 
@@ -348,6 +394,59 @@ async def _read_window(client: Any, chat_id: int, message_id: int) -> list[Any]:
     ):
         raw.append(msg)
     return raw
+
+
+async def _read_eligible_window(
+    client: Any,
+    chat_id: int,
+    message_id: int,
+    exclude_message_ids: Iterable[int] = (),
+) -> list[Any]:
+    """Read pages backwards until the window holds eligible messages, or a bound.
+
+    Reading exactly ``MAX_CONTEXT_MESSAGES`` raw rows and filtering afterwards
+    could leave the window empty (or short) while ordinary older messages
+    existed: every AI answer is an in-place edit of the owner's own message and
+    is excluded by provenance, and the replied-to message is excluded too.
+    Paging backwards by the oldest id read so far fills the SAME bounded window
+    with eligible messages. Bounded by ``MAX_READ_PAGES`` reads and by the
+    caller's wall-clock timeout; a shorter page means the chat has no more
+    history, so the loop stops there.
+    """
+    anchor = _coerce_id(message_id)
+    chat = _coerce_id(chat_id)
+    excluded = _excluded_ids(anchor, exclude_message_ids)
+    eligible: list[Any] = []
+    seen: set[int] = set()
+    cursor = anchor
+    for _ in range(MAX_READ_PAGES):
+        page = await _read_window(client, chat, cursor)
+        if not page:
+            break
+        for msg in page:
+            msg_id = _coerce_id(getattr(msg, "id", 0))
+            # ``max_id`` is exclusive on Telegram, but a client that repeats
+            # the boundary message on the next page must not duplicate a
+            # surrounding line.
+            if msg_id and msg_id in seen:
+                continue
+            if not _is_eligible(
+                msg, current_message_id=anchor, excluded=excluded, chat_id=chat
+            ):
+                continue
+            if msg_id:
+                seen.add(msg_id)
+            eligible.append(msg)
+        if len(eligible) >= MAX_CONTEXT_MESSAGES:
+            break
+        if len(page) < MAX_CONTEXT_MESSAGES:
+            break
+        page_ids = [_coerce_id(getattr(msg, "id", 0)) for msg in page]
+        oldest = min((i for i in page_ids if i), default=0)
+        if oldest <= 1 or oldest == cursor:
+            break
+        cursor = oldest
+    return eligible
 
 
 async def _resolve_sender_names(client: Any, messages: Sequence[Any]) -> dict[int, str]:
@@ -411,7 +510,10 @@ async def fetch_telegram_chat_context(
 
     try:
         window = await asyncio.wait_for(
-            _read_window(client, chat, anchor), timeout=FETCH_TIMEOUT_S
+            _read_eligible_window(
+                client, chat, anchor, exclude_message_ids=exclude_message_ids
+            ),
+            timeout=FETCH_TIMEOUT_S,
         )
     except asyncio.CancelledError:
         raise

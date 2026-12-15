@@ -8,9 +8,18 @@ a legacy ``probability`` field makes the whole answer invalid — the configured
 percentage is never overridable by the model.
 
     outgoing handler (existing self-client update path)
-      → this service (eligibility → probability → catalog → AI → validate)
+      → this service (provenance → eligibility → probability → catalog → AI
+        → validate)
         → reaction_service.react_to_message  (existing typed target check)
           → telegram_api.reactions.send_reaction (existing typed wrapper)
+
+Scheduled Taskloom provenance is the FIRST gate: the send tool records the
+EXACT ``(chat_id, message_id)`` of a message it emitted from the trusted
+``scheduled_occurrence`` context (``backend.services.scheduled_message_origin``),
+and that pair is refused before the dedup registry, settings, probability draw,
+catalog, provider, AI and send — so it can never enter the coalescing queue.
+Text, destination, cadence and wording are never consulted, so a manually
+authored message with identical text stays eligible.
 
 Contracts:
 
@@ -60,6 +69,7 @@ from typing import Any, Callable
 from backend.helper.input_state import get_pending
 from backend.services import reaction_service
 from backend.services import reaction_source_service
+from backend.services import scheduled_message_origin
 from backend.services import settings_service
 from backend.telegram_api.reactions import normalize_emoji
 
@@ -93,6 +103,7 @@ STATUS_TELEGRAM_FAILED = "telegram_send_failed"
 STATUS_INVALID = "skipped_invalid"
 STATUS_NOT_OWNER = "skipped_not_owner_authored"
 STATUS_INLINE_ORIGIN = "skipped_inline_origin"
+STATUS_SCHEDULED_TASK = "skipped_scheduled_task"
 STATUS_PENDING_INPUT = "skipped_pending_input"
 STATUS_DUPLICATE = "skipped_duplicate"
 STATUS_DISABLED = "skipped_disabled"
@@ -462,6 +473,19 @@ async def process_outgoing_message(
         via_bot_id = message.get("via_bot_id")
     if _valid_id(via_bot_id):
         return _outcome(STATUS_INLINE_ORIGIN, error="message was sent through an inline bot")
+
+    # A message this process sent on behalf of a CLAIMED SCHEDULED Taskloom
+    # occurrence is never evaluated. The send side recorded its exact
+    # (chat, message) identity from trusted execution context, so identical
+    # text or an identical destination cannot forge it. Checked here — before
+    # the dedup registry, pending input, settings, probability draw, catalog,
+    # provider, queue and AI request — so a task message costs nothing and can
+    # never enter the coalescing batch.
+    if scheduled_message_origin.is_scheduled_message(chat_id, msg_id):
+        return _outcome(
+            STATUS_SCHEDULED_TASK,
+            error="message was emitted by a scheduled task occurrence",
+        )
 
     now = time.monotonic()
     key = (chat_id, msg_id)

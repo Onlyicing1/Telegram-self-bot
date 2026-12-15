@@ -29,6 +29,7 @@ async def test_reply_to_ai_with_extra_text_uses_user_text_as_message():
     resolver.register(
         telegram_msg_id=100,
         session_id="owner-1",
+        chat_id=123,
         role="assistant",
         content="The capital of France is Paris.",
         provider="dummy",
@@ -78,6 +79,7 @@ async def test_reply_to_ai_trigger_only_uses_continuation_prompt():
     resolver.register(
         telegram_msg_id=200,
         session_id="owner-1",
+        chat_id=123,
         role="assistant",
         content="Python is a high-level programming language.",
         provider="dummy",
@@ -185,6 +187,7 @@ async def test_reply_to_ai_without_trigger_uses_full_text_as_message():
     resolver.register(
         telegram_msg_id=400,
         session_id="owner-1",
+        chat_id=123,
         role="assistant",
         content="The weather today is sunny with a high of 25°C.",
         provider="dummy",
@@ -327,6 +330,7 @@ async def test_reply_to_ai_full_message_remains_user_message():
     resolver.register(
         telegram_msg_id=500,
         session_id="owner-1",
+        chat_id=123,
         role="assistant",
         content="Previous AI response.",
         provider="dummy",

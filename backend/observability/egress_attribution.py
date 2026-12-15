@@ -35,6 +35,13 @@ Measured seams:
   only as it is consumed; closing it early records the consumed bytes plus an
   incomplete-stream marker.  Inbound bytes are never added to outbound bytes
   and never compared with Render's outbound metric as if they were egress.
+* **Application HTTP responses** — one ASGI middleware counts the body bytes
+  passed to the server's ``send`` for every response this process serves,
+  including streamed ``http.response.body`` chunks.  The label is a fixed
+  route class (``health``, ``api``, ``assets``, ``guide``, ``spa``), never a
+  path, query or header.  Bytes are counted as they are emitted, so a client
+  that disconnects mid-stream keeps the bytes it actually received and the
+  operation is marked failed.
 
 Reported semantics:
 
@@ -107,6 +114,7 @@ STT_PROVIDER = "stt_provider"
 TTS_PROVIDER = "tts_provider"
 RENDER_API = "render_api"
 OTHER_KNOWN_HTTP = "other_known_http"
+APP_HTTP_RESPONSE = "app_http_response"
 
 CATEGORIES = (
     TELEGRAM_SELF_UPLOAD,
@@ -122,6 +130,7 @@ CATEGORIES = (
     TTS_PROVIDER,
     RENDER_API,
     OTHER_KNOWN_HTTP,
+    APP_HTTP_RESPONSE,
 )
 _CATEGORIES = frozenset(CATEGORIES)
 _FALLBACK_CATEGORY = OTHER_KNOWN_HTTP
@@ -142,6 +151,8 @@ _LABELS = frozenset({
     # Supabase call-site labels (fixed call names, never a URL or query).
     "task_event_query", "scheduler_wake", "scheduler_recovery",
     "task_repository", "dashboard_reads",
+    # Application response route classes (fixed, never a path).
+    "health", "api", "assets", "guide", "spa",
 })
 
 _FIELDS = (
@@ -206,6 +217,11 @@ _TRANSPORT_FIELDS = (
 )
 _transport: Dict[str, Dict[str, int]] = {}
 _transport_month: Dict[str, Dict[str, int]] = {}
+
+#: Cumulative since process start.  Never rolled by the month boundary; a
+#: restart clears it.  Flat totals keep the memory and lock cost minimal.
+_process: Dict[str, int] = {field: 0 for field in _FIELDS}
+_process_transport: Dict[str, int] = {field: 0 for field in _TRANSPORT_FIELDS}
 
 
 def enabled() -> bool:
@@ -371,7 +387,7 @@ def _add(
             month = _month_counts.setdefault(safe_category, {}).setdefault(
                 safe_label, _blank()
             )
-            for target in (bucket, month):
+            for target in (bucket, month, _process):
                 target["exact_payload_bytes"] += max(0, int(exact))
                 target["estimated_payload_bytes"] += max(0, int(estimated))
                 target["exact_inbound_bytes"] += max(0, int(inbound))
@@ -425,6 +441,14 @@ def _add_transport(
                     bucket["recv_operations"] += 1
                 if connection:
                     bucket["connections"] += 1
+            if direction == "out":
+                _process_transport["outbound_bytes"] += amount
+                _process_transport["send_operations"] += 1
+            elif direction == "in":
+                _process_transport["inbound_bytes"] += amount
+                _process_transport["recv_operations"] += 1
+            if connection:
+                _process_transport["connections"] += 1
             _maybe_flush_locked()
     except Exception:  # noqa: BLE001
         record_measurement_failure()
@@ -625,6 +649,8 @@ def _emit_locked(window: str, policy: Any = None) -> None:
         "month_exact_payload_bytes=%d month_exact_inbound_bytes=%d "
         "update_count=%d http_requests=%d "
         "month_update_count=%d month_http_requests=%d "
+        "process_exact_payload_bytes=%d process_exact_inbound_bytes=%d "
+        "process_operation_count=%d process_transport_outbound_bytes=%d "
         "render_monthly_bytes=%s governor_monthly_bytes=%s policy_floor_bytes=%s "
         "policy_tier=%s policy_trusted=%s render_partial=%s "
         "unattributed_difference_bytes=%s "
@@ -646,6 +672,10 @@ def _emit_locked(window: str, policy: Any = None) -> None:
         sum(_methods.values()),
         sum(_update_month.values()),
         sum(_method_month.values()),
+        _process["exact_payload_bytes"],
+        _process["exact_inbound_bytes"],
+        _process["operation_count"],
+        _process_transport["outbound_bytes"],
         render,
         _policy_number(policy, "governor_monthly_bytes"),
         _policy_number(policy, "policy_floor_bytes"),
@@ -933,6 +963,8 @@ def snapshot() -> Dict[str, Any]:
         },
         "transport_totals": _sum_transport(_transport),
         "transport_month_totals": _sum_transport(_transport_month),
+        "process_totals": dict(_process),
+        "process_transport_totals": dict(_process_transport),
         "measurement_failures": failures,
     }
 
@@ -940,7 +972,7 @@ def snapshot() -> Dict[str, Any]:
 def reset() -> None:
     """Drop every counter and restart the window (tests / operator reset)."""
     global _month_period, _month_counts, _transport_month, _failures, _last_status
-    global _update_month, _method_month
+    global _update_month, _method_month, _process, _process_transport
     try:
         with _LOCK:
             moment = datetime.now(timezone.utc)
@@ -950,6 +982,8 @@ def reset() -> None:
             _transport_month = {}
             _update_month = {}
             _method_month = {}
+            _process = _blank()
+            _process_transport = _blank_transport()
             _failures = 0
             _last_status = time.monotonic()
     except Exception:  # noqa: BLE001
@@ -1312,3 +1346,89 @@ def request_category(category: str, label: str = "") -> Dict[str, Any]:
     if not enabled():
         return {}
     return {"extensions": {_REQUEST_EXTENSION: {"category": category, "label": label}}}
+
+
+# ── application HTTP responses (ASGI) ──────────────────────────────────────
+
+#: Scope key that makes a second, nested copy of the middleware a pass-through.
+_APP_RESPONSE_SCOPE = "lifeos.egress_app_response"
+
+
+def app_response_label(path: Any) -> str:
+    """One fixed route class for an ASGI path; never the path itself."""
+    value = path if isinstance(path, str) else ""
+    if value == "/health":
+        return "health"
+    if value.startswith("/api/") or value == "/api":
+        return "api"
+    if value.startswith("/assets/") or value == "/assets":
+        return "assets"
+    if value.startswith("/guide") or value == "/guide":
+        return "guide"
+    return "spa"
+
+
+class AppResponseMiddleware:
+    """Count the body bytes this process sends for each HTTP response.
+
+    Pure ASGI middleware: it forwards every message unchanged and only keeps
+    the length of ``http.response.body`` chunks, so nothing is buffered and a
+    streamed response stays streamed.  It is a pass-through when measurement
+    is off and when a nested copy already measured the same request.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+        if (
+            scope.get("type") != "http"
+            or not enabled()
+            or scope.get(_APP_RESPONSE_SCOPE)
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        scope[_APP_RESPONSE_SCOPE] = True
+        label = app_response_label(scope.get("path"))
+        state = {"started": False, "complete": False, "status": 0, "bytes": 0}
+
+        async def counted_send(message: Dict[str, Any]) -> None:
+            kind = message.get("type")
+            if kind == "http.response.start":
+                state["started"] = True
+                try:
+                    state["status"] = int(message.get("status") or 0)
+                except (TypeError, ValueError):
+                    state["status"] = 0
+            elif kind == "http.response.body":
+                body = message.get("body") or b""
+                try:
+                    state["bytes"] += len(body)
+                except Exception:  # noqa: BLE001
+                    pass
+                if not message.get("more_body", False):
+                    state["complete"] = True
+            await send(message)
+
+        def finish(failed: bool = False) -> None:
+            try:
+                if not state["started"]:
+                    record_unmeasured(APP_HTTP_RESPONSE, label=label, failed=1)
+                    return
+                bad = failed or state["status"] >= 400 or not state["complete"]
+                record_exact(
+                    APP_HTTP_RESPONSE,
+                    state["bytes"],
+                    label=label,
+                    failed=1 if bad else 0,
+                )
+            except Exception:  # noqa: BLE001
+                record_measurement_failure()
+
+        try:
+            await self.app(scope, receive, counted_send)
+        except BaseException:
+            finish(failed=True)
+            raise
+        finish()

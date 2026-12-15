@@ -769,3 +769,92 @@ live catalog.
 | `TASK_MODEL_ROUTING_UNAVAILABLE` from catalog validation | **No.** It is the manager's empty-eligibility path. |
 | Exact runtime skip reason | **Unproven.** The log omits the matrix. |
 | Task #22 live recovery | **Not claimed and not verified.** |
+
+---
+
+## 13. Reconciliation of the two pending changes (2026-12-14)
+
+Two local commits were prepared before `origin/main` moved from `7ad2476` to
+`0991c8c`. They were not pushed: remote main did not contain them. Both were
+replayed onto `0991c8c`.
+
+| Change | Status after reconciliation | Why |
+|---|---|---|
+| `e53e60e` — fill the Telegram context window with eligible messages | Kept, ported unchanged | The remote main does not page the surround window at all; it still reads exactly 10 raw rows and filters afterwards |
+| `4722c31` — AI request latency trace | Kept, three conflicts resolved | The remote main rewrote the conversation stage and `run_sync_db`; the trace wraps the NEW code |
+
+What changed upstream and mattered:
+
+- `0991c8c` scopes history and reply resolution per chat and adds a reply chain
+  of up to 15 messages. Its handler now excludes the replied-to message, its
+  parent and every chain ancestor from the surround window, so the starvation
+  the context fix addresses became more likely, not less.
+- `0991c8c` changed `Dispatcher` stage 1 (chat-scoped `get_session`,
+  `restore_history`, `add_user_message`) and the stage-5 assistant write. The
+  latency commit's spans on those two calls conflicted. Resolution keeps the
+  chat-scoped arguments inside the span, and the span's `count` metadata comes
+  from `restore_history`'s returned row count.
+- `7f8aa65` / `28d9128` added the egress-restriction handling inside
+  `run_sync_db`. The latency commit had replaced that `try/except` with its own
+  `failed` flag. Resolution keeps the restriction observation, the
+  `CancelledError` re-raise and the `failed` attribution in one block; a
+  cancelled round trip is attributed to the request but not counted as a failed
+  database call.
+- `30fb478` (Telethon traffic instrumentation) is unrelated: it counts socket
+  bytes per 300 s. It does not measure request latency and did not overlap.
+
+Not verified: no live Telegram, provider or database request was made. All
+results come from the local test suite and source review.
+
+---
+
+## 14. Scheduled-message exclusion on the batched reaction engine (2026-12-14)
+
+Intelligent Reaction must never evaluate a Telegram message that a claimed
+scheduled Taskloom occurrence emitted. The exclusion now exists on the current
+`origin/main` (`19abd0f`) architecture; it was ported from the backed-up local
+state commit `7a1f320` (`refs/backups/2026-12-14/primary-worktree`, not part of
+this history).
+
+**Trusted identity, not a pattern.** `backend/services/scheduled_message_origin.py`
+keeps a process-local, bounded (`MAX_ENTRIES = 512`), expiring (`TTL_S = 1800`)
+map of the exact `(chat_id, message_id)` pairs that this process sent for a
+claimed occurrence. `note_scheduled_send(sent)` records a pair only when the
+send returned a usable identity. `is_scheduled_message(chat_id, msg_id)` is
+read-only and idempotent. Text, destination alone, cadence and wording are
+never consulted, so a manual message with identical text or in the same chat
+has a different id and stays eligible.
+
+**Trusted marker only.** The marker `SCHEDULED_OCCURRENCE_EXTRA` is written by
+`TaskExecutionCoordinator` from runtime state into `ToolContext.extra`
+(`backend/ai/task_execution.py`). It never comes from model output or a task
+argument. The recording callers on the current tree are:
+
+| Caller | Message it records |
+|---|---|
+| `SendMessageTool` (`backend/ai/tools/message.py`) | a scheduled `send_message` action |
+| `AskOwnerTool` (`backend/ai/tools/question.py`) | a scheduled question |
+| `TaskExecutionCoordinator._deliver_result` (`backend/ai/task_execution.py`) | an opted-in result delivery |
+| `RuntimeSupervisor._notify_sender` (`backend/runtime/supervisor.py`) | an outcome notification |
+
+**Gate placement.** `intelligent_reaction_service.process_outgoing_message`
+checks the registry after the owner and inline-origin checks and BEFORE the
+dedup registry, pending-input state, settings, probability draw, catalog read,
+provider resolution, coalescing queue and AI request. A scheduled message
+therefore costs no Intelligent Reaction resource and can never enter a batch.
+It returns the stable status `skipped_scheduled_task`.
+
+**Not ported — the old timing feature.** The backed-up engine also measured
+per-message stages (`_EvaluationTimer`, `_log_timing`, catalog cache stats) and
+lazily loaded replied text through `reply_loader`. The current engine evaluates
+several independent messages in ONE provider request and ONE catalog read, so a
+shared stage has no per-message duration; inventing an allocation would report
+numbers the system did not measure. `reply_loader` was an optimisation of the
+old single-message flow and does not map onto the batch contract. Both stay in
+the backup, unported. The batch engine itself is unchanged.
+
+**Verified offline.** 11 focused tests pass in
+`tests/test_intelligent_reaction_scheduled_exclusion.py`; the existing
+reaction/task suites pass (171); the full suite reports 8537 passed, 27 skipped,
+0 failed. `py_compile` and `git diff --check` exit 0. No live Telegram, provider
+or database request was made.

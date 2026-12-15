@@ -54,6 +54,8 @@ from backend.ai.providers.manager.health import (
     RETRYABLE_FAILURES,
     ProviderHealthTracker,
     classify_rate_limit_scope,
+    is_tool_capability_rejection,
+    request_exceeds_rate_limit,
 )
 from backend.ai.providers.manager.metrics import ProviderMetricsRegistry
 from backend.ai.providers.registry.registry import ProviderRegistry
@@ -71,6 +73,13 @@ _RATE_LIMIT_MAX_WAIT_SECONDS = 5.0
 _DEFAULT_CONCURRENCY = 4
 _PROVIDER_CONCURRENCY: dict[str, int] = {"zai": 2}
 _MODEL_UNAVAILABLE_TTL = 3600.0
+#: A model proved to reject tool calling stays out of tool-requiring pools for
+#: this long. It is evidence about ONE model and never disables the provider.
+_TOOL_INCOMPATIBLE_TTL = 3600.0
+_TOOL_INCOMPATIBLE_MAX = 256
+#: HTTP 413 is a request-size rejection (context window), a different category
+#: from a token-per-minute budget: only the pair is marked, never the provider.
+_REQUEST_TOO_LARGE_STATUS = 413
 #: Distinct models of ONE provider failing inside this window is provider
 #: evidence, not a model-specific problem.
 _PROVIDER_OUTAGE_WINDOW = 60.0
@@ -111,7 +120,7 @@ class ProviderManager:
     __slots__ = (
         "_registry", "_metrics", "_config_mgr", "_fallback_chain", "_health",
         "_unavailable_models", "_model_candidates", "_provider_model_failures",
-        "_fallback_settings",
+        "_tool_incompatible_models", "_fallback_settings",
     )
 
     def __init__(self, registry: ProviderRegistry | None = None) -> None:
@@ -135,6 +144,10 @@ class ProviderManager:
             quarantine_seconds=float(self._fallback_settings.get("quarantine_seconds", 600)),
         )
         self._unavailable_models: dict[tuple[str, str], float] = {}
+        # (provider, model) pairs proved to reject tool calling, with the
+        # monotonic instant the proof expires. Consulted ONLY when the request
+        # needs tools, so a model stays usable for plain chat.
+        self._tool_incompatible_models: dict[tuple[str, str], float] = {}
         self._model_candidates: dict[str, list[str]] = {}
         # Which DIFFERENT models of one provider failed recently — the
         # evidence that turns model-level failures into a provider outage.
@@ -234,7 +247,7 @@ class ProviderManager:
                 logger.info("PROVIDER_SKIPPED provider=%s reason=%s", name, skip)
                 continue
             score = self._score(name, provider)
-            models = self._candidate_models(provider)
+            models = self._candidate_models(provider, needs_tools=needs_tools)
             for model in models:
                 if (name, model) in excluded:
                     matrix.append({
@@ -361,17 +374,36 @@ class ProviderManager:
         probe = _AmbiguityProbe()
         attempted: list[tuple[str, str]] = []
         attempted_detail: list[dict[str, Any]] = []
+        # A provider whose own limit evidence proved THIS request cannot fit
+        # contributes ONE attempt, not one per model. The block is local to
+        # this invocation: no provider-wide penalty is recorded, so a later
+        # request can still use its other models.
+        size_blocked: set[str] = set()
         for idx, (score, name, model, provider) in enumerate(eligible):
+            if name in size_blocked:
+                matrix.append({
+                    "provider": name, "model": model or "-",
+                    "outcome": "skipped", "reason": "request_exceeds_provider_limit",
+                })
+                logger.info(
+                    "PROVIDER_SKIPPED provider=%s model=%s reason=request_exceeds_provider_limit",
+                    name, model or "-",
+                )
+                continue
             # A candidate that stopped being eligible WHILE this request ran
             # (its provider was disabled/cooled down by an earlier candidate,
             # or the pair itself was just proved dead) is not contacted. The
             # pool was built up front; eligibility is re-proved per attempt.
-            if not self._health.is_available(name) or self._model_unavailable(name, model):
+            if not self._health.is_available(name) or self._model_unavailable(
+                name, model, needs_tools
+            ):
                 from backend.ai.providers.manager.health import (
                     ProviderHealthState as _HealthState,
                 )
                 if not self._health.is_available(name):
                     reason = f"state={self._health.state(name)}"
+                elif self._model_tool_incompatible(name, model):
+                    reason = f"model={model}:tool_incompatible"
                 elif self._health.model_state(name, model) == _HealthState.QUARANTINED:
                     reason = "quarantined"
                 else:
@@ -402,7 +434,7 @@ class ProviderManager:
                 and bool(peer_model)
                 and peer_model != (model or "")
                 and self._health.is_available(peer)
-                and not self._model_unavailable(peer, peer_model)
+                and not self._model_unavailable(peer, peer_model, needs_tools)
                 for _, peer, peer_model, _ in eligible[idx + 1:]
             )
             response = await self._attempt_with_retry(
@@ -547,6 +579,9 @@ class ProviderManager:
                 return response
             total_retries += int((response.metadata or {}).get("ai_retry_count", 0) or 0)
             failed_category = self._failure_type(response)
+            self._remember_rejection_evidence(
+                name, provider, model, response, failed_category, needs_tools, size_blocked,
+            )
             # The matrix entry carries the normalized category so a consumer
             # (e.g. the continuation diagnostic) can act on the EXACT pair and
             # failure kind this routing decision already classified.
@@ -1040,19 +1075,104 @@ class ProviderManager:
         except Exception:
             return ""
 
-    def _model_unavailable(self, name: str, model: str) -> bool:
+    def _remember_rejection_evidence(
+        self,
+        name: str,
+        provider: BaseProvider,
+        model: str,
+        response: ProviderResponse,
+        failed_category: str,
+        needs_tools: bool,
+        size_blocked: set[str],
+    ) -> None:
+        """Store what a failure PROVED, so the same request is not repeated.
+
+        Three distinct pieces of evidence, each at its own scope:
+
+        * a model rejected tool/function calling → that pair leaves
+          tool-requiring pools for a bounded TTL (plain chat keeps it);
+        * the request is larger than the provider's own token-per-minute
+          limit → the pair is unavailable and NO sibling model of that
+          provider is sent the identical oversized request in this call;
+        * HTTP 413 (request larger than the model's context window) → the pair
+          is unavailable, but siblings are still tried: another model may have
+          a larger window, and that is a request-size question, not a budget.
+        """
+        meta = response.metadata or {}
+        target = model or self._effective_model(provider)
+        if not target:
+            return
+        if (
+            needs_tools
+            and failed_category in ("request", "model_not_found")
+            and is_tool_capability_rejection(meta, response.text or "")
+        ):
+            self._mark_tool_incompatible(name, target)
+            return
+        if request_exceeds_rate_limit(meta, response.text or ""):
+            self._mark_model_unavailable(name, target)
+            size_blocked.add(name)
+            logger.warning(
+                "PROVIDER_REQUEST_EXCEEDS_LIMIT provider=%s model=%s action=skip_sibling_models",
+                name, target,
+            )
+            return
+        if str(meta.get("http_status") or "") == str(_REQUEST_TOO_LARGE_STATUS):
+            self._mark_model_unavailable(name, target)
+            logger.warning(
+                "PROVIDER_REQUEST_TOO_LARGE provider=%s model=%s action=mark_pair",
+                name, target,
+            )
+
+    def _model_unavailable(self, name: str, model: str, needs_tools: bool = False) -> bool:
         """True when the (name, model) pair is out of the pool right now.
 
-        A permanent configuration error (``model_not_found``) and a transient
-        model-level cooldown share this ONE check, so neither is ever turned
-        into a provider-wide skip.
+        A permanent configuration error (``model_not_found``), a transient
+        model-level cooldown and a proved tool-calling rejection share this ONE
+        check, so none is ever turned into a provider-wide skip. The tool
+        rejection counts only for a request that needs tools.
         """
         if not model:
             return False
+        if needs_tools and self._model_tool_incompatible(name, model):
+            return True
         until = self._unavailable_models.get((name, model))
         if until is not None and time.monotonic() < until:
             return True
         return not self._health.is_model_available(name, model)
+
+    def _mark_tool_incompatible(self, name: str, model: str) -> None:
+        """Remember that ONE model rejected this request FORMAT (tool calling).
+
+        Provider capability flags are provider-wide, so a model in a discovered
+        candidate pool can still refuse tools. Without this memory the router
+        re-sends the whole tool-bearing request to the same model on every
+        request. Bounded by TTL and entry count; the provider keeps its state.
+        """
+        if not model:
+            return
+        now = time.monotonic()
+        self._tool_incompatible_models = {
+            pair: until for pair, until in self._tool_incompatible_models.items()
+            if until > now
+        }
+        if len(self._tool_incompatible_models) >= _TOOL_INCOMPATIBLE_MAX:
+            oldest = min(self._tool_incompatible_models, key=self._tool_incompatible_models.get)
+            self._tool_incompatible_models.pop(oldest, None)
+        self._tool_incompatible_models[(name, model)] = now + _TOOL_INCOMPATIBLE_TTL
+        logger.warning("PROVIDER_MODEL_TOOL_INCOMPATIBLE provider=%s model=%s", name, model)
+
+    def _model_tool_incompatible(self, name: str, model: str) -> bool:
+        """True while a (provider, model) pair is proved unable to take tools."""
+        if not model:
+            return False
+        until = self._tool_incompatible_models.get((name, model))
+        if until is None:
+            return False
+        if time.monotonic() >= until:
+            self._tool_incompatible_models.pop((name, model), None)
+            return False
+        return True
 
     def _mark_model_cooling(
         self, name: str, model: str, seconds: float | None, category: str,
@@ -1123,7 +1243,9 @@ class ProviderManager:
         self._unavailable_models[(name, model)] = time.monotonic() + _MODEL_UNAVAILABLE_TTL
         logger.warning("PROVIDER_MODEL_UNAVAILABLE provider=%s model=%s", name, model)
 
-    def _candidate_models(self, provider: BaseProvider) -> list[str]:
+    def _candidate_models(
+        self, provider: BaseProvider, needs_tools: bool = False,
+    ) -> list[str]:
         """Return the COMPLETE ordered model-level candidate list for a provider.
 
         First the provider's configured model (the user's selection, never
@@ -1166,10 +1288,16 @@ class ProviderManager:
         # A pair the router already proved dead (or is cooling down) leaves the
         # pool here — never by disabling the provider, whose other models stay
         # eligible. Nothing left to try means the provider contributes nothing.
-        available = [mid for mid in pool if not self._model_unavailable(name, mid)]
+        available = [
+            mid for mid in pool if not self._model_unavailable(name, mid, needs_tools)
+        ]
         if available:
             return available
-        return [] if (configured and self._model_unavailable(name, configured)) else [""]
+        return (
+            []
+            if (configured and self._model_unavailable(name, configured, needs_tools))
+            else [""]
+        )
 
     @staticmethod
     def _catalog_models(name: str) -> list[str]:
@@ -1301,13 +1429,14 @@ class ProviderManager:
                     "outcome": "skipped", "reason": "not_registered",
                 })
                 continue
-            if self._model_unavailable(provider_name, model):
+            if self._model_unavailable(provider_name, model, needs_tools):
                 model_state = self._health.model_state(provider_name, model)
-                reason = (
-                    "quarantined"
-                    if model_state == ProviderHealthState.QUARANTINED
-                    else "cooling_down"
-                )
+                if self._model_tool_incompatible(provider_name, model):
+                    reason = f"model={model}:tool_incompatible"
+                elif model_state == ProviderHealthState.QUARANTINED:
+                    reason = "quarantined"
+                else:
+                    reason = "cooling_down"
                 matrix.append({
                     "provider": provider_name, "model": model,
                     "outcome": "skipped", "reason": reason,

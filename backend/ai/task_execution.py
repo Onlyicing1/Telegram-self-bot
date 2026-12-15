@@ -68,6 +68,7 @@ from backend.ai.preparation_policy import (
 )
 from backend.ai.retry import FailureClass, classify_failure, retry_delay, can_retry
 from backend.ai.task_trace import occurrence_scope, occurrence_trace
+from backend.services.scheduled_message_origin import note_scheduled_send
 
 logger = logging.getLogger(__name__)
 MAX_EXECUTION_SECONDS = 60.0
@@ -2431,9 +2432,12 @@ class TaskExecutionCoordinator:
             )
             return
         try:
-            await asyncio.wait_for(
+            sent = await asyncio.wait_for(
                 telegram.send_message(chat_id, text), timeout=RESULT_DELIVERY_TIMEOUT_SECONDS
             )
+            # Result delivery is a message emitted by a scheduled occurrence:
+            # record its exact identity so Intelligent Reaction never evaluates it.
+            note_scheduled_send(sent)
             logger.info(
                 "TASK_RESULT_DELIVERED task_id=%s occurrence_key=%s chat_id=%s",
                 task.id, occurrence_key, chat_id,
