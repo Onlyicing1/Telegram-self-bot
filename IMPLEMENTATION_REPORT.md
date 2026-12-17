@@ -6,11 +6,9 @@
 
 **Baseline HEAD:** `3fc2958b465d5a8109edd11932945b0d2708cbe2`
 
-**Status:** implemented, tested, and documented for the two scoped fixes. No
-Supabase SQL/schema change, migration, `DATABASE_ARCHITECTURE.md` change,
-secret, Render setting, deployment, scheduler, executor, ToolRegistry, or
-ToolExecutor authority change was made. Live Telegram/Render behavior is not
-claimed as verified here.
+**Remote integration:** remote `main` advanced to `90065e05a0b46f45570b5d079d1ab9d7b17ee6f8` while this work was in progress (commits `377f5d7` shared-pool routing diagnostics/tests and `90065e0` Telethon stream traffic instrumentation). Both were merged without rebase or force-push; the Telethon instrumentation and routing diagnostics/tests are preserved.
+
+**Status:** implemented, tested, and documented for the two scoped fixes. No Supabase SQL/schema change, migration, `DATABASE_ARCHITECTURE.md` change, secret, Render setting, deployment, scheduler, executor, ToolRegistry, or ToolExecutor authority change was made. Live Telegram/Render behavior is not claimed as verified here.
 
 ---
 
@@ -81,11 +79,11 @@ attempts. Execution never reached `ToolExecutor` or the Bio/Telegram layer.
    `TaskManagementService.update_definition` all share that validator, so
    creating a task or re-saving a legacy empty-list task unchanged failed.
 2. `ProviderManager._routing_eligible` appended the shared Model Testing pool
-   when the global Automatic Fallback setting was enabled without checking
-   the task route's `fallback` flag. `shared_fallback_pairs` evidence also
-   used the global flag only.
+   based on the global Automatic Fallback setting without honoring the task
+   route's `fallback` flag. A task with fallback disabled could still use
+   shared-pool alternatives when the global setting was on.
 
-### Exact fix
+### Exact fix and merged runtime behavior
 
 - `backend/ai/task_model_routing.py`
   - Removed only the `require_catalog and fallback and not fallbacks`
@@ -96,26 +94,35 @@ attempts. Execution never reached `ToolExecutor` or the Bio/Telegram layer.
     `require_catalog=False`; no migration or rewrite is performed.
   - `describe()` shows `shared pool` for fallback on with no manual entries.
 - `backend/ai/providers/manager/manager.py`
-  - Shared Model Testing pool candidates are appended only when BOTH the
-    task-level `fallback` flag and the global Automatic Fallback setting are
-    on.
-  - Task fallback OFF is primary-only even when global Automatic Fallback is
-    ON.
-  - Global Automatic Fallback OFF suppresses the shared pool even when task
-    fallback is ON.
+  - The task-level `fallback` flag now controls manual-route alternatives:
+    - **Enabled:** primary first, then configured explicit legacy fallbacks
+      in stored order, then up to 3 deduped eligible candidates from the
+      current shared Model Testing pool. This applies with an empty or
+      non-empty fallback list and regardless of the global Automatic Fallback
+      switch (matching remote `377f5d7` behavior and tests).
+    - **Disabled:** primary only; no configured or shared fallback
+      alternatives, even when the global Automatic Fallback setting is ON.
+      The global setting never silently overrides an explicit task OFF.
+  - Auto routing (`model_routing={}`) has no task-level flag and remains
+    governed by the global Automatic Fallback setting.
+  - `_routing_eligible` applies the task fallback gate both at the call site
+    and internally so a disabled route cannot append shared candidates.
+  - Shared-pool evidence uses the same task gate. The merged remote additions
+    are preserved: bounded shared candidates (`_MAX_SHARED_ROUTING_CANDIDATES
+    = 3`), distinct skip/exhaustion reasons, content-free
+    `TASK_MODEL_ROUTING_POOL` / `TASK_MODEL_ROUTING_CANDIDATE` logs, and
+    prepare-ahead routing evidence in mutable `result_metadata.model_routing`.
   - Explicit configured legacy fallback lists remain executable in stored
-    order when task fallback is ON, including when the global pool is off.
-  - Shared-pool evidence uses the same task+global gate. Retry, cooldown,
-    quarantine, provider eligibility, capability/exclusion checks, and
-    ProviderManager responsibilities are unchanged.
+    order and are not migrated or deleted.
+  - Retry, cooldown, quarantine, provider eligibility, capability/exclusion
+    checks, and ProviderManager ownership are preserved.
   - The shared pool remains dynamic runtime state; Model Testing updates
     affect subsequent executions without changing stored task records.
 - `backend/bot/handlers/taskloom.py`
   - Empty manual fallback state is described as using the shared Model
-    Testing pool when Automatic Fallback is enabled instead of showing a
-    blocking missing-alternate message.
-- Auto routing (`model_routing={}`) has no task-level flag and remains
-  governed by the global Automatic Fallback setting.
+    Testing pool while fallback is on instead of showing a blocking
+    missing-alternate message.
+- `AGENTS.md` updated to match the task-level fallback/shared-pool contract.
 
 ---
 
@@ -140,10 +147,11 @@ assessed here because no Team storage/model code exists in this tree.
 | File | Change |
 |---|---|
 | `backend/ai/preparation_policy.py` | Trusted source attribution field/data path, strict mismatch/missing validation, trusted rendering for show/hide and language/length checks, updated prompt description. |
-| `backend/ai/task_execution.py` | Presentation uses trusted `render_content` for hidden/shown source while preserving audit copy and fail-closed validation. |
+| `backend/ai/task_execution.py` | Presentation uses trusted `render_content` for hidden/shown source while preserving audit copy and fail-closed validation; merged remote prepare-ahead `result_metadata` routing evidence preserved. |
 | `backend/ai/task_model_routing.py` | Allow fallback on with empty manual fallback list; describe shared pool; preserve all other routing validation and legacy reads. |
-| `backend/ai/providers/manager/manager.py` | Gate shared-pool eligibility and evidence on task fallback AND global Automatic Fallback; preserve explicit legacy lists and all other routing/retry/health behavior. |
-| `backend/bot/handlers/taskloom.py` | Clarify empty manual fallback state uses shared Model Testing pool when Automatic Fallback is enabled. |
+| `backend/ai/providers/manager/manager.py` | Task-level fallback gate for shared-pool eligibility/evidence (disabled stays primary-only even when global is ON); preserved merged bounded shared candidates, skip/exhaustion diagnostics, logging, and existing retry/health/legacy-list behavior. |
+| `backend/bot/handlers/taskloom.py` | Clarify empty manual fallback state uses shared Model Testing pool while fallback is on. |
+| `AGENTS.md` | Document task-level fallback control and shared-pool semantics (merged remote guidance corrected for task-off behavior). |
 | `tests/test_preparation_policy_source.py` | Trusted attribution acceptance, missing/mismatched trusted attribution fail-closed tests, fabricated-label rejection tests. |
 | `tests/test_bio_source_display.py` | Show_source on/off, trusted prefix rendering, hidden stripping, missing/mismatched attribution, audit-copy preservation tests. |
 | `tests/test_preparation_policy_codes.py` | Missing trusted attribution vs fabricated/mismatched code coverage. |
@@ -153,6 +161,8 @@ assessed here because no Team storage/model code exists in this tree.
 | `tests/test_taskloom_model_routing.py` | Empty fallback list validation, wizard, creation, unchanged editing, legacy draft round-trip tests. |
 | `tests/test_task_routing_snapshot.py` | Empty fallback route valid for new definitions and readable legacy records. |
 | `tests/test_automatic_model_fallback.py` | Task enabled/disabled runtime routing, global interaction, dynamic pool update, legacy explicit-list tests. |
+| `tests/test_task_routing_shared_fallback.py` | **Merged remote tests.** Shared-pool order/bounds, skip reasons, logs, prepare-ahead/scheduled evidence. |
+| `backend/runtime/telethon_traffic.py`, `tests/test_telethon_traffic.py` | **Merged remote change only.** Telethon stream-boundary traffic instrumentation. |
 | `INVESTIGATION.md` | Updated investigation findings and implementation record. |
 | `IMPLEMENTATION_REPORT.md` | This report. |
 
@@ -165,10 +175,10 @@ unrelated files were changed.
 
 | Check | Result |
 |---|---|
-| Focused tests (preparation policy/display/source/diagnosis, task wizard, taskloom routing, routing snapshot, automatic fallback, routing reliability) | **293 passed** |
+| Focused tests (both issues plus merged shared-fallback suite) | **304 passed** |
 | `python3 -m compileall -q backend tests` | exit 0 |
 | `git diff --check` | exit 0 |
-| Full suite `python3 -m pytest -q` | **8,562 passed, 27 skipped** (230.16s), 3 deprecation/pending warnings |
+| Full suite `python3 -m pytest -q` | **8,575 passed, 27 skipped** (188.04s); one unrelated timing-sensitive failure in `test_media_stt_chunking.py::test_a_spent_aggregate_deadline_fails_the_operation` passed on isolated rerun (1 passed) |
 
 No dependency, frontend build, environment, Render, or Supabase change was
 needed.
@@ -193,11 +203,9 @@ needed.
   discovery run.
 - **Team settings and Add Ask from Review absent.** No implementation or
   compatibility check was possible in this tree.
-- **Pre-existing branch history.** Local `main` was 11 commits ahead of
-  `origin/main` (`f6d6e6240ce088cd6c4e520aecb5ef1a403c35a8`) before this work.
-  Delivery fast-forwards `origin/main` with this scoped commit on top of
-  local `main`; no rebase, force-push, or history rewrite was performed.
-  Commit/remote verification is recorded in the final delivery report.
+- **Remote integration:** remote `main` had advanced through `90065e0`; the
+  merge preserves those changes without rebasing or force-pushing. Commit and
+  remote verification are recorded in the final delivery report.
 
 ---
 

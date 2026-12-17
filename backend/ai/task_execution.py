@@ -2091,15 +2091,29 @@ class TaskExecutionCoordinator:
             ).as_dict()
         except (TaskContractError, TypeError, ValueError):
             return prepared  # metadata contract rejected it; execution still prepares then
+        # The routing decision travels WITH the prepared action under the
+        # mutable result_metadata (never the immutable top-level model_routing
+        # snapshot): the boundary cannot re-derive which model answered ahead
+        # of time, so its execution record carries this bounded record.
+        existing_metadata = (
+            dict(occurrence.result_metadata)
+            if isinstance(getattr(occurrence, "result_metadata", None), dict)
+            else {}
+        )
+        updates: dict[str, Any] = {"preparation_metadata": metadata}
+        routing_update = self._routing_metadata(evidence)
+        if routing_update:
+            try:
+                updates["result_metadata"] = _bounded_metadata({
+                    **existing_metadata, **routing_update,
+                })
+            except (TypeError, ValueError):
+                return prepared  # oversized metadata; keep occurrence-time path
         try:
             await self.repository.transition_occurrence(
                 self.owner_id, occurrence.task_id, occurrence.occurrence_key,
                 occurrence.status if occurrence.status in {"claimed", "retry_pending", "interrupted"} else "claimed",
-                preparation_metadata=metadata,
-                # The routing decision travels WITH the prepared action: the
-                # boundary cannot re-derive which model answered ahead of time,
-                # so its execution record carries this bounded record.
-                **self._routing_metadata(evidence),
+                **updates,
             )
         except (ValueError, TypeError):
             return prepared  # persistence failed; execution still prepares then

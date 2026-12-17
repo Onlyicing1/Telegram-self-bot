@@ -1713,7 +1713,7 @@ def _render_model_step(builder, lines: list[str], draft: TaskDraft, step: str) -
                 if not draft.fallback_entries:
                     lines.append(
                         "_No manual alternates — uses the shared Model Testing pool "
-                        "when Automatic Fallback is enabled._"
+                        "while fallback is on._"
                     )
         problem = task_wizard.routing_problem(draft)
         if problem and manual and draft.model_name:

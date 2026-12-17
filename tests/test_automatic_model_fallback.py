@@ -500,10 +500,9 @@ async def test_disabled_automatic_fallback_does_not_use_the_shared_pool():
         {"enabled": False, "failure_threshold": 5, "quarantine_seconds": 600}
     )
 
-    # The task enables fallback, but the global Automatic Fallback setting
-    # suppresses the shared pool.
+    # Both the task fallback flag and the global setting are off: primary only.
     response = await pm.chat(
-        MESSAGES, routing=_manual(pm, "p", "primary", fallback=True)
+        MESSAGES, routing=_manual(pm, "p", "primary", fallback=False)
     )
 
     assert response.success is False

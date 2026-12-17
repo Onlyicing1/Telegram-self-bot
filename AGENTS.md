@@ -569,10 +569,24 @@ error.
   `AVAILABLE` by Model Testing (`model_tester._feed_production_candidates` →
   `set_model_candidates`, persisted in the existing `ai_model_candidates:v1`
   `bot_settings` document and restored at boot). Manual task routes keep their
-  configured primary/fallback order, then append that shared tested pool (so a
-  stored empty-fallback route such as Task #22 works without a task-row edit);
-  untested, failed, disabled, unavailable or quarantined models are never
-  selected, and provider capabilities/tools are checked per request. The health
+  configured primary/fallback order, then append that shared tested pool in a
+  bounded number (at most 3 shared candidates per request). A manual route with
+  fallback enabled uses the shared pool even when its fallback list is empty
+  (such as Task #22) and regardless of the global Automatic Fallback switch;
+  a manual route with fallback off is primary-only and the global Automatic
+  Fallback switch must not override that explicit task choice. Untested,
+  failed, disabled, unconfigured (missing
+  credentials), unavailable, cooling or quarantined models are never selected,
+  and provider capabilities/tools are checked per request. Each candidate
+  decision is logged with `TASK_MODEL_ROUTING_CANDIDATE` and the pool summary
+  with `TASK_MODEL_ROUTING_POOL` (provider/model ids, decisions and reasons
+  only — never prompts, content or credentials). Exhaustion metadata keeps the
+  distinct skip reasons (`cooling_down`, `quarantined`, `disabled`,
+  `unhealthy`, `credentials_missing`, model-scoped reasons) and
+  `exhaustion_reasons`. Prepare-ahead execution stores its bounded routing
+  record in mutable `result_metadata.model_routing` together with the prepared
+  action; the occurrence's top-level `model_routing` snapshot stays immutable.
+  The health
   tracker keeps per-provider state AND per-model failure streaks/quarantine:
   repeated consecutive failures quarantine that `(provider, model)` for the
   configured duration; success resets the streak; expiry makes the primary

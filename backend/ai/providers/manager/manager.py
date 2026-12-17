@@ -80,6 +80,10 @@ _TOOL_INCOMPATIBLE_MAX = 256
 #: HTTP 413 is a request-size rejection (context window), a different category
 #: from a token-per-minute budget: only the pair is marked, never the provider.
 _REQUEST_TOO_LARGE_STATUS = 413
+#: Shared Model Testing candidates appended after a manual route's configured
+#: pairs are capped per request. Bounded fan-out: an empty fallback list may
+#: use the shared AVAILABLE pool, but never tries every tested model.
+_MAX_SHARED_ROUTING_CANDIDATES = 3
 #: Distinct models of ONE provider failing inside this window is provider
 #: evidence, not a model-specific problem.
 _PROVIDER_OUTAGE_WINDOW = 60.0
@@ -241,7 +245,7 @@ class ProviderManager:
         for name, provider in provider_candidates:
             if name == "dummy":
                 continue
-            skip = self._skip_reason(name, provider, needs_tools, needs_json)
+            skip = self._skip_reason_token(name, provider, needs_tools, needs_json)
             if skip:
                 matrix.append({"provider": name, "outcome": "skipped", "reason": skip})
                 logger.info("PROVIDER_SKIPPED provider=%s reason=%s", name, skip)
@@ -297,9 +301,12 @@ class ProviderManager:
 
         shared_fallback_pairs: set[tuple[str, str]] = set()
         if routing is not None:
-            # The task's configured pairs come first, in order. When automatic
-            # fallback is ON, the shared Model Testing pool extends the list
-            # AFTER them, so an old empty-fallback route still has a pool.
+            # The task's configured pairs come first, in order. The shared
+            # Model Testing AVAILABLE pool extends the list AFTER them only
+            # when the task's own fallback flag is enabled (even with
+            # fallbacks=[]). The global Automatic Fallback switch governs
+            # automatic routing and must never override an explicit task OFF:
+            # a disabled task route is primary-only regardless of that setting.
             configured_pairs = set(
                 (routing["provider"], routing["model"])
             )
@@ -308,20 +315,31 @@ class ProviderManager:
                     (item["provider"], item["model"])
                     for item in routing.get("fallbacks") or []
                 )
+            manual_fallback = bool(routing.get("fallback"))
+            include_shared = manual_fallback
             eligible, matrix = self._routing_eligible(
                 routing, needs_tools, needs_json, matrix, excluded,
-                auto_fallback=auto_fallback_enabled,
+                include_shared=include_shared,
             )
-            # The task-level fallback flag controls whether ANY alternatives
-            # are eligible. The global Automatic Fallback setting can only
-            # narrow that pool (it disables the shared pool when off); it must
-            # never silently override an explicitly disabled task route.
-            if auto_fallback_enabled and routing.get("fallback"):
-                shared_fallback_pairs = {
-                    pair for pair in self._automatic_fallback_pairs(
-                        priority_provider=routing["provider"]
-                    ) if pair not in configured_pairs
-                }
+            shared_candidates = [
+                pair for pair in self._automatic_fallback_pairs(
+                    priority_provider=routing["provider"]
+                ) if pair not in configured_pairs
+            ]
+            if include_shared:
+                shared_fallback_pairs = set(shared_candidates)
+            logger.info(
+                "TASK_MODEL_ROUTING_POOL provider=%s model=%s fallback=%s "
+                "configured_fallbacks=%d shared_enabled=%s shared_pool=%d "
+                "eligible=%d skipped=%d",
+                str(routing["provider"])[:64], str(routing["model"])[:120],
+                str(manual_fallback).lower(),
+                len(routing.get("fallbacks") or []),
+                str(include_shared).lower(),
+                len(shared_candidates) if include_shared else 0,
+                len(eligible),
+                sum(1 for entry in matrix if entry.get("outcome") == "skipped"),
+            )
             first = routing["provider"]
             if not eligible:
                 from backend.ai.task_model_routing import (
@@ -343,9 +361,16 @@ class ProviderManager:
                     )
                     for pair in fallback_pairs
                 )
+                skipped_reasons = sorted({
+                    str(entry.get("reason"))[:80]
+                    for entry in matrix
+                    if entry.get("outcome") == "skipped" and entry.get("reason")
+                })[:8]
                 logger.warning(
-                    "TASK_MODEL_ROUTING_UNAVAILABLE provider=%s model=%s reason=%s",
-                    routing["provider"], routing["model"], reason,
+                    "TASK_MODEL_ROUTING_UNAVAILABLE provider=%s model=%s reason=%s "
+                    "exhaustion_reasons=%s",
+                    str(routing["provider"])[:64], str(routing["model"])[:120],
+                    str(reason)[:80], ",".join(skipped_reasons) or "-",
                 )
                 response = ProviderResponse(
                     text=(
@@ -358,6 +383,7 @@ class ProviderManager:
                         "reason": reason,
                         "failure_reason": reason,
                         "fallback_exhausted": exhausted,
+                        "exhaustion_reasons": skipped_reasons,
                         "provider_matrix": matrix,
                     },
                 )
@@ -1026,6 +1052,37 @@ class ProviderManager:
             return "capability=no_tool_calls"
         return ""
 
+    def _skip_reason_token(
+        self, name: str, provider: BaseProvider, needs_tools: bool, needs_json: bool = False,
+    ) -> str:
+        """A bounded, distinct skip reason token for diagnostics and logs."""
+        skip = self._skip_reason(name, provider, needs_tools, needs_json)
+        if not skip:
+            return ""
+        if skip.startswith("state="):
+            return skip.split("=", 1)[1]
+        if skip == "unhealthy":
+            try:
+                health = provider.health()
+                detail = (
+                    str(health.get("reason") or "").lower()
+                    if isinstance(health, dict) else ""
+                )
+            except Exception:
+                detail = ""
+            if "disabled" in detail:
+                return "disabled"
+            if any(
+                marker in detail
+                for marker in (
+                    "api key", "credential", "not configured",
+                    "missing key", "no key",
+                )
+            ):
+                return "credentials_missing"
+            return "unhealthy"
+        return skip
+
     @staticmethod
     def _supports_json_output(provider: BaseProvider) -> bool:
         """True when the provider declares structured/JSON output support."""
@@ -1381,16 +1438,19 @@ class ProviderManager:
         excluded: set[tuple[str, str]] | None = None,
         *,
         auto_fallback: bool = True,
+        include_shared: bool | None = None,
     ) -> tuple[list[tuple[float, str, str, BaseProvider]], list[dict[str, Any]]]:
         """The configured attempts, in order, plus the shared fallback pool.
 
         Same-provider scope keeps only the primary provider's configured
-        entries; cross-provider scope keeps the configured order. The shared
-        Model Testing pool is appended only when BOTH the task's fallback flag
-        and the global Automatic Fallback setting are on; with the task flag
-        off only the primary is eligible. Capabilities, credentials
-        (registration), health and exclusions are checked per pair before any
-        call.
+        entries; cross-provider scope keeps the configured order. Available
+        Model Testing pairs are appended after the configured pairs (deduped)
+        in a bounded number only when the task's fallback flag is enabled, so
+        a manual route with an empty fallback list still has a shared tested
+        pool while a disabled task route stays primary-only. Capabilities,
+        credentials/provider enablement, health, model cooldown/quarantine,
+        tool compatibility and execution-scoped exclusions are checked per
+        pair before any call.
         """
         from backend.ai.providers.manager.health import ProviderHealthState
         from backend.ai.task_model_routing import (
@@ -1398,75 +1458,97 @@ class ProviderManager:
             routing_pairs,
         )
 
+        if include_shared is None:
+            include_shared = auto_fallback
+        include_shared = bool(include_shared and routing.get("fallback"))
         pairs = routing_pairs(routing)
         if routing.get("fallback_scope") == FALLBACK_SCOPE_SAME_PROVIDER:
             primary_provider = routing["provider"]
             pairs = [(p, m) for p, m in pairs if p == primary_provider]
-        candidates = list(pairs)
-        if auto_fallback and routing.get("fallback"):
+        configured = list(pairs)
+        shared_candidates: list[tuple[str, str]] = []
+        if include_shared:
             primary_pair = (routing["provider"], routing["model"])
             for pair in self._automatic_fallback_pairs(
                 priority_provider=routing["provider"]
             ):
-                if pair == primary_pair or pair in candidates:
+                if pair == primary_pair or pair in configured or pair in shared_candidates:
                     continue
-                candidates.append(pair)
+                shared_candidates.append(pair)
+
         eligible: list[tuple[float, str, str, BaseProvider]] = []
-        for provider_name, model in candidates:
+
+        def _candidate_reason(
+            provider_name: str, model: str,
+        ) -> tuple[str, BaseProvider | None]:
             if excluded and (provider_name, model) in excluded:
-                # Already attempted in THIS execution: never ask the same pair
-                # again, and record the skip instead of silently reordering.
-                matrix.append({
-                    "provider": provider_name, "model": model,
-                    "outcome": "skipped", "reason": "attempted_in_this_execution",
-                })
-                logger.info(
-                    "PROVIDER_SKIPPED provider=%s model=%s "
-                    "reason=attempted_in_this_execution",
-                    provider_name, model,
-                )
-                continue
+                return "attempted_in_this_execution", None
             provider = self._registry.get(provider_name)
             if provider is None:
-                matrix.append({
-                    "provider": provider_name, "model": model,
-                    "outcome": "skipped", "reason": "not_registered",
-                })
-                continue
+                return "not_registered", None
+            if not bool(getattr(provider, "is_enabled", True)):
+                return "disabled", provider
             if self._model_unavailable(provider_name, model, needs_tools):
                 model_state = self._health.model_state(provider_name, model)
                 if self._model_tool_incompatible(provider_name, model):
-                    reason = f"model={model}:tool_incompatible"
-                elif model_state == ProviderHealthState.QUARANTINED:
-                    reason = "quarantined"
-                else:
-                    reason = "cooling_down"
+                    return f"model={model}:tool_incompatible", provider
+                if model_state == ProviderHealthState.QUARANTINED:
+                    return "quarantined", provider
+                if model_state == ProviderHealthState.COOLING_DOWN:
+                    return "cooling_down", provider
+                return f"model={model}:unavailable", provider
+            skip = self._skip_reason_token(
+                provider_name, provider, needs_tools, needs_json,
+            )
+            return skip, provider
+
+        def _record_candidate(
+            provider_name: str, model: str, source: str, reason: str,
+        ) -> None:
+            if reason:
                 matrix.append({
                     "provider": provider_name, "model": model,
                     "outcome": "skipped", "reason": reason,
                 })
                 logger.info(
-                    "PROVIDER_SKIPPED provider=%s model=%s reason=%s",
-                    provider_name, model, reason,
+                    "TASK_MODEL_ROUTING_CANDIDATE provider=%s model=%s "
+                    "source=%s decision=skipped reason=%s",
+                    str(provider_name)[:64], str(model)[:120], source,
+                    str(reason)[:80],
                 )
-                continue
-            skip = self._skip_reason(provider_name, provider, needs_tools, needs_json)
-            if skip:
-                reason = (
-                    "cooling_down"
-                    if skip.startswith("state=") or skip == "unhealthy"
-                    else skip
-                )
-                matrix.append({
-                    "provider": provider_name, "model": model,
-                    "outcome": "skipped", "reason": reason,
-                })
                 logger.info(
                     "PROVIDER_SKIPPED provider=%s model=%s reason=%s",
-                    provider_name, model, reason,
+                    str(provider_name)[:64], str(model)[:120], str(reason)[:80],
                 )
+            else:
+                logger.info(
+                    "TASK_MODEL_ROUTING_CANDIDATE provider=%s model=%s "
+                    "source=%s decision=eligible",
+                    str(provider_name)[:64], str(model)[:120], source,
+                )
+
+        for provider_name, model in configured:
+            reason, provider = _candidate_reason(provider_name, model)
+            _record_candidate(provider_name, model, "configured", reason)
+            if reason or provider is None:
                 continue
             eligible.append((0.0, provider_name, model, provider))
+
+        added_shared = 0
+        for provider_name, model in shared_candidates:
+            if added_shared >= _MAX_SHARED_ROUTING_CANDIDATES:
+                logger.info(
+                    "TASK_MODEL_ROUTING_POOL truncated=1 limit=%d provider=%s model=%s",
+                    _MAX_SHARED_ROUTING_CANDIDATES,
+                    str(routing["provider"])[:64], str(routing["model"])[:120],
+                )
+                break
+            reason, provider = _candidate_reason(provider_name, model)
+            _record_candidate(provider_name, model, "shared", reason)
+            if reason or provider is None:
+                continue
+            eligible.append((0.0, provider_name, model, provider))
+            added_shared += 1
         return eligible, matrix
 
     @staticmethod
@@ -1496,6 +1578,10 @@ class ProviderManager:
             ROUTING_REASON_ATTEMPTED,
             ROUTING_REASON_COOLING_DOWN,
             ROUTING_REASON_NOT_REGISTERED,
+            "disabled",
+            "unhealthy",
+            "credentials_missing",
+            "quarantined",
         ):
             if reason in reasons:
                 return reason
@@ -2039,11 +2125,18 @@ class ProviderManager:
             detail = "every eligible model was already attempted in this execution"
         else:
             detail = "no additional provider error information"
+        skipped_reasons = sorted({
+            str(entry.get("reason"))[:80]
+            for entry in matrix
+            if entry.get("outcome") == "skipped" and entry.get("reason")
+        })[:8]
         logger.warning(
-            "AI_CANDIDATES_EXHAUSTED failed=%d skipped=%d error_entries=%d category=all_providers_failed",
+            "AI_CANDIDATES_EXHAUSTED failed=%d skipped=%d error_entries=%d "
+            "category=all_providers_failed reasons=%s",
             sum(1 for entry in matrix if entry.get("outcome") == "failed"),
             sum(1 for entry in matrix if entry.get("outcome") == "skipped"),
             len(errors),
+            ",".join(skipped_reasons) or "-",
         )
         task_trace(
             "provider_fallback_exhausted", providers_tried=len(errors),
@@ -2062,6 +2155,7 @@ class ProviderManager:
                 "emergency": True,
                 "fallback_exhausted": exhausted,
                 **manual_failure,
+                "exhaustion_reasons": skipped_reasons,
                 "errors": errors,
                 "provider_matrix": list(matrix or []),
                 "fallback_chain_tried": list(self._fallback_chain),

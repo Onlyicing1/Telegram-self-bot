@@ -8,8 +8,11 @@ Inspected baseline:
 
 - Branch: `main`
 - HEAD at investigation start: `3fc2958b465d5a8109edd11932945b0d2708cbe2`
-- `origin/main` at inspection: `f6d6e6240ce088cd6c4e520aecb5ef1a403c35a8`
-- Local `main` was 11 commits ahead of `origin/main` before this implementation.
+- `origin/main` at inspection initially pointed at a stale local ref; actual remote
+  `main` later advanced to `90065e05a0b46f45570b5d079d1ab9d7b17ee6f8` while this
+  work was in progress (remote commits `377f5d7` shared-pool routing
+  diagnostics/tests and `90065e0` Telethon traffic instrumentation). These were
+  merged without rebase or force-push.
 
 ## A. Bio preparation attribution
 
@@ -55,7 +58,7 @@ with `category=content_policy_rejected`, `stage=content_policy`,
     the visible form from `render_content`, not on a mandatory raw prefix.
     It still returns the stored text unchanged and never repairs or
     fabricates content.
-  - `validate_prepared_arguments` now validates trusted attribution before
+  - `validate_prepared_arguments` validates trusted attribution before
     content fields and still fails closed when a source-constrained action
     has no content field.
   - `describe()` tells the model that the trusted task contract supplies the
@@ -91,12 +94,11 @@ with `category=content_policy_rejected`, `stage=content_policy`,
    creating a task or re-saving an existing legacy empty-list task unchanged
    failed unless a manual fallback was added or fallback was disabled.
 2. `ProviderManager._routing_eligible` appended the shared Model Testing pool
-   whenever the global Automatic Fallback setting was enabled, without
-   checking the task routing's `fallback` flag. A task with fallback disabled
-   could therefore still use shared-pool alternatives. The same global-only
-   gate was used for `shared_fallback_pairs` evidence.
+   based on the global Automatic Fallback setting, without checking the task
+   routing's `fallback` flag. A task with fallback disabled could therefore
+   still use shared-pool alternatives.
 
-### B.2 Implemented fix (verified in source)
+### B.2 Implemented fix and merged runtime contract (verified in source)
 
 - `backend/ai/task_model_routing.py`:
   - Removed only the `require_catalog and fallback and not fallbacks`
@@ -107,27 +109,37 @@ with `category=content_policy_rejected`, `stage=content_policy`,
   - `describe()` reports `shared pool` when fallback is on without manual
     entries.
 - `backend/ai/providers/manager/manager.py`:
-  - Shared-pool candidates are appended only when BOTH the task route's
-    `fallback` flag and the global Automatic Fallback setting are on.
-  - Task fallback OFF is primary-only even when global Automatic Fallback is
-    ON (and the global setting defaults ON).
-  - Global Automatic Fallback OFF suppresses the shared pool even when the
-    task fallback flag is ON.
-  - Explicit configured fallback lists remain executable in stored order
-    when the task fallback flag is ON, including when the global pool is off;
+  - The task-level `fallback` flag controls manual-route alternatives:
+    - **Enabled:** primary first, then configured explicit legacy fallbacks
+      in stored order, then up to 3 deduped eligible candidates from the
+      current shared Model Testing pool. This works with empty or non-empty
+      fallback lists and regardless of the global Automatic Fallback switch
+      (the established remote `377f5d7` contract).
+    - **Disabled:** primary only; no configured or shared alternatives, even
+      when global Automatic Fallback is ON. The global switch never overrides
+      an explicit task OFF.
+  - Auto routing (`model_routing={}`) has no task-level flag and remains
+    governed by the global Automatic Fallback setting.
+  - `_routing_eligible` applies the task fallback gate at the call site and
+    internally, so a disabled route cannot append shared candidates.
+  - Explicit configured legacy fallback lists remain executable in stored
+    order when task fallback is ON, including when the global pool is off;
     legacy lists are not migrated or deleted.
-  - Shared-pool evidence (`shared_fallback_pairs`) uses the same task+global
-    gate. Retry, cooldown, quarantine, capability, registration, exclusion,
-    and ProviderManager ownership are preserved.
+  - Shared-pool evidence uses the same task gate. Merged remote behavior is
+    preserved: bounded shared candidates (`_MAX_SHARED_ROUTING_CANDIDATES =
+    3`), distinct skip/exhaustion reasons, content-free routing logs, and
+    prepare-ahead routing evidence in mutable
+    `result_metadata.model_routing`.
+  - Retry, cooldown, quarantine, capability, registration, exclusion, and
+    ProviderManager ownership are preserved.
   - The pool remains dynamic runtime state in `ProviderManager`; Model
     Testing feed updates take effect for subsequent executions without
     changing the stored task record.
 - `backend/bot/handlers/taskloom.py`:
   - Empty manual fallback list is described as using the shared Model Testing
-    pool when Automatic Fallback is enabled, and is no longer shown as a
-    blocking missing-alternate state.
-- Automatic routing (`model_routing={}`) has no task-level flag and remains
-  governed by the global Automatic Fallback setting.
+    pool while fallback is on, and is no longer shown as a blocking
+    missing-alternate state.
+- `AGENTS.md` updated to match the task-level fallback/shared-pool contract.
 
 ### B.3 Team settings and Add Ask from Review
 
@@ -182,18 +194,23 @@ Fallback configuration/runtime:
 - `tests/test_automatic_model_fallback.py`: enabled task fallback uses
   dynamic shared pool; pool change updates next execution without changing
   the stored route; task disabled fallback stays primary-only with global
-  fallback ON; global fallback OFF suppresses shared pool with task fallback
-  ON; explicit legacy fallback list still runs when global pool is off;
-  existing quarantine, eligibility, and settings tests remain green.
+  fallback ON; global fallback OFF with task fallback OFF stays primary-only;
+  explicit legacy fallback list still runs when global pool is off; existing
+  quarantine, eligibility, and settings tests remain green.
+- `tests/test_task_routing_shared_fallback.py` (merged remote suite): manual
+  primary → explicit fallback → shared pool ordering and bounds; enabled
+  empty-fallback route uses shared pool with Automatic Fallback off;
+  distinct skip reasons; model-scoped quarantine; content-free logs;
+  prepare-ahead/scheduled execution routing evidence.
 
 ## D. Validation results
 
 - Focused suites (preparation policy, Bio display/source fidelity, task
   wizard, taskloom routing, routing snapshot, automatic fallback, routing
-  reliability): **293 passed** (after final test updates).
+  reliability, merged shared fallback suite): **304 passed**.
 - `python3 -m compileall -q backend tests`: exit 0.
 - `git diff --check`: exit 0.
-- Full suite `python3 -m pytest -q`: **8,562 passed, 27 skipped** in 230.16s.
+- Full suite `python3 -m pytest -q`: **8,575 passed, 27 skipped** (188.04s); one unrelated timing-sensitive failure in `tests/test_media_stt_chunking.py::test_a_spent_aggregate_deadline_fails_the_operation` passed on isolated rerun (1 passed).
 
 ## E. Remaining limitations and unverified behavior
 
@@ -215,8 +232,7 @@ Fallback configuration/runtime:
 - **No Supabase SQL/schema, `DATABASE_ARCHITECTURE.md`, secrets, Render
   configuration, deployment, scheduler, executor, ToolRegistry, or
   ToolExecutor authority changes** were made.
-- **Pre-existing local history:** local `main` was 11 commits ahead of
-  `origin/main` before this change. Delivery fast-forwards `origin/main` with
-  the new scoped commit on top of local `main`; no rebase, force-push, or
-  history rewrite was performed. Commit/remote verification is recorded in
-  the delivery report.
+- **Remote integration:** remote `main` advanced during delivery with
+  `377f5d7` and `90065e0`; this work was merged on top of them without
+  rebase, force-push, or history rewrite. Commit/remote verification is
+  recorded in the delivery report.
