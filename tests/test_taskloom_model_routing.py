@@ -1,22 +1,21 @@
-"""Per-task AI model routing: contract, ProviderManager path, persistence, editor.
+"""Per-task AI model routing: primary + Automatic Fallback toggle contract.
 
 Covered contract:
 
 - Empty routing means AUTO: the existing owner-wide routing is untouched and
   no routing metadata is produced.
-- MANUAL names one exact catalog (provider, model) plus an optional bounded,
-  ordered fallback list, scoped same-provider or cross-provider. Fallback ON
-  with an empty list is valid: the shared Model Testing pool supplies runtime
-  alternatives when the global setting allows them.
-- Every entry is validated against the EXISTING provider catalog; an unknown
-  provider or model is refused, never substituted.
+- MANUAL names one exact catalog (provider, model) plus ONE Automatic
+  Fallback on/off toggle. Fallback models are never selected, listed, stored
+  or managed by the user; legacy stored lists/scopes are ignored and stripped.
+- Every primary pair is validated against the EXISTING provider catalog; an
+  unknown provider or model is refused, never substituted.
 - Fallback OFF tries only the primary and reports failure.
-- Fallback ON follows the CONFIGURED order (same provider and across
-  providers) — never an unconfigured model.
-- Execution metadata records the configured pair, the actual pair, whether a
-  fallback happened, why, and the attempt order.
-- The wizard stores the selection on creation AND editing, and reopening the
-  editor shows the persisted values.
+- Fallback ON uses eligible candidates from the dynamic shared Model Testing
+  pool automatically (never a user-configured subset).
+- Execution metadata records the primary pair, the actual pair, whether a
+  fallback happened, why, and the attempt order — never a fallback-model list.
+- The wizard stores the toggle on creation AND editing, and reopening the
+  editor shows only the primary selection and toggle.
 """
 from __future__ import annotations
 
@@ -73,111 +72,132 @@ def test_manual_requires_a_real_catalog_pair():
         routing.normalize_routing({"mode": "manual", "provider": "nope", "model": PRIMARY})
 
 
-def test_same_provider_scope_rejects_another_provider():
-    with pytest.raises(routing.TaskModelRoutingError, match="same-provider"):
-        routing.normalize_routing({
-            "mode": "manual", "provider": OPENAI, "model": PRIMARY,
-            "fallback": True, "fallback_scope": "same_provider",
-            "fallbacks": [{"provider": GEMINI, "model": GEMINI_MODEL}],
-        })
+CANONICAL = {
+    "mode": "manual", "provider": OPENAI, "model": PRIMARY, "fallback": True,
+}
 
 
-def test_fallback_entries_require_fallback_on():
-    with pytest.raises(routing.TaskModelRoutingError, match="fallback on"):
-        routing.normalize_routing({
-            "mode": "manual", "provider": OPENAI, "model": PRIMARY,
-            "fallback": False,
-            "fallbacks": [{"provider": OPENAI, "model": SECONDARY}],
-        })
+def test_legacy_fallback_fields_are_ignored_and_never_returned():
+    value = routing.normalize_routing({
+        "mode": "manual", "provider": OPENAI, "model": PRIMARY,
+        "fallback": True, "fallback_scope": "cross_provider",
+        "fallbacks": [{"provider": GEMINI, "model": GEMINI_MODEL}],
+    })
+    assert value == CANONICAL
+    assert "fallback_scope" not in value and "fallbacks" not in value
+    assert routing.routing_pairs(value) == [(OPENAI, PRIMARY)]
+
+
+def test_legacy_fallback_fields_are_tolerated_with_fallback_off():
+    value = routing.normalize_routing({
+        "mode": "manual", "provider": OPENAI, "model": PRIMARY,
+        "fallback": False,
+        "fallbacks": [{"provider": OPENAI, "model": SECONDARY}],
+    })
+    assert value == {**CANONICAL, "fallback": False}
+    assert routing.routing_pairs(value) == [(OPENAI, PRIMARY)]
 
 
 def test_fallback_on_without_manual_alternates_is_valid():
-    value = routing.normalize_routing({
-        "mode": "manual", "provider": OPENAI, "model": PRIMARY,
-        "fallback": True, "fallback_scope": "same_provider", "fallbacks": [],
-    })
-    assert value["fallback"] is True
-    assert value["fallbacks"] == []
+    value = routing.normalize_routing(CANONICAL)
+    assert value == CANONICAL
     assert routing.routing_pairs(value) == [(OPENAI, PRIMARY)]
-    assert "shared pool" in routing.describe(value)
+    description = routing.describe(value)
+    assert "Automatic Fallback on" in description
+    assert "shared pool" in description
 
 
-def test_an_already_stored_empty_fallback_route_stays_readable():
+def test_an_already_stored_legacy_route_stays_readable_without_its_list():
     from types import SimpleNamespace
 
     stored = {
         "mode": "manual", "provider": OPENAI, "model": PRIMARY,
-        "fallback": True, "fallback_scope": "same_provider", "fallbacks": [],
+        "fallback": True, "fallback_scope": "same_provider",
+        "fallbacks": [{"provider": OPENAI, "model": SECONDARY}],
     }
-    assert routing.normalize_routing(stored, require_catalog=False)["fallback"] is True
-    assert routing.routing_from_task(SimpleNamespace(model_routing=stored))["fallback"] is True
-    assert routing.routing_for_manager(stored)["fallback"] is True
+    normalized = routing.normalize_routing(stored, require_catalog=False)
+    assert normalized == CANONICAL
+    assert routing.routing_from_task(SimpleNamespace(model_routing=stored)) == CANONICAL
+    assert routing.routing_for_manager(stored) == CANONICAL
     assert routing.routing_pairs(stored) == [(OPENAI, PRIMARY)]
+
+
+def test_arbitrarily_long_or_invalid_legacy_list_is_stripped_not_validated():
+    legacy = [{"provider": "not-a-provider", "model": f"invented-{i}"} for i in range(10)]
+    value = routing.normalize_routing({
+        "mode": "manual", "provider": OPENAI, "model": PRIMARY,
+        "fallback": True, "fallbacks": legacy,
+    })
+    assert value == CANONICAL
 
 
 def test_the_wizard_accepts_fallback_on_with_no_manual_entries():
     draft = _bio_draft(
         model_mode="manual", model_provider=OPENAI, model_name=PRIMARY,
-        fallback_enabled=True, fallback_entries=(),
+        fallback_enabled=True,
     )
     candidate = build_candidate(draft)
-    assert candidate["model_routing"]["fallback"] is True
-    assert candidate["model_routing"]["fallbacks"] == []
+    assert candidate["model_routing"] == CANONICAL
     from backend.ai.task_wizard import routing_problem
     assert routing_problem(draft) is None
     lines = dict(review_lines(draft))
-    assert lines["Fallback"] == "On"
+    assert lines["Automatic Fallback"] == "On"
     assert "shared pool" in lines["Model"]
 
 
-def test_task_with_empty_fallback_list_can_be_created_and_edited_unchanged():
+def test_task_with_legacy_fallback_list_is_created_with_canonical_route():
     from datetime import datetime, timezone
 
     repo = InMemoryTaskRepository()
     candidate = _bio_candidate(_manual(
-        fallback=True, scope="same_provider", fallbacks=[],
+        fallback=True, scope="cross_provider",
+        fallbacks=[{"provider": GEMINI, "model": GEMINI_MODEL}],
     ))
     reference = datetime.now(timezone.utc)
     created = _run(TaskCreationService(repo, OWNER).create(candidate, reference))
-    assert created.model_routing["fallback"] is True
-    assert created.model_routing["fallbacks"] == []
+    assert created.model_routing == CANONICAL
 
     updated = _run(TaskManagementService(repo, OWNER).update_definition(
         created.id, created.version, candidate, reference,
     ))
     assert updated is not None
-    assert updated.model_routing == created.model_routing
+    assert updated.model_routing == CANONICAL
     reloaded = _run(repo.get_task(OWNER, created.id))
-    assert reloaded.model_routing == {
-        "mode": "manual",
-        "provider": OPENAI,
-        "model": PRIMARY,
-        "fallback": True,
-        "fallback_scope": "same_provider",
-        "fallbacks": [],
-    }
+    assert reloaded.model_routing == CANONICAL
 
 
-def test_wizard_draft_from_legacy_empty_fallback_task_round_trips_unchanged():
-    from datetime import datetime, timezone
-
-    repo = InMemoryTaskRepository()
-    stored = _manual(fallback=True, scope="same_provider", fallbacks=[])
-    candidate = _bio_candidate(stored)
-    task = _run(TaskCreationService(repo, OWNER).create(
-        candidate, datetime.now(timezone.utc),
-    ))
+def test_wizard_draft_from_legacy_task_hides_and_strips_fallback_list():
+    from types import SimpleNamespace
     from backend.ai.task_wizard import routing_label
 
-    draft = draft_from_task(task)
+    stored = _manual(
+        fallback=True, scope="cross_provider",
+        fallbacks=[{"provider": GEMINI, "model": GEMINI_MODEL}],
+    )
+    legacy_task = SimpleNamespace(
+        actions=[{"name": "bio_set_text", "arguments": {"text": ""}}],
+        schedule_type="interval",
+        schedule={"seconds": 600},
+        timezone="UTC",
+        label="Update Bio",
+        ai_instruction="update my bio, with a randomly generated dialogue",
+        model_routing=stored,
+        id=1,
+        version=1,
+    )
+    draft = draft_from_task(legacy_task)
     assert draft.fallback_enabled is True
-    assert draft.fallback_entries == ()
-    assert "shared pool" in routing_label(draft)
+    assert (draft.model_provider, draft.model_name) == (OPENAI, PRIMARY)
+    assert not hasattr(draft, "fallback_entries")
+    assert not hasattr(draft, "fallback_scope")
+    assert not hasattr(draft, "fallback_pick_provider")
+    assert "Automatic Fallback on" in routing_label(draft)
+    assert GEMINI_MODEL not in routing_label(draft)
     rebuilt = build_candidate(draft)
-    assert rebuilt["model_routing"] == task.model_routing
+    assert rebuilt["model_routing"] == CANONICAL
 
 
-def test_fallback_order_is_preserved_and_deduplicated():
+def test_legacy_fallback_list_cannot_add_or_reorder_candidates():
     value = routing.normalize_routing({
         "mode": "manual", "provider": OPENAI, "model": PRIMARY,
         "fallback": True, "fallback_scope": "cross_provider",
@@ -187,19 +207,8 @@ def test_fallback_order_is_preserved_and_deduplicated():
             {"provider": OPENAI, "model": PRIMARY},
         ],
     })
-    assert [item["model"] for item in value["fallbacks"]] == [GEMINI_MODEL, SECONDARY]
-    assert routing.routing_pairs(value) == [
-        (OPENAI, PRIMARY), (GEMINI, GEMINI_MODEL), (OPENAI, SECONDARY),
-    ]
-
-
-def test_too_many_fallbacks_fail_closed():
-    with pytest.raises(routing.TaskModelRoutingError):
-        routing.normalize_routing({
-            "mode": "manual", "provider": OPENAI, "model": PRIMARY,
-            "fallback": True,
-            "fallbacks": [{"provider": OPENAI, "model": SECONDARY}] * (routing.MAX_FALLBACKS + 1),
-        })
+    assert value == CANONICAL
+    assert routing.routing_pairs(value) == [(OPENAI, PRIMARY)]
 
 
 # ── wizard candidate and prefill ───────────────────────────────────────────
@@ -218,27 +227,20 @@ def _bio_draft(**overrides) -> TaskDraft:
     return TaskDraft(**value)
 
 
-def test_build_candidate_embeds_the_manual_routing():
+def test_build_candidate_embeds_only_primary_and_fallback_toggle():
     draft = _bio_draft(
         model_mode="manual",
         model_provider=OPENAI,
         model_name=PRIMARY,
         fallback_enabled=True,
-        fallback_scope="cross_provider",
-        fallback_entries=((GEMINI, GEMINI_MODEL),),
     )
     candidate = build_candidate(draft)
-    assert candidate["model_routing"] == {
-        "mode": "manual",
-        "provider": OPENAI,
-        "model": PRIMARY,
-        "fallback": True,
-        "fallback_scope": "cross_provider",
-        "fallbacks": [{"provider": GEMINI, "model": GEMINI_MODEL}],
-    }
+    assert candidate["model_routing"] == CANONICAL
+    assert "fallbacks" not in candidate["model_routing"]
+    assert "fallback_scope" not in candidate["model_routing"]
     rows = dict(review_lines(draft))
     assert rows["Model"].startswith(f"{OPENAI}/{PRIMARY}")
-    assert rows["Fallback"] == "On"
+    assert rows["Automatic Fallback"] == "On"
 
 
 def test_static_tasks_carry_no_routing():
@@ -273,8 +275,8 @@ def test_draft_from_task_prefills_every_setting():
     assert draft.model_mode == "manual"
     assert (draft.model_provider, draft.model_name) == (OPENAI, PRIMARY)
     assert draft.fallback_enabled is True
-    assert draft.fallback_scope == "cross_provider"
-    assert draft.fallback_entries == ((GEMINI, GEMINI_MODEL),)
+    assert not hasattr(draft, "fallback_scope")
+    assert not hasattr(draft, "fallback_entries")
 
 
 def test_task_candidate_keeps_an_absent_routing_absent():
@@ -351,24 +353,36 @@ def _manager(probe: _Probe, *, ok_openai: set[str] = frozenset(), ok_gemini: set
     return ProviderManager(registry)
 
 
-def _manual(*, fallback: bool, scope: str = "same_provider", fallbacks=()) -> dict[str, Any]:
-    return {
+def _manual(
+    *,
+    fallback: bool,
+    scope: str | None = None,
+    fallbacks: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+) -> dict[str, Any]:
+    value: dict[str, Any] = {
         "mode": "manual",
         "provider": OPENAI,
         "model": PRIMARY,
         "fallback": fallback,
-        "fallback_scope": scope,
-        "fallbacks": list(fallbacks),
     }
+    if scope is not None:
+        value["fallback_scope"] = scope
+    if fallbacks is not None:
+        value["fallbacks"] = list(fallbacks)
+    return value
 
 
 def test_fallback_off_never_switches_model_or_provider():
     probe = _Probe()
-    manager = _manager(probe)
+    manager = _manager(probe, ok_openai={SECONDARY})
+    manager.set_model_candidates(OPENAI, [SECONDARY])
     response = _run(manager.chat(
         [{"role": "user", "content": "hi"}],
         tools=[],
-        routing=_manual(fallback=False),
+        routing=_manual(
+            fallback=False,
+            fallbacks=[{"provider": OPENAI, "model": SECONDARY}],
+        ),
     ))
     assert response.success is False
     assert probe.calls == [(OPENAI, PRIMARY)]
@@ -377,30 +391,10 @@ def test_fallback_off_never_switches_model_or_provider():
     assert evidence["actual_provider"] == ""
 
 
-def test_same_provider_fallback_follows_the_configured_order():
+def test_enabled_fallback_uses_shared_pool_not_the_legacy_list():
     probe = _Probe()
     manager = _manager(probe, ok_openai={SECONDARY})
-    response = _run(manager.chat(
-        [{"role": "user", "content": "hi"}],
-        tools=[],
-        routing=_manual(
-            fallback=True, scope="same_provider",
-            fallbacks=[{"provider": OPENAI, "model": SECONDARY}],
-        ),
-    ))
-    assert [pair for pair in probe.calls] == [(OPENAI, PRIMARY), (OPENAI, SECONDARY)]
-    evidence = response.metadata["routing"]
-    assert evidence["fallback_occurred"] is True
-    assert evidence["fallback_reason"] == "request"
-    assert [(a["provider"], a["model"], a["outcome"]) for a in evidence["attempts"]] == [
-        (OPENAI, PRIMARY, "failed"),
-        (OPENAI, SECONDARY, "success"),
-    ]
-
-
-def test_cross_provider_fallback_follows_the_configured_order():
-    probe = _Probe()
-    manager = _manager(probe, ok_gemini={GEMINI_MODEL})
+    manager.set_model_candidates(OPENAI, [PRIMARY, SECONDARY])
     response = _run(manager.chat(
         [{"role": "user", "content": "hi"}],
         tools=[],
@@ -409,11 +403,36 @@ def test_cross_provider_fallback_follows_the_configured_order():
             fallbacks=[{"provider": GEMINI, "model": GEMINI_MODEL}],
         ),
     ))
+    assert [pair for pair in probe.calls] == [(OPENAI, PRIMARY), (OPENAI, SECONDARY)]
+    evidence = response.metadata["routing"]
+    assert evidence["fallback_occurred"] is True
+    assert evidence["fallback_reason"] == "request"
+    assert "configured_fallbacks" not in evidence
+    assert "fallback_scope" not in evidence
+    assert [(a["provider"], a["model"], a["outcome"]) for a in evidence["attempts"]] == [
+        (OPENAI, PRIMARY, "failed"),
+        (OPENAI, SECONDARY, "success"),
+    ]
+
+
+def test_cross_provider_shared_candidate_is_used_without_configured_list():
+    probe = _Probe()
+    manager = _manager(probe, ok_gemini={GEMINI_MODEL})
+    manager.set_model_candidates(GEMINI, [GEMINI_MODEL])
+    response = _run(manager.chat(
+        [{"role": "user", "content": "hi"}],
+        tools=[],
+        routing=_manual(
+            fallback=True, scope="cross_provider",
+            fallbacks=[{"provider": OPENAI, "model": SECONDARY}],
+        ),
+    ))
     assert response.success is True
     assert probe.calls == [(OPENAI, PRIMARY), (GEMINI, GEMINI_MODEL)]
     evidence = response.metadata["routing"]
     assert (evidence["actual_provider"], evidence["actual_model"]) == (GEMINI, GEMINI_MODEL)
     assert evidence["configured_provider"] == OPENAI
+    assert "configured_fallbacks" not in evidence
 
 
 def test_auto_routing_keeps_the_existing_behaviour():
@@ -474,14 +493,14 @@ def _run(coro):
     return asyncio.new_event_loop().run_until_complete(coro)
 
 
-def test_repository_stores_and_clears_routing():
+def test_repository_stores_canonical_routing_and_clears_it():
     repo = InMemoryTaskRepository()
     task = _run(repo.create_task(OWNER, _bio_candidate(_manual(
         fallback=True, scope="cross_provider",
         fallbacks=[{"provider": GEMINI, "model": GEMINI_MODEL}],
     ))))
-    assert task.model_routing["model"] == PRIMARY
-    assert task.model_routing["fallbacks"] == [{"provider": GEMINI, "model": GEMINI_MODEL}]
+    assert task.model_routing == CANONICAL
+    assert "fallbacks" not in task.model_routing
 
     cleared = _run(repo.update_task(OWNER, task.id, task.version, {"model_routing": {}}))
     assert cleared.model_routing == {}
@@ -490,7 +509,23 @@ def test_repository_stores_and_clears_routing():
     assert plain.model_routing == {}
 
 
-def test_edit_round_trip_preserves_every_model_setting(monkeypatch):
+def _button_rows(buttons) -> list[tuple[str, str]]:
+    rows: list[tuple[str, str]] = []
+    for row in buttons:
+        for button in (row if isinstance(row, list) else [row]):
+            if isinstance(button, (tuple, list)) and len(button) == 2:
+                label, raw = button
+                data = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+                rows.append((str(label), data))
+                continue
+            raw = getattr(button, "data", button)
+            data = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+            label = getattr(button, "text", "")
+            rows.append((str(label), data))
+    return rows
+
+
+def test_edit_round_trip_exposes_only_the_automatic_fallback_toggle(monkeypatch):
     import backend.ai.database.manager as manager_module
     import backend.bot.handlers.taskloom as handler
     from backend.helper import inline_engine
@@ -513,70 +548,81 @@ def test_edit_round_trip_preserves_every_model_setting(monkeypatch):
 
         providers = routing.chat_provider_choices()
         openai_index = next(i for i, item in enumerate(providers) if item["name"] == OPENAI)
-        gemini_index = next(i for i, item in enumerate(providers) if item["name"] == GEMINI)
         openai_models = routing.catalog_models(OPENAI)[: routing.MAX_MODEL_CHOICES]
-        gemini_models = routing.catalog_models(GEMINI)[: routing.MAX_MODEL_CHOICES]
         primary_index = openai_models.index(PRIMARY)
-        secondary_index = openai_models.index(SECONDARY)
-        gemini_model_index = gemini_models.index(GEMINI_MODEL)
 
         _run(handler._wizard_action(None, "set:model_mode:manual", CHAT))
         _run(handler._wizard_action(None, f"set:model_provider:{openai_index}", CHAT))
         _run(handler._wizard_action(None, f"set:model_name:{primary_index}", CHAT))
         _run(handler._wizard_action(None, "set:model_fallback:1", CHAT))
-        _run(handler._wizard_action(None, "set:model_scope:cross", CHAT))
-        # Add one same-provider alternate, then one cross-provider alternate.
-        _run(handler._wizard_action(None, f"set:fb_provider:{openai_index}", CHAT))
-        _run(handler._wizard_action(None, f"set:fb_model:{secondary_index}", CHAT))
-        _run(handler._wizard_action(None, f"set:fb_provider:{gemini_index}", CHAT))
-        _run(handler._wizard_action(None, f"set:fb_model:{gemini_model_index}", CHAT))
 
-        draft = handler._draft(OWNER)
-        assert draft.model_provider == OPENAI
-        assert draft.model_name == PRIMARY
-        assert draft.fallback_scope == "cross_provider"
-        assert draft.fallback_entries == ((OPENAI, SECONDARY), (GEMINI, GEMINI_MODEL))
+        # Legacy fallback-management callbacks are refused and change nothing.
+        for action in (
+            "set:model_scope:cross",
+            f"set:fb_provider:{openai_index}",
+            "set:fb_model:0",
+            "set:fb_up:0",
+            "set:fb_del:0",
+        ):
+            _run(handler._wizard_action(None, action, CHAT))
+            draft = handler._draft(OWNER)
+            assert draft.model_provider == OPENAI
+            assert draft.model_name == PRIMARY
+            assert draft.fallback_enabled is True
+            assert "cannot be selected" in draft.notice
 
-        # Reorder: move the gemini entry to the front of the fallback list.
-        _run(handler._wizard_action(None, "set:fb_up:1", CHAT))
-        assert handler._draft(OWNER).fallback_entries[0] == (GEMINI, GEMINI_MODEL)
+        # The model page renders only the primary selection and the toggle.
+        _title, model_body, model_buttons = handler._wizard_render(handler._draft(OWNER))
+        rows = _button_rows(model_buttons)
+        datas = [data for _text, data in rows]
+        texts = [text for text, _data in rows]
+        assert any("set:model_fallback:0" in data for data in datas)
+        assert not any(
+            "fb_" in data or "model_scope" in data or "model_fb_" in data
+            for data in datas
+        )
+        assert "**Automatic Fallback:** On" in model_body
+        assert "Add fallback" not in model_body
+        assert "Scope:" not in model_body and "Order:" not in model_body
+        assert any(label.startswith("Automatic Fallback:") for label in texts)
 
-        # Review derives the SAME routing the candidate stores.
+        # Review derives the SAME canonical routing the candidate stores.
         _run(handler._wizard_action(None, f"step:{STEP_REVIEW}", CHAT))
-        _title, review_body, _buttons = handler._wizard_render(handler._draft(OWNER))
+        _title, review_body, review_buttons = handler._wizard_render(handler._draft(OWNER))
         assert f"{OPENAI}/{PRIMARY}" in review_body
-        assert "Fallback" in review_body
+        assert "Automatic Fallback:** On" in review_body
+        assert "fallbacks" not in " ".join(d for _t, d in _button_rows(review_buttons))
 
         # Save through the existing CAS edit path.
         _run(handler._wizard_create(handler._draft(OWNER), CHAT))
         saved = _run(repo.get_task(OWNER, task.id))
-        assert saved.model_routing == {
-            "mode": "manual",
-            "provider": OPENAI,
-            "model": PRIMARY,
-            "fallback": True,
-            "fallback_scope": "cross_provider",
-            "fallbacks": [
-                {"provider": GEMINI, "model": GEMINI_MODEL},
-                {"provider": OPENAI, "model": SECONDARY},
-            ],
-        }
+        assert saved.model_routing == CANONICAL
+        assert "fallbacks" not in saved.model_routing
 
-        # Close and reopen: the editor shows the PERSISTED selection.
+        # Close and reopen: the editor shows only the persisted toggle.
         handler._drafts.clear()
         _title, body, _buttons = _run(handler._wizard_panel(None, f"edit:{task.id}"))
         reopened = handler._draft(OWNER)
         assert (reopened.model_provider, reopened.model_name) == (OPENAI, PRIMARY)
         assert reopened.fallback_enabled is True
-        assert reopened.fallback_scope == "cross_provider"
-        assert reopened.fallback_entries == (
-            (GEMINI, GEMINI_MODEL), (OPENAI, SECONDARY),
-        )
+        assert not hasattr(reopened, "fallback_scope")
+        assert not hasattr(reopened, "fallback_entries")
         assert f"{OPENAI}/{PRIMARY}" in body
+        assert "Automatic Fallback on" in body
 
-        # Switching back to Auto clears the stored routing on the SAME path.
+        # Disabling Automatic Fallback persists false without touching primary.
+        _run(handler._wizard_action(None, "step:model", CHAT))
+        _run(handler._wizard_action(None, "set:model_fallback:0", CHAT))
+        _run(handler._wizard_action(None, "step:review", CHAT))
+        _run(handler._wizard_action(None, "create", CHAT))
+        disabled = _run(repo.get_task(OWNER, task.id))
+        assert disabled.model_routing == {**CANONICAL, "fallback": False}
+
+        # Reload and switch back to Auto: clears the stored routing.
+        _run(handler._wizard_panel(None, f"edit:{task.id}"))
         _run(handler._wizard_action(None, "set:model_mode:auto", CHAT))
-        _run(handler._wizard_create(handler._draft(OWNER), CHAT))
+        _run(handler._wizard_action(None, "step:review", CHAT))
+        _run(handler._wizard_action(None, "create", CHAT))
         cleared = _run(repo.get_task(OWNER, task.id))
         assert cleared.model_routing == {}
     finally:
@@ -597,20 +643,25 @@ def test_task_management_edit_never_clears_routing_it_did_not_mention():
     assert updated.model_routing["model"] == PRIMARY
 
 
-def test_the_model_page_offers_only_catalog_models():
+def test_the_model_page_offers_only_primary_catalog_and_fallback_toggle():
     from backend.bot.handlers import taskloom as handler
 
     draft = _bio_draft(model_mode="manual", model_provider=OPENAI, step=STEP_MODEL)
     handler._store(draft, OWNER)
     try:
         _title, body, buttons = handler._wizard_render(draft, OWNER)
-
-        labels = []
-        for row in buttons:
-            for button in (row if isinstance(row, list) else [row]):
-                labels.append(str(getattr(button, "text", button)))
+        rows = _button_rows(buttons)
+        labels = [text for text, _data in rows]
+        datas = [data for _text, data in rows]
         assert f"{OPENAI}/{PRIMARY}" in body or "— none —" in body
         assert any(label.startswith("Auto") for label in labels)
+        assert "**Automatic Fallback:** Off" in body
+        assert any("set:model_fallback:1" in data for data in datas)
+        assert not any(
+            "fb_" in data or "model_scope" in data or "model_fb_" in data
+            for data in datas
+        )
+        assert not any("Add fallback" in label for label in labels)
     finally:
         handler._drafts.clear()
 

@@ -1,12 +1,12 @@
 """Manual task routing with the shared Model Testing fallback pool.
 
-Task #22 stores a manual route with ``fallback=true`` and ``fallbacks=[]``.
-The ProviderManager must try the configured primary, explicit task fallbacks,
-and then eligible shared Model Testing AVAILABLE candidates. An empty task
-fallback list never disables the shared pool, ineligible candidates are
-skipped with precise reasons, model-scoped quarantine keeps sibling models
-eligible, attempts stay bounded, and prepare-ahead/scheduled execution persists
-the bounded routing record in mutable ``result_metadata``.
+A manual route stores only the primary plus Automatic Fallback on/off. When
+enabled (and the global Automatic Fallback switch is on), the ProviderManager
+tries the primary and then eligible shared Model Testing AVAILABLE candidates.
+Legacy stored fallback lists are ignored. Ineligible candidates are skipped
+with precise reasons, model-scoped quarantine keeps sibling models eligible,
+attempts stay bounded, and prepare-ahead/scheduled execution persists the
+bounded routing record in mutable ``result_metadata``.
 """
 from __future__ import annotations
 
@@ -150,18 +150,21 @@ def _route(
     *,
     fallback: bool = True,
     fallbacks: list[tuple[str, str]] | None = None,
-    scope: str = "same_provider",
+    scope: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    route: dict[str, Any] = {
         "mode": "manual",
         "provider": provider,
         "model": model,
         "fallback": fallback,
-        "fallback_scope": scope,
-        "fallbacks": [
-            {"provider": p, "model": m} for p, m in (fallbacks or [])
-        ],
     }
+    if scope is not None:
+        route["fallback_scope"] = scope
+    if fallbacks is not None:
+        route["fallbacks"] = [
+            {"provider": p, "model": m} for p, m in fallbacks
+        ]
+    return route
 
 
 def _skipped_reasons(response: ProviderResponse) -> dict[tuple[str, str], str]:
@@ -176,33 +179,35 @@ def _skipped_reasons(response: ProviderResponse) -> dict[tuple[str, str], str]:
 
 
 @pytest.mark.asyncio
-async def test_manual_order_is_primary_explicit_fallback_then_shared_pool():
+async def test_manual_order_is_primary_then_shared_pool_ignoring_legacy_list():
     primary = _Provider(
         "p", "primary",
         responses={
             "primary": [_fail()],
-            "explicit": [_fail()],
+            "explicit-legacy": [_ok("should-never-run")],
             "shared-p": [_fail()],
         },
     )
     other = _Provider("q", "configured", responses={"shared-q": [_ok("served")]})
     pm = _manager(primary, other)
-    pm.set_model_candidates("p", ["shared-p"])
+    pm.set_model_candidates("p", ["primary", "shared-p"])
     pm.set_model_candidates("q", ["shared-q"])
 
     response = await pm.chat(
         MESSAGES,
         tools=[],
         routing=_route(
-            "p", "primary", fallback=True, fallbacks=[("p", "explicit")],
+            "p", "primary", fallback=True,
+            fallbacks=[("p", "explicit-legacy")],
         ),
     )
 
     assert response.success is True
-    assert primary.calls == ["primary", "explicit", "shared-p"]
+    assert primary.calls == ["primary", "shared-p"]
     assert other.calls == ["shared-q"]
     evidence = response.metadata["routing"]
-    assert evidence["configured_fallbacks"] == ["p/explicit"]
+    assert "configured_fallbacks" not in evidence
+    assert "fallback_scope" not in evidence
     assert (evidence["actual_provider"], evidence["actual_model"]) == ("q", "shared-q")
     assert evidence["fallback_occurred"] is True
     assert [
@@ -210,14 +215,13 @@ async def test_manual_order_is_primary_explicit_fallback_then_shared_pool():
         for entry in evidence["attempts"]
     ] == [
         ("p", "primary", "failed"),
-        ("p", "explicit", "failed"),
         ("p", "shared-p", "failed"),
         ("q", "shared-q", "success"),
     ]
 
 
 @pytest.mark.asyncio
-async def test_empty_task_fallbacks_still_use_shared_pool_when_auto_fallback_off():
+async def test_enabled_task_fallback_is_primary_only_when_global_automatic_fallback_off():
     gemini = _Provider(
         "gemini", "default-gemini",
         responses={"gemini-3.5-flash": [_fail("rate_limited", http_status=429)]},
@@ -235,14 +239,15 @@ async def test_empty_task_fallbacks_still_use_shared_pool_when_auto_fallback_off
         MESSAGES, tools=[], routing=_route("gemini", "gemini-3.5-flash"),
     )
 
-    assert response.success is True
+    assert response.success is False
     assert gemini.calls == ["gemini-3.5-flash"]
-    assert openai.calls == ["gpt-tested"]
+    assert openai.calls == []
     evidence = response.metadata["routing"]
-    assert evidence["configured_fallbacks"] == []
+    assert "configured_fallbacks" not in evidence
     assert evidence["automatic_fallback_enabled"] is False
-    assert evidence["fallback_occurred"] is True
-    assert evidence["actual_model"] == "gpt-tested"
+    assert evidence["fallback_enabled"] is True
+    assert evidence["fallback_occurred"] is False
+    assert evidence["actual_model"] == ""
 
 
 @pytest.mark.asyncio

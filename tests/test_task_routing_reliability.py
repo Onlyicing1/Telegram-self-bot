@@ -5,8 +5,9 @@ These tests pin the boundaries the routing contract depends on:
   * Reading a STORED manual route never consults the transient model catalog.
   * A live-only model survives a restart and a degraded/empty catalog, and
     ``list_due_tasks`` still returns the task with its routing intact.
-  * Every routing failure condition has its own reason, and an empty
-    configured fallback list is never reported as ``fallback_exhausted``.
+  * Every routing failure condition has its own reason, and a disabled
+    fallback (or an ignored legacy fallback list) is never reported as
+    ``fallback_exhausted``.
   * A failed execution persists the provider matrix and the precise reason.
   * Repository row-mapping errors are data failures, never transport
     failures, and never replace a successful query with an in-memory answer.
@@ -220,8 +221,6 @@ def _manual(**overrides) -> dict[str, Any]:
         "provider": "p",
         "model": "primary",
         "fallback": False,
-        "fallback_scope": "same_provider",
-        "fallbacks": [],
     }
     value.update(overrides)
     return value
@@ -235,6 +234,8 @@ def test_stored_live_only_model_reads_without_any_catalog(empty_catalog):
     legacy_occurrence = SimpleNamespace(model_routing={})
 
     assert routing.routing_from_task(task)["model"] == LIVE_MODEL
+    assert "fallbacks" not in task.model_routing
+    assert "fallback_scope" not in task.model_routing
     assert TaskExecutionCoordinator._task_routing(
         legacy_occurrence, task
     )["model"] == LIVE_MODEL
@@ -334,10 +335,17 @@ async def test_attempted_pair_is_its_own_reason():
 
 
 @pytest.mark.asyncio
-async def test_empty_configured_fallback_list_is_not_exhaustion():
-    provider = _ScriptedProvider(ok=False)
-    response = await _manager(provider).chat(
-        [{"role": "user", "content": "hi"}], tools=[], routing=_manual(),
+async def test_disabled_fallback_ignores_legacy_list_and_is_not_exhaustion():
+    provider = _ScriptedProvider(ok=False, ok_models={"backup"})
+    manager = _manager(provider)
+    manager.set_model_candidates("p", ["backup"])
+    response = await manager.chat(
+        [{"role": "user", "content": "hi"}],
+        tools=[],
+        routing=_manual(
+            fallback=False,
+            fallbacks=[{"provider": "p", "model": "backup"}],
+        ),
     )
 
     assert response.success is False
@@ -350,12 +358,14 @@ async def test_empty_configured_fallback_list_is_not_exhaustion():
 @pytest.mark.asyncio
 async def test_actual_request_failure_is_its_own_reason():
     provider = _ScriptedProvider(ok=False)
-    response = await _manager(provider).chat(
+    manager = _manager(provider)
+    manager.set_model_candidates("p", ["backup"])
+    response = await manager.chat(
         [{"role": "user", "content": "hi"}],
         tools=[],
         routing=_manual(
             fallback=True,
-            fallbacks=[{"provider": "p", "model": "backup"}],
+            fallbacks=[{"provider": "p", "model": "legacy-only"}],
         ),
     )
 
@@ -367,17 +377,20 @@ async def test_actual_request_failure_is_its_own_reason():
         entry["model"] for entry in response.metadata["provider_matrix"]
         if entry["outcome"] == "failed"
     ] == ["primary", "backup"]
+    assert "configured_fallbacks" not in response.metadata["routing"]
 
 
 @pytest.mark.asyncio
 async def test_success_metadata_names_the_actual_model():
-    provider = _ScriptedProvider(ok_models={"backup"})
-    response = await _manager(provider).chat(
+    provider = _ScriptedProvider(ok_models={"backup"}, ok=False)
+    manager = _manager(provider)
+    manager.set_model_candidates("p", ["backup"])
+    response = await manager.chat(
         [{"role": "user", "content": "hi"}],
         tools=[],
         routing=_manual(
             fallback=True,
-            fallbacks=[{"provider": "p", "model": "backup"}],
+            fallbacks=[{"provider": "p", "model": "legacy-only"}],
         ),
     )
 
@@ -385,6 +398,7 @@ async def test_success_metadata_names_the_actual_model():
     evidence = response.metadata["routing"]
     assert (evidence["actual_provider"], evidence["actual_model"]) == ("p", "backup")
     assert evidence["fallback_occurred"] is True
+    assert "configured_fallbacks" not in evidence
 
 
 # ── a failed execution persists the decision ───────────────────────────────

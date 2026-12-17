@@ -51,8 +51,6 @@ from backend.ai.task_wizard import (
     STEP_DETAILS,
     STEP_EDIT,
     STEP_MODEL,
-    STEP_MODEL_FB_NAME,
-    STEP_MODEL_FB_PROVIDER,
     STEP_MODEL_NAME,
     STEP_MODEL_PROVIDER,
     STEP_REVIEW,
@@ -823,8 +821,6 @@ def _step_position(step: str) -> tuple[int, str]:
         STEP_MODEL: (2, "Model"),
         STEP_MODEL_PROVIDER: (2, "Model provider"),
         STEP_MODEL_NAME: (2, "Model"),
-        STEP_MODEL_FB_PROVIDER: (2, "Fallback provider"),
-        STEP_MODEL_FB_NAME: (2, "Fallback model"),
         STEP_EDIT: (1, "Choose"),
     }
     index, label = order.get(step, (1, "Action"))
@@ -846,6 +842,11 @@ def _wizard_render(draft: TaskDraft, owner_id: int | None = None) -> tuple[str, 
     """Render the current wizard step. Every value shown is derived from the
     wizard draft / the candidate it produces — never invented here."""
     step = draft.step or STEP_ACTION
+    # Legacy model-fallback callback steps no longer exist; map them to the
+    # single model page (which offers only the primary + Automatic Fallback
+    # toggle). This never renders a fallback selector.
+    if step in {"model_fb_provider", "model_fb_name"}:
+        step = STEP_MODEL
     index, label = _step_position(step)
     if draft.editing_task_id:
         header = f"**{sym.OP_EDIT} Editing task #{draft.editing_task_id} {sym.SEPARATOR} {label}**"
@@ -1011,10 +1012,7 @@ def _wizard_render(draft: TaskDraft, owner_id: int | None = None) -> tuple[str, 
             sym.label(sym.OP_BACK, "Back"),
             f"action:taskloom_wizard:step:{_wizard_back_step(draft, back_step)}",
         )
-    elif step in (
-        STEP_MODEL, STEP_MODEL_PROVIDER, STEP_MODEL_NAME,
-        STEP_MODEL_FB_PROVIDER, STEP_MODEL_FB_NAME,
-    ):
+    elif step in (STEP_MODEL, STEP_MODEL_PROVIDER, STEP_MODEL_NAME):
         _render_model_step(builder, lines, draft, step)
     elif step == STEP_SCHEDULE:
         lines.append("Scheduling is required.")
@@ -1172,8 +1170,6 @@ def _wizard_set_action(draft: TaskDraft, key: str) -> TaskDraft:
         delete_after_minutes=0,
         model_mode=task_wizard.task_model_routing.ROUTING_AUTO,
         model_provider="", model_name="", fallback_enabled=False,
-        fallback_scope=task_wizard.task_model_routing.FALLBACK_SCOPE_SAME_PROVIDER,
-        fallback_entries=(), fallback_pick_provider="",
         notice="",
     )
 
@@ -1366,8 +1362,8 @@ async def _wizard_leave(draft: TaskDraft) -> tuple[str, str, list]:
 
 
 def _field_provider(draft: TaskDraft, field: str, raw: str) -> str:
-    """The provider a model-page field refers to, or an empty string."""
-    if field in ("model_provider", "fb_provider"):
+    """The primary provider a model-page field refers to, or an empty string."""
+    if field == "model_provider":
         choices = _provider_choices()
         try:
             return choices[_model_index(raw, len(choices))]["name"]
@@ -1375,8 +1371,6 @@ def _field_provider(draft: TaskDraft, field: str, raw: str) -> str:
             return ""
     if field == "model_name":
         return draft.model_provider
-    if field == "fb_model":
-        return draft.fallback_pick_provider
     return ""
 
 
@@ -1390,36 +1384,28 @@ async def _wizard_action(event, extra: str, chat_id: int):
         if provider:
             # Telegram model pages read the COMPLETE catalog through the same
             # discovery path as the Model Tester, not only the process cache.
-            if field in ("model_provider", "fb_provider"):
+            if field == "model_provider":
                 await _show_loading(event, f"Loading the {provider} model catalog…")
             await _ensure_model_catalog(provider)
         draft = _wizard_apply(draft, field, raw)
         _store(draft)
         return _wizard_render(draft)
     if verb == "step":
-        reset_page = value in (STEP_MODEL_NAME, STEP_MODEL_FB_NAME)
+        target = STEP_MODEL if value in {"model_fb_provider", "model_fb_name"} else value
+        reset_page = target == STEP_MODEL_NAME
         draft = draft.updated(
-            step=value,
+            step=target,
             notice="",
             model_page=0 if reset_page else draft.model_page,
         )
         if reset_page:
-            provider = (
-                draft.fallback_pick_provider
-                if value == STEP_MODEL_FB_NAME
-                else draft.model_provider
-            )
+            provider = draft.model_provider
             await _show_loading(event, f"Loading the {provider} model catalog…")
             await _ensure_model_catalog(provider)
         _store(draft)
         return _wizard_render(draft)
     if verb == "refresh_models":
-        step = value or draft.step
-        provider = (
-            draft.fallback_pick_provider
-            if step == STEP_MODEL_FB_NAME
-            else draft.model_provider
-        )
+        provider = draft.model_provider
         await _show_loading(event, f"Refreshing the {provider} model catalog…")
         entry = await _ensure_model_catalog(provider, refresh=True)
         draft = draft.updated(notice=_refresh_notice(provider, entry))
@@ -1685,7 +1671,11 @@ def _model_index(raw: str, length: int) -> int:
 
 
 def _render_model_step(builder, lines: list[str], draft: TaskDraft, step: str) -> None:
-    """Render the model-routing pages from the draft and the live catalog."""
+    """Render the primary-model pages plus the Automatic Fallback toggle.
+
+    Fallback models are never selectable, listed or ordered here: the toggle
+    enables automatic use of the shared Model Testing pool at runtime.
+    """
     routing = task_wizard.task_model_routing
     manual = draft.model_mode == routing.ROUTING_MANUAL
     if step == STEP_MODEL:
@@ -1697,24 +1687,14 @@ def _render_model_step(builder, lines: list[str], draft: TaskDraft, step: str) -
                 f"**Primary:** {draft.model_provider or '— none —'}"
                 f"/{draft.model_name or '— none —'}"
             )
-            lines.append(f"**Fallback:** {'On' if draft.fallback_enabled else 'Off'}")
+            lines.append(
+                f"**Automatic Fallback:** {'On' if draft.fallback_enabled else 'Off'}"
+            )
             if draft.fallback_enabled:
-                scope = (
-                    "same provider"
-                    if draft.fallback_scope == routing.FALLBACK_SCOPE_SAME_PROVIDER
-                    else "cross-provider"
+                lines.append(
+                    "_When on, eligible models from the shared Model Testing pool "
+                    "are used automatically if the primary model fails._"
                 )
-                lines.append(f"**Scope:** {scope}")
-                lines.append("**Order:**")
-                if draft.model_provider and draft.model_name:
-                    lines.append(f"1. {draft.model_provider}/{draft.model_name} (primary)")
-                for number, (provider, model) in enumerate(draft.fallback_entries, start=2):
-                    lines.append(f"{number}. {provider}/{model}")
-                if not draft.fallback_entries:
-                    lines.append(
-                        "_No manual alternates — uses the shared Model Testing pool "
-                        "while fallback is on._"
-                    )
         problem = task_wizard.routing_problem(draft)
         if problem and manual and draft.model_name:
             lines.append("")
@@ -1731,67 +1711,31 @@ def _render_model_step(builder, lines: list[str], draft: TaskDraft, step: str) -
                 f"action:taskloom_wizard:step:{STEP_MODEL_NAME}",
             )
             builder.add_row(
-                "Fallback: " + ("Off" if draft.fallback_enabled else "On"),
+                "Automatic Fallback: " + ("Turn off" if draft.fallback_enabled else "Turn on"),
                 "action:taskloom_wizard:set:model_fallback:"
                 + ("0" if draft.fallback_enabled else "1"),
             )
-            if draft.fallback_enabled:
-                same_scope = (
-                    draft.fallback_scope == routing.FALLBACK_SCOPE_SAME_PROVIDER
-                )
-                builder.add_row(
-                    "Scope: cross-provider" if same_scope else "Scope: same provider",
-                    "action:taskloom_wizard:set:model_scope:"
-                    + ("cross" if same_scope else "same"),
-                )
-                if len(draft.fallback_entries) < routing.MAX_FALLBACKS:
-                    builder.add_row(
-                        "Add fallback…",
-                        f"action:taskloom_wizard:step:{STEP_MODEL_FB_PROVIDER}",
-                    )
-                for position, (provider, model) in enumerate(draft.fallback_entries):
-                    number = position + 1
-                    lines.append(f"_{number}. {provider}/{model}_")
-                    if position > 0:
-                        builder.add_row(
-                            f"Up {number}",
-                            f"action:taskloom_wizard:set:fb_up:{position}",
-                        )
-                    if position + 1 < len(draft.fallback_entries):
-                        builder.add_row(
-                            f"Down {number}",
-                            f"action:taskloom_wizard:set:fb_down:{position}",
-                        )
-                    builder.add_row(
-                        f"Remove {number}",
-                        f"action:taskloom_wizard:set:fb_del:{position}",
-                    )
         builder.add_row(
             sym.label(sym.OP_BACK, "Back"),
             f"action:taskloom_wizard:step:{_wizard_back_step(draft, STEP_DETAILS)}",
         )
         return
-    if step in (STEP_MODEL_PROVIDER, STEP_MODEL_FB_PROVIDER):
-        fallback = step == STEP_MODEL_FB_PROVIDER
-        lines.append(
-            "Choose the fallback provider." if fallback else "Choose the primary provider."
-        )
+    if step == STEP_MODEL_PROVIDER:
+        lines.append("Choose the primary provider.")
         lines.append("")
         choices = _provider_choices()
         if not choices:
             lines.append("_No AI provider is supported in this build._")
-        verb = "fb_provider" if fallback else "model_provider"
         for index, item in enumerate(choices):
             builder.add_row(
-                item["display_name"], f"action:taskloom_wizard:set:{verb}:{index}"
+                item["display_name"], f"action:taskloom_wizard:set:model_provider:{index}"
             )
         builder.add_row(
             sym.label(sym.OP_BACK, "Back"),
             f"action:taskloom_wizard:step:{STEP_MODEL}",
         )
         return
-    fallback = step == STEP_MODEL_FB_NAME
-    provider = draft.fallback_pick_provider if fallback else draft.model_provider
+    provider = draft.model_provider
     lines.append(f"Choose the exact model from {provider or '—'}.")
     lines.append("")
     models = _model_choices(provider)
@@ -1811,10 +1755,9 @@ def _render_model_step(builder, lines: list[str], draft: TaskDraft, step: str) -
     if not models:
         lines.append("")
         lines.append("_No chat model catalog is available for this provider._")
-    verb = "fb_model" if fallback else "model_name"
     for offset, model in enumerate(page_models):
         index = start + offset
-        builder.add_row(model[:48], f"action:taskloom_wizard:set:{verb}:{index}")
+        builder.add_row(model[:48], f"action:taskloom_wizard:set:model_name:{index}")
     if page > 0:
         builder.add_row(
             sym.label(sym.OP_BACK, "Previous models"),
@@ -1838,6 +1781,11 @@ def _render_model_step(builder, lines: list[str], draft: TaskDraft, step: str) -
 def _apply_model_setting(draft: TaskDraft, field: str, raw: str) -> TaskDraft:
     """Apply ONE model-routing choice; every value comes from the catalog."""
     routing = task_wizard.task_model_routing
+    if field == "model_scope" or field.startswith("fb_"):
+        raise TaskWizardError(
+            "Automatic Fallback selects eligible models automatically; "
+            "fallback models cannot be selected"
+        )
     if field == "model_mode":
         mode = (raw or "").strip()
         if mode == routing.ROUTING_AUTO:
@@ -1846,8 +1794,6 @@ def _apply_model_setting(draft: TaskDraft, field: str, raw: str) -> TaskDraft:
                 model_provider="",
                 model_name="",
                 fallback_enabled=False,
-                fallback_entries=(),
-                fallback_pick_provider="",
                 model_page=0,
                 step=STEP_MODEL,
                 notice="",
@@ -1865,23 +1811,12 @@ def _apply_model_setting(draft: TaskDraft, field: str, raw: str) -> TaskDraft:
     if field == "model_provider":
         choices = _provider_choices()
         provider = choices[_model_index(raw, len(choices))]["name"]
-        entries = draft.fallback_entries
-        notice = ""
-        if draft.fallback_scope == routing.FALLBACK_SCOPE_SAME_PROVIDER:
-            kept = tuple(entry for entry in entries if entry[0] == provider)
-            if len(kept) != len(entries):
-                entries = kept
-                notice = (
-                    "Same-provider fallback removed entries from another "
-                    "provider; add them again or switch the scope."
-                )
         return draft.updated(
             model_provider=provider,
             model_name="",
-            fallback_entries=entries,
             model_page=0,
             step=STEP_MODEL_NAME,
-            notice=notice,
+            notice="",
         )
     if field == "model_name":
         models = _model_choices(draft.model_provider)
@@ -1901,62 +1836,8 @@ def _apply_model_setting(draft: TaskDraft, field: str, raw: str) -> TaskDraft:
         enabled = raw.strip() == "1"
         return draft.updated(
             fallback_enabled=enabled,
-            fallback_entries=draft.fallback_entries if enabled else (),
             step=STEP_MODEL,
             notice="",
-        )
-    if field == "model_scope":
-        scope = routing.FALLBACK_SCOPE_SAME_PROVIDER if raw.strip() in {"same", "same_provider"} else routing.FALLBACK_SCOPE_CROSS_PROVIDER
-        entries = draft.fallback_entries
-        notice = ""
-        if scope == routing.FALLBACK_SCOPE_SAME_PROVIDER:
-            kept = tuple(entry for entry in entries if entry[0] == draft.model_provider)
-            if len(kept) != len(entries):
-                entries = kept
-                notice = "Same-provider scope removed entries from another provider."
-        return draft.updated(
-            fallback_scope=scope, fallback_entries=entries, step=STEP_MODEL, notice=notice
-        )
-    if field == "fb_provider":
-        choices = _provider_choices()
-        provider = choices[_model_index(raw, len(choices))]["name"]
-        if draft.fallback_scope == routing.FALLBACK_SCOPE_SAME_PROVIDER and provider != draft.model_provider:
-            raise TaskWizardError(
-                "same-provider fallback only accepts the primary provider's models"
-            )
-        return draft.updated(
-            fallback_pick_provider=provider,
-            model_page=0,
-            step=STEP_MODEL_FB_NAME,
-            notice="",
-        )
-    if field == "fb_model":
-        models = _model_choices(draft.fallback_pick_provider)
-        model = models[_model_index(raw, len(models))]
-        entries = list(draft.fallback_entries) + [(draft.fallback_pick_provider, model)]
-        trial = draft.updated(
-            fallback_entries=tuple(entries),
-            fallback_pick_provider="",
-            model_page=0,
-            step=STEP_MODEL,
-            notice="",
-        )
-        problem = task_wizard.routing_problem(trial)
-        if problem:
-            raise TaskWizardError(problem)
-        return trial
-    if field in ("fb_up", "fb_down", "fb_del"):
-        entries = list(draft.fallback_entries)
-        position = _model_index(raw, len(entries))
-        if field == "fb_del":
-            entries.pop(position)
-        else:
-            target = position - 1 if field == "fb_up" else position + 1
-            if not 0 <= target < len(entries):
-                raise TaskWizardError("that fallback is already at the edge of the order")
-            entries[position], entries[target] = entries[target], entries[position]
-        return draft.updated(
-            fallback_entries=tuple(entries), step=STEP_MODEL, notice=""
         )
     raise TaskWizardError("unknown model setting")
 

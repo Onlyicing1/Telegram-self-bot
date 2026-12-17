@@ -564,29 +564,42 @@ error.
   capability, never a chat engine). Provider selection and fallback live
   in `backend/ai/providers/`.
 - **Shared automatic model fallback**: `ProviderManager` remains the single
-  owner of selection, retry, cooldown and quarantine. The selected primary
-  model is always tried first. When it fails, the manager tries models proven
-  `AVAILABLE` by Model Testing (`model_tester._feed_production_candidates` →
-  `set_model_candidates`, persisted in the existing `ai_model_candidates:v1`
-  `bot_settings` document and restored at boot). Manual task routes keep their
-  configured primary/fallback order, then append that shared tested pool in a
-  bounded number (at most 3 shared candidates per request). A manual route with
-  fallback enabled uses the shared pool even when its fallback list is empty
-  (such as Task #22) and regardless of the global Automatic Fallback switch;
-  a manual route with fallback off is primary-only and the global Automatic
-  Fallback switch must not override that explicit task choice. Untested,
-  failed, disabled, unconfigured (missing
-  credentials), unavailable, cooling or quarantined models are never selected,
-  and provider capabilities/tools are checked per request. Each candidate
-  decision is logged with `TASK_MODEL_ROUTING_CANDIDATE` and the pool summary
-  with `TASK_MODEL_ROUTING_POOL` (provider/model ids, decisions and reasons
-  only — never prompts, content or credentials). Exhaustion metadata keeps the
+  owner of selection, retry, cooldown and quarantine. A manual Task model route
+  stores only one primary `(provider, model)` plus the Automatic Fallback
+  on/off boolean (`{mode:'manual', provider, model, fallback}`). Task creation,
+  Task editing and the Update Bio flow expose only that on/off toggle (plus
+  primary model selection) — never fallback-model selectors, lists, ordering,
+  scope controls or extra fallback questions. Legacy stored
+  `fallback_scope`/`fallbacks` fields are tolerated on read, ignored by
+  runtime, and stripped by validated writes; they never restrict the shared
+  pool and no database migration is needed. The selected primary model is
+  always tried first. When Automatic Fallback is enabled (both the task toggle
+  and the global Automatic Fallback switch are on), the manager automatically
+  appends eligible candidates proven `AVAILABLE` by Model Testing
+  (`model_tester._feed_production_candidates` → `set_model_candidates`,
+  persisted in the existing `ai_model_candidates:v1` `bot_settings` document
+  and restored at boot). The pool is discovered dynamically on each request,
+  ordered with the primary provider first, deduplicated, excludes the primary,
+  and is bounded to at most 3 shared candidates per request. When either the
+  task toggle or the global Automatic Fallback switch is off, a manual route
+  is primary-only and never switches models; auto routing (`{}`) is governed
+  by the global switch. Untested, failed, disabled, unconfigured (missing
+  credentials), unavailable, cooling, quarantined, tool/JSON-incompatible and
+  already-attempted-in-this-execution models are never selected, and provider
+  capabilities/tools are checked per request. Existing retry, cooldown,
+  quarantine and failure diagnostics are preserved. Each candidate decision is
+  logged with `TASK_MODEL_ROUTING_CANDIDATE` and the pool summary with
+  `TASK_MODEL_ROUTING_POOL` (provider/model ids, decisions and reasons only —
+  never prompts, content or credentials). Exhaustion metadata keeps the
   distinct skip reasons (`cooling_down`, `quarantined`, `disabled`,
   `unhealthy`, `credentials_missing`, model-scoped reasons) and
-  `exhaustion_reasons`. Prepare-ahead execution stores its bounded routing
-  record in mutable `result_metadata.model_routing` together with the prepared
-  action; the occurrence's top-level `model_routing` snapshot stays immutable.
-  The health
+  `exhaustion_reasons`. Routing evidence records the configured primary,
+  `fallback_enabled`, `automatic_fallback_enabled`, the actual provider/model,
+  `fallback_occurred`/`fallback_reason` and bounded attempts; legacy
+  `configured_fallbacks`/`fallback_scope` fields are not emitted. Prepare-ahead
+  execution stores its bounded routing record in mutable
+  `result_metadata.model_routing` together with the prepared action; the
+  occurrence's top-level `model_routing` snapshot stays immutable. The health
   tracker keeps per-provider state AND per-model failure streaks/quarantine:
   repeated consecutive failures quarantine that `(provider, model)` for the
   configured duration; success resets the streak; expiry makes the primary

@@ -1,4 +1,4 @@
-"""Occurrence model-routing snapshot: lifecycle and empty-fallback behavior.
+"""Occurrence model-routing snapshot: lifecycle and shared-pool behavior.
 
 Upstream already stores and uses a per-task routing definition. This suite
 pins the missing persistence step:
@@ -9,8 +9,9 @@ pins the missing persistence step:
       -> execution (snapshot wins; legacy {} reads the task row)
 
 It also pins the provider contract the snapshot relies on: an enabled fallback
-with no configured alternate must not silently use another provider, and a pair
-already attempted in the same execution must never be asked again.
+uses only eligible shared Model Testing candidates (legacy task lists are
+ignored), and a pair already attempted in the same execution must never be
+asked again.
 """
 from __future__ import annotations
 
@@ -78,24 +79,26 @@ def _occurrence(task_id: int, key: str = "k1") -> dict[str, Any]:
 
 
 def _normalized() -> dict[str, Any]:
-    # Reading a STORED route never depends on definition-time validation: the
-    # empty fallback list is preserved for every existing record.
+    # Reading a STORED route never depends on definition-time validation, and
+    # legacy fallback list/scope fields are dropped.
     return routing_contract.normalize_routing(_routing(), require_catalog=False)
 
 
 # ── Definition and occurrence lifecycle ──────────────────────────────────────
 
 
-def test_an_empty_fallback_route_is_valid_and_stays_readable():
+def test_a_legacy_fallback_route_stays_readable_without_list_or_scope():
     normalized = _normalized()
-    assert normalized["provider"] == "gemini"
-    assert normalized["model"] == "gemini-3.5-flash"
-    assert normalized["fallback"] is True
-    assert normalized["fallback_scope"] == "same_provider"
-    assert normalized["fallbacks"] == []
+    assert normalized == {
+        "mode": "manual",
+        "provider": "gemini",
+        "model": "gemini-3.5-flash",
+        "fallback": True,
+    }
+    assert "fallback_scope" not in normalized
+    assert "fallbacks" not in normalized
 
-    # Empty manual fallbacks are valid for new definitions too: the shared
-    # Model Testing pool supplies runtime alternatives when enabled.
+    # New definitions use the same canonical toggle-only route.
     assert routing_contract.normalize_routing(_routing()) == normalized
 
 
@@ -295,7 +298,8 @@ async def test_empty_fallback_never_uses_an_unconfigured_provider():
     assert gemini.calls == ["gemini-3.5-flash"]
     assert other.calls == []
     evidence = response.metadata["routing"]
-    assert evidence["configured_fallbacks"] == []
+    assert "configured_fallbacks" not in evidence
+    assert "fallback_scope" not in evidence
     assert evidence["fallback_occurred"] is False
 
 
@@ -323,6 +327,29 @@ async def test_cross_provider_fallback_uses_only_the_configured_candidate():
     gemini = _FakeProvider("gemini", "default-g", fail_models={"gemini-3.5-flash"})
     other = _FakeProvider("openai", "default-o")
     manager = _manager(gemini, other)
+    route = _routing(
+        fallback_scope="cross_provider",
+        fallbacks=[{"provider": "openai", "model": "gpt-x"}],
+    )
+
+    response = await manager.chat(MESSAGES, tools=[], routing=route)
+
+    # The legacy configured fallback is ignored. Without a shared tested
+    # candidate, Automatic Fallback has no alternative to try.
+    assert response.success is False
+    assert gemini.calls == ["gemini-3.5-flash"]
+    assert other.calls == []
+    evidence = response.metadata["routing"]
+    assert "configured_fallbacks" not in evidence
+    assert evidence["fallback_occurred"] is False
+
+
+@pytest.mark.asyncio
+async def test_cross_provider_fallback_uses_only_an_eligible_shared_candidate():
+    gemini = _FakeProvider("gemini", "default-g", fail_models={"gemini-3.5-flash"})
+    other = _FakeProvider("openai", "default-o")
+    manager = _manager(gemini, other)
+    manager.set_model_candidates("openai", ["gpt-x"])
     route = _routing(
         fallback_scope="cross_provider",
         fallbacks=[{"provider": "openai", "model": "gpt-x"}],

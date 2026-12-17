@@ -534,9 +534,10 @@ async def test_an_attempted_pair_is_excluded_and_reported(monkeypatch):
 async def test_manual_routing_does_not_repeat_a_failed_primary_in_the_next_round(monkeypatch):
     """Per-task routing obeys the same execution-scoped exclusions.
 
-    A task that named its primary and one fallback still regenerates invalid
-    output in bounded rounds; the configured primary must not be asked twice
-    in that occurrence merely because a new round started.
+    A task with Automatic Fallback enabled still regenerates invalid output in
+    bounded rounds; the primary must not be asked twice in that occurrence
+    merely because a new round started, and the eligible shared pool serves
+    the next round.
     """
     monkeypatch.setattr(manager_module, "_RETRY_BACKOFF_SECONDS", 0.0)
     provider = _ScriptedProvider(
@@ -544,13 +545,12 @@ async def test_manual_routing_does_not_repeat_a_failed_primary_in_the_next_round
         responses=[_ok("not json"), _ok(_actions_payload())],
     )
     pm = _manager(provider)
+    pm.set_model_candidates("openai", ["gpt-4o"])
     routing = {
         "mode": "manual",
         "provider": "openai",
         "model": "gpt-4o-mini",
         "fallback": True,
-        "fallback_scope": "same_provider",
-        "fallbacks": [{"provider": "openai", "model": "gpt-4o"}],
     }
     attempted: list[dict[str, Any]] = []
 

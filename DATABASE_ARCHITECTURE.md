@@ -4648,7 +4648,7 @@ Durable owner-scoped AI task definitions for the scheduler. This table exists in
 | `updated_at` | `timestamptz` | NO | `now()` |
 | `terminal_at` | `timestamptz` | YES | Terminal lifecycle timestamp |
 | `ai_instruction` | `text` | YES | Explicit bounded natural-language instruction for future per-occurrence AI preparation; never an executable action; max 4,096 UTF-8 characters in application contract |
-| `model_routing` | `jsonb` | NO | `'{}'`; CHECK `jsonb_typeof(model_routing) = 'object'`. `{}` = auto (the existing owner-wide routing). Manual is `{mode:'manual', provider, model, fallback:<boolean>, fallback_scope:'same_provider'|'cross_provider', fallbacks:[{provider, model}]}`. Added by `20261209000000_add_task_model_routing.sql`; copied ONCE into each new occurrence (§16.2) |
+| `model_routing` | `jsonb` | NO | `'{}'`; CHECK `jsonb_typeof(model_routing) = 'object'`. `{}` = auto (the existing owner-wide routing). Canonical manual is `{mode:'manual', provider, model, fallback:<boolean>}` (primary pair + Automatic Fallback on/off only). Older rows may contain legacy `fallback_scope`/`fallbacks`; the application ignores and strips them on validated reads/writes, and they never restrict the shared Model Testing pool. Added by `20261209000000_add_task_model_routing.sql`; copied ONCE into each new occurrence (§16.2). No migration is needed for the canonical toggle-only contract |
 
 ### Event trigger spec (schedule_type `event`)
 
@@ -4819,14 +4819,20 @@ project. The task-level contract and its catalog validation live in
   history is never overwritten. An occurrence with a non-empty snapshot always
   wins over the task row.
 * **Execution** — `AIActionPreparator` passes the snapshot to
-  `ProviderManager.chat(routing=...)`. The manager treats it as a constraint:
-  it still owns eligibility, cooldown, retry and fallback, but it never adds a
-  provider or model the owner did not configure. A pair already attempted in
-  the same execution is skipped (`attempted_in_this_execution`), and an
-  enabled fallback with no configured alternate attempts the primary only.
-  The response evidence carries the exact `configured_fallbacks` list (empty
-  when none are configured) and `fallback_occurred: false`, so an empty
-  fallback is explicit rather than presented as a fallback attempt.
+  `ProviderManager.chat(routing=...)`. The routing stores only the primary
+  pair and the Automatic Fallback boolean; legacy stored `fallback_scope` and
+  `fallbacks` fields are ignored and never expose a user selection or restrict
+  the pool. The primary is tried first. When Automatic Fallback is enabled
+  (task toggle and global switch both on), the manager appends up to 3 deduped
+  eligible candidates from the dynamic shared Model Testing pool, excluding the
+  primary and any failed, unavailable, cooling, quarantined or incompatible
+  pair; with either toggle off the route is primary-only. A pair already
+  attempted in the same execution is skipped (`attempted_in_this_execution`).
+  The manager still owns eligibility, cooldown and retry. Response evidence
+  records the configured primary, `fallback_enabled`,
+  `automatic_fallback_enabled`, actual provider/model, `fallback_occurred`,
+  `fallback_reason` and bounded attempts; legacy `configured_fallbacks` and
+  `fallback_scope` fields are not emitted.
 
 No historical row was backfilled, and no second scheduler, executor or router
 was added.

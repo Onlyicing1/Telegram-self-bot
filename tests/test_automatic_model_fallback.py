@@ -11,10 +11,10 @@ Model Testing candidate feed and health tracker:
 * model-specific and provider-wide failures keep their actual scope;
 * exhausted fallback returns one bounded, accurate failure;
 * persisted settings apply at runtime;
-* a Task #22-style manual route with fallback enabled and an empty fallback
-  list uses the shared tested-model pool dynamically without a task-row
-  change, while task fallback OFF stays primary-only even when the global
-  setting is ON.
+* a manual route with Automatic Fallback enabled uses the shared tested-model
+  pool dynamically without a task-row change, while either the task toggle
+  OFF or the global Automatic Fallback setting OFF stays primary-only;
+* legacy stored fallback lists are ignored and never restrict the pool.
 """
 from __future__ import annotations
 
@@ -151,8 +151,6 @@ def _manual(pm: ProviderManager, provider: str, model: str, **overrides: Any) ->
         "provider": provider,
         "model": model,
         "fallback": False,
-        "fallback_scope": "same_provider",
-        "fallbacks": [],
     }
     route.update(overrides)
     return route
@@ -164,8 +162,6 @@ def _task22_route() -> dict[str, Any]:
         "provider": "gemini",
         "model": "gemini-3.5-flash",
         "fallback": True,
-        "fallback_scope": "same_provider",
-        "fallbacks": [],
     }
 
 
@@ -259,7 +255,7 @@ async def test_untested_and_unsuccessful_models_are_never_selected():
     )
 
     response = await pm.chat(
-        MESSAGES, routing=_manual(pm, "p", "primary", fallback=True, fallbacks=[])
+        MESSAGES, routing=_manual(pm, "p", "primary", fallback=True)
     )
 
     assert response.success is False
@@ -442,7 +438,7 @@ async def test_fallback_exhaustion_is_bounded_and_accurate():
     )
 
     response = await pm.chat(
-        MESSAGES, routing=_manual(pm, "p", "primary", fallback=True, fallbacks=[])
+        MESSAGES, routing=_manual(pm, "p", "primary", fallback=True)
     )
 
     assert response.success is False
@@ -481,7 +477,8 @@ async def test_task22_manual_route_with_empty_fallbacks_uses_shared_tested_pool(
         ("openai", "gpt-tested"),
     ]
     assert response.metadata["routing"]["configured_model"] == "gemini-3.5-flash"
-    assert response.metadata["routing"]["configured_fallbacks"] == []
+    assert "configured_fallbacks" not in response.metadata["routing"]
+    assert "fallback_scope" not in response.metadata["routing"]
     assert response.metadata["routing"]["fallback_occurred"] is True
 
 
@@ -553,7 +550,7 @@ async def test_shared_pool_is_dynamic_and_never_frozen_into_the_task_route():
         probe=probe,
     )
     pm = _manager(gemini, groq)
-    route = _task22_route()  # empty fallbacks
+    route = _task22_route()  # canonical toggle-only route
 
     _feed(
         pm,
@@ -574,11 +571,12 @@ async def test_shared_pool_is_dynamic_and_never_frozen_into_the_task_route():
     second = await pm.chat(MESSAGES, routing=route)
     assert second.success is True
     assert probe.calls[-1] == ("groq", "groq-new")
-    assert route["fallbacks"] == []
+    assert "fallbacks" not in route
+    assert route["fallback"] is True
 
 
 @pytest.mark.asyncio
-async def test_configured_legacy_fallback_list_still_runs_when_global_pool_is_off():
+async def test_legacy_fallback_list_is_ignored_when_global_pool_is_off():
     probe = _Probe()
     p = _Provider(
         "p",
@@ -593,13 +591,42 @@ async def test_configured_legacy_fallback_list_still_runs_when_global_pool_is_of
     )
     legacy_route = _manual(
         pm, "p", "primary", fallback=True,
+        fallback_scope="same_provider",
+        fallbacks=[{"provider": "p", "model": "legacy"}],
+    )
+
+    response = await pm.chat(MESSAGES, routing=legacy_route)
+
+    assert response.success is False
+    assert probe.calls == [("p", "primary")]
+    assert response.metadata["routing"]["fallback_occurred"] is False
+
+
+@pytest.mark.asyncio
+async def test_legacy_fallback_list_is_ignored_when_enabled_and_shared_pool_runs():
+    probe = _Probe()
+    p = _Provider(
+        "p",
+        "primary",
+        responses={
+            "primary": [_model_not_found()],
+            "legacy": [_ok()],
+            "shared": [_ok()],
+        },
+        probe=probe,
+    )
+    pm = _manager(p)
+    _feed(pm, [_available("p", "shared")], [_Status("p", "primary")])
+    legacy_route = _manual(
+        pm, "p", "primary", fallback=True,
+        fallback_scope="cross_provider",
         fallbacks=[{"provider": "p", "model": "legacy"}],
     )
 
     response = await pm.chat(MESSAGES, routing=legacy_route)
 
     assert response.success is True
-    assert probe.calls == [("p", "primary"), ("p", "legacy")]
+    assert probe.calls == [("p", "primary"), ("p", "shared")]
     assert response.metadata["routing"]["fallback_occurred"] is True
 
 

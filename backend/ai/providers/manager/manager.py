@@ -80,9 +80,9 @@ _TOOL_INCOMPATIBLE_MAX = 256
 #: HTTP 413 is a request-size rejection (context window), a different category
 #: from a token-per-minute budget: only the pair is marked, never the provider.
 _REQUEST_TOO_LARGE_STATUS = 413
-#: Shared Model Testing candidates appended after a manual route's configured
-#: pairs are capped per request. Bounded fan-out: an empty fallback list may
-#: use the shared AVAILABLE pool, but never tries every tested model.
+#: Shared Model Testing candidates appended after a manual route's primary
+#: are capped per request. Bounded fan-out: Automatic Fallback uses the shared
+#: AVAILABLE pool, but never tries every tested model.
 _MAX_SHARED_ROUTING_CANDIDATES = 3
 #: Distinct models of ONE provider failing inside this window is provider
 #: evidence, not a model-specific problem.
@@ -301,22 +301,14 @@ class ProviderManager:
 
         shared_fallback_pairs: set[tuple[str, str]] = set()
         if routing is not None:
-            # The task's configured pairs come first, in order. The shared
-            # Model Testing AVAILABLE pool extends the list AFTER them only
-            # when the task's own fallback flag is enabled (even with
-            # fallbacks=[]). The global Automatic Fallback switch governs
-            # automatic routing and must never override an explicit task OFF:
-            # a disabled task route is primary-only regardless of that setting.
-            configured_pairs = set(
-                (routing["provider"], routing["model"])
-            )
-            if routing.get("fallback"):
-                configured_pairs.update(
-                    (item["provider"], item["model"])
-                    for item in routing.get("fallbacks") or []
-                )
+            # Automatic Fallback is a single task toggle. When on AND the
+            # global Automatic Fallback switch is on, eligible shared Model
+            # Testing AVAILABLE candidates extend the primary; legacy stored
+            # fallback lists/scopes are ignored. When either toggle is off,
+            # the route is primary-only.
+            primary_pair = (routing["provider"], routing["model"])
             manual_fallback = bool(routing.get("fallback"))
-            include_shared = manual_fallback
+            include_shared = manual_fallback and auto_fallback_enabled
             eligible, matrix = self._routing_eligible(
                 routing, needs_tools, needs_json, matrix, excluded,
                 include_shared=include_shared,
@@ -324,17 +316,15 @@ class ProviderManager:
             shared_candidates = [
                 pair for pair in self._automatic_fallback_pairs(
                     priority_provider=routing["provider"]
-                ) if pair not in configured_pairs
+                ) if pair != primary_pair
             ]
             if include_shared:
                 shared_fallback_pairs = set(shared_candidates)
             logger.info(
                 "TASK_MODEL_ROUTING_POOL provider=%s model=%s fallback=%s "
-                "configured_fallbacks=%d shared_enabled=%s shared_pool=%d "
-                "eligible=%d skipped=%d",
+                "shared_enabled=%s shared_pool=%d eligible=%d skipped=%d",
                 str(routing["provider"])[:64], str(routing["model"])[:120],
                 str(manual_fallback).lower(),
-                len(routing.get("fallbacks") or []),
                 str(include_shared).lower(),
                 len(shared_candidates) if include_shared else 0,
                 len(eligible),
@@ -342,25 +332,7 @@ class ProviderManager:
             )
             first = routing["provider"]
             if not eligible:
-                from backend.ai.task_model_routing import (
-                    routing_pairs as _routing_pairs,
-                )
-
                 reason = self._manual_failure_reason(matrix, routing)
-                configured = set(_routing_pairs(routing))
-                fallback_pairs = configured - {(routing["provider"], routing["model"])}
-                # Only a CONFIGURED fallback that was already attempted earlier
-                # in this execution makes the pool exhausted. An empty
-                # configured fallback list is "no remaining candidate", never
-                # a fabricated fallback exhaustion.
-                exhausted = bool(fallback_pairs) and all(
-                    any(
-                        (entry.get("provider"), entry.get("model")) == pair
-                        and entry.get("reason") == "attempted_in_this_execution"
-                        for entry in matrix
-                    )
-                    for pair in fallback_pairs
-                )
                 skipped_reasons = sorted({
                     str(entry.get("reason"))[:80]
                     for entry in matrix
@@ -382,7 +354,7 @@ class ProviderManager:
                     metadata={
                         "reason": reason,
                         "failure_reason": reason,
-                        "fallback_exhausted": exhausted,
+                        "fallback_exhausted": False,
                         "exhaustion_reasons": skipped_reasons,
                         "provider_matrix": matrix,
                     },
@@ -1440,32 +1412,27 @@ class ProviderManager:
         auto_fallback: bool = True,
         include_shared: bool | None = None,
     ) -> tuple[list[tuple[float, str, str, BaseProvider]], list[dict[str, Any]]]:
-        """The configured attempts, in order, plus the shared fallback pool.
+        """The primary attempt plus eligible shared Model Testing candidates.
 
-        Same-provider scope keeps only the primary provider's configured
-        entries; cross-provider scope keeps the configured order. Available
-        Model Testing pairs are appended after the configured pairs (deduped)
-        in a bounded number only when the task's fallback flag is enabled, so
-        a manual route with an empty fallback list still has a shared tested
-        pool while a disabled task route stays primary-only. Capabilities,
+        The primary pair is always first. When the task's Automatic Fallback
+        toggle and the global Automatic Fallback switch are both on, deduped
+        AVAILABLE Model Testing pairs are appended in a bounded number (never
+        the primary, never legacy configured lists). Capabilities,
         credentials/provider enablement, health, model cooldown/quarantine,
         tool compatibility and execution-scoped exclusions are checked per
         pair before any call.
         """
         from backend.ai.providers.manager.health import ProviderHealthState
-        from backend.ai.task_model_routing import (
-            FALLBACK_SCOPE_SAME_PROVIDER,
-            routing_pairs,
-        )
+        from backend.ai.task_model_routing import routing_pairs
 
         if include_shared is None:
             include_shared = auto_fallback
-        include_shared = bool(include_shared and routing.get("fallback"))
-        pairs = routing_pairs(routing)
-        if routing.get("fallback_scope") == FALLBACK_SCOPE_SAME_PROVIDER:
-            primary_provider = routing["provider"]
-            pairs = [(p, m) for p, m in pairs if p == primary_provider]
-        configured = list(pairs)
+        include_shared = bool(
+            include_shared
+            and routing.get("fallback")
+            and self._fallback_settings.get("enabled", True)
+        )
+        configured = list(routing_pairs(routing))
         shared_candidates: list[tuple[str, str]] = []
         if include_shared:
             primary_pair = (routing["provider"], routing["model"])
@@ -1553,11 +1520,11 @@ class ProviderManager:
 
     @staticmethod
     def _manual_failure_reason(matrix: list[dict[str, Any]], routing: dict[str, Any]) -> str:
-        """The precise reason NO configured candidate is runnable.
+        """The precise reason NO persisted primary candidate is runnable.
 
-        Only the configured pairs count. Actual request failures are reported
-        by the exhaustion path; here every candidate was skipped before any
-        request, so the most specific skip wins.
+        Only the persisted primary counts here. Actual request failures are
+        reported by the exhaustion path; here every candidate was skipped
+        before any request, so the most specific skip wins.
         """
         from backend.ai.task_model_routing import (
             ROUTING_REASON_ATTEMPTED,
@@ -1632,11 +1599,6 @@ class ProviderManager:
             "configured_provider": routing["provider"],
             "configured_model": routing["model"],
             "fallback_enabled": bool(routing.get("fallback")),
-            "fallback_scope": routing.get("fallback_scope", ""),
-            "configured_fallbacks": [
-                f"{item['provider']}/{item['model']}"
-                for item in routing.get("fallbacks") or []
-            ],
             "automatic_fallback_enabled": bool(
                 self._fallback_settings.get("enabled", True)
             ),
@@ -2095,23 +2057,16 @@ class ProviderManager:
 
         errors = list(failures or [])
         matrix = list(matrix or [])
-        configured_fallbacks = bool(
-            routing is not None
-            and routing.get("fallback")
-            and routing.get("fallbacks")
-        )
-        # Manual routing: an empty configured fallback list is NOT exhaustion
-        # unless the shared tested-model pool was actually attempted and also
-        # failed. Then the pool is genuinely exhausted.
-        if routing is not None and not configured_fallbacks and automatic_fallback_attempted:
+        # Manual routing: the shared tested-model pool is the only source of
+        # alternatives. It is genuine exhaustion only when at least one shared
+        # candidate was actually attempted and failed; otherwise the primary
+        # was the only allowed candidate.
+        if routing is not None and automatic_fallback_attempted:
             reason = ROUTING_REASON_REQUEST_FAILED
             exhausted = True
-        elif routing is not None and not configured_fallbacks:
+        elif routing is not None:
             reason = ROUTING_REASON_NO_CANDIDATE
             exhausted = False
-        elif routing is not None:
-            reason = ROUTING_REASON_REQUEST_FAILED
-            exhausted = True
         else:
             reason = "all_providers_failed"
             exhausted = True

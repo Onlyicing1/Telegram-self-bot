@@ -66,12 +66,11 @@ STEP_DETAILS = "details"
 STEP_SCHEDULE = "schedule"
 STEP_REVIEW = "review"
 # Per-task model routing pages. Auto needs no page; manual walks provider ->
-# model, and the fallback list walks the same two pages per added entry.
+# primary model. Fallback alternatives are automatic, so there are no fallback
+# provider/model pages or selectors.
 STEP_MODEL = "model"
 STEP_MODEL_PROVIDER = "model_provider"
 STEP_MODEL_NAME = "model_name"
-STEP_MODEL_FB_PROVIDER = "model_fb_provider"
-STEP_MODEL_FB_NAME = "model_fb_name"
 # EDIT-mode hub: the entry step of the editor, where each row jumps straight to
 # the field it names (never used by the creation flow).
 STEP_EDIT = "edit"
@@ -207,18 +206,14 @@ class TaskDraft:
     post_send: str = POST_SEND_KEEP
     delete_after_minutes: int = 0
     # Per-task AI model routing. ``auto`` keeps the existing default routing;
-    # ``manual`` names one provider/model and an optional ordered fallback.
-    # Every value is validated against the provider catalog before it can be
-    # stored — nothing is hardcoded here.
+    # ``manual`` names one primary provider/model plus the Automatic Fallback
+    # on/off toggle. Fallback models are never selected or stored here — the
+    # runtime uses the shared Model Testing pool when the toggle is on. Every
+    # value is validated against the provider catalog before it can be stored.
     model_mode: str = task_model_routing.ROUTING_AUTO
     model_provider: str = ""
     model_name: str = ""
     fallback_enabled: bool = False
-    fallback_scope: str = task_model_routing.FALLBACK_SCOPE_SAME_PROVIDER
-    fallback_entries: tuple[tuple[str, str], ...] = ()
-    #: Provider chosen on the "Add fallback" provider page, waiting for its
-    #: model page. UI state only — never persisted.
-    fallback_pick_provider: str = ""
     #: Page of the provider's complete model list currently shown. UI state
     #: only: the catalog is never truncated, and pagination makes every model
     #: reachable inside Telegram's bounded keyboard.
@@ -335,11 +330,6 @@ def draft_routing(draft: TaskDraft) -> dict[str, Any]:
         "provider": draft.model_provider,
         "model": draft.model_name,
         "fallback": bool(draft.fallback_enabled),
-        "fallback_scope": draft.fallback_scope,
-        "fallbacks": [
-            {"provider": provider, "model": model}
-            for provider, model in draft.fallback_entries
-        ],
     }
 
 
@@ -762,13 +752,6 @@ def draft_from_task(task: Any, *, step: str = STEP_SCHEDULE) -> TaskDraft:
         model_provider=stored_routing.get("provider", ""),
         model_name=stored_routing.get("model", ""),
         fallback_enabled=bool(stored_routing.get("fallback")),
-        fallback_scope=stored_routing.get(
-            "fallback_scope", task_model_routing.FALLBACK_SCOPE_SAME_PROVIDER
-        ),
-        fallback_entries=tuple(
-            (item["provider"], item["model"])
-            for item in stored_routing.get("fallbacks") or []
-        ),
         editing_task_id=int(getattr(task, "id", 0) or 0),
         editing_version=int(getattr(task, "version", 1) or 1),
     )
@@ -844,7 +827,7 @@ def review_lines(
         routing = draft_routing(draft)
         if routing:
             lines.append((
-                "Fallback",
+                "Automatic Fallback",
                 "On" if routing["fallback"] else "Off",
             ))
     else:
