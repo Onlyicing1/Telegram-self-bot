@@ -1,11 +1,21 @@
-"""Focused tests for the Telethon transport byte instrumentation."""
+"""Focused offline tests for Telethon stream byte instrumentation.
+
+The transport tests use a local loopback server with real TCPFull framing.
+They never open a connection to Telegram.
+"""
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import inspect
 import logging
+import struct
+from zlib import crc32
 
 import pytest
+from telethon import TelegramClient
 from telethon.network.connection.tcpfull import ConnectionTcpFull
+from telethon.sessions import StringSession
 
 from backend.runtime import telethon_traffic as traffic
 
@@ -16,132 +26,313 @@ _LOGGERS = {
 }
 
 
-def _connection() -> ConnectionTcpFull:
-    return ConnectionTcpFull("127.0.0.1", 443, 2, loggers=_LOGGERS)
+def _frame(payload: bytes, seq: int = 0) -> bytes:
+    body = struct.pack("<ii", len(payload) + 12, seq) + payload
+    return body + struct.pack("<I", crc32(body))
 
 
-class _FakeSender:
-    def __init__(self) -> None:
-        self._connection = None
-
-    async def connect(self, connection):
-        self._connection = connection
-        return True
+async def _read_frame(reader: asyncio.StreamReader) -> bytes:
+    header = await reader.readexactly(8)
+    length, _seq = struct.unpack("<ii", header)
+    body = await reader.readexactly(length - 8)
+    return body[:-4]
 
 
-class _FakeClient:
-    _connection = ConnectionTcpFull
-
-    def __init__(self) -> None:
-        self._sender = _FakeSender()
-
-
-class _CdnHost(_FakeClient):
-    def __init__(self) -> None:
-        super().__init__()
-        self.cdn_client = _FakeClient()
-
-    async def _get_cdn_client(self, cdn_redirect):
-        return self.cdn_client
+async def _finish(writer: asyncio.StreamWriter) -> None:
+    writer.close()
+    with contextlib.suppress(Exception):
+        await writer.wait_closed()
 
 
-@pytest.mark.asyncio
-async def test_outbound_and_inbound_counted_independently():
-    traffic._reset()
-    conn = _connection()
-    assert traffic.instrument_connection(traffic.ROLE_SELF, conn) is True
-    conn._connected = True
+@contextlib.asynccontextmanager
+async def _server(handler):
+    server = await asyncio.start_server(handler, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        yield port
+    finally:
+        server.close()
+        await server.wait_closed()
 
-    await conn.send(b"o" * 13)
-    assert traffic._snapshot()["self"] == {
-        "outbound_bytes": 13,
-        "inbound_bytes": 0,
-    }
 
-    await conn._recv_queue.put((b"i" * 7, None))
-    assert await conn.recv() == b"i" * 7
-    assert traffic._snapshot()["self"] == {
-        "outbound_bytes": 13,
-        "inbound_bytes": 7,
-    }
+async def _keep_open_until_client_closes(reader: asyncio.StreamReader) -> None:
+    with contextlib.suppress(Exception):
+        await reader.read(1)
 
 
 @pytest.mark.asyncio
-async def test_factory_wraps_every_connection_once():
+async def test_outbound_and_inbound_count_framed_stream_bytes():
     traffic._reset()
-    client = _FakeClient()
+    received = asyncio.get_running_loop().create_future()
+
+    async def handler(reader, writer):
+        try:
+            payload = await _read_frame(reader)
+            received.set_result(payload)
+            writer.write(_frame(b"i" * 7, seq=1))
+            await writer.drain()
+            await _keep_open_until_client_closes(reader)
+        except Exception:
+            pass
+        finally:
+            await _finish(writer)
+
+    async with _server(handler) as port:
+        conn = ConnectionTcpFull("127.0.0.1", port, 2, loggers=_LOGGERS)
+        assert traffic.instrument_connection(traffic.ROLE_SELF, conn) is True
+        await conn.connect()
+        try:
+            await conn.send(b"o" * 13)
+            assert await asyncio.wait_for(received, timeout=3) == b"o" * 13
+            assert await asyncio.wait_for(conn.recv(), timeout=3) == b"i" * 7
+            snapshot = traffic._snapshot()
+            assert snapshot["self"] == {
+                "outbound_bytes": 13 + 12,
+                "inbound_bytes": 7 + 12,
+            }
+            assert snapshot["helper"] == {
+                "outbound_bytes": 0,
+                "inbound_bytes": 0,
+            }
+        finally:
+            await conn.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_self_and_helper_roles_are_counted_separately():
+    traffic._reset()
+
+    async def handler(reader, writer):
+        try:
+            payload = await _read_frame(reader)
+            writer.write(_frame(b"r" * (len(payload) + 1), seq=1))
+            await writer.drain()
+            await _keep_open_until_client_closes(reader)
+        except Exception:
+            pass
+        finally:
+            await _finish(writer)
+
+    async with _server(handler) as port:
+        self_conn = ConnectionTcpFull("127.0.0.1", port, 2, loggers=_LOGGERS)
+        helper_conn = ConnectionTcpFull("127.0.0.1", port, 2, loggers=_LOGGERS)
+        assert traffic.instrument_connection(traffic.ROLE_SELF, self_conn) is True
+        assert (
+            traffic.instrument_connection(traffic.ROLE_HELPER, helper_conn)
+            is True
+        )
+
+        async def exchange(conn, payload):
+            await conn.connect()
+            try:
+                await conn.send(payload)
+                return await asyncio.wait_for(conn.recv(), timeout=3)
+            finally:
+                await conn.disconnect()
+
+        self_result, helper_result = await asyncio.gather(
+            exchange(self_conn, b"self"),
+            exchange(helper_conn, b"helper123"),
+        )
+        assert self_result == b"rrrrr"
+        assert helper_result == b"rrrrrrrrrr"
+
+        snapshot = traffic._snapshot()
+        assert snapshot["self"] == {
+            "outbound_bytes": 4 + 12,
+            "inbound_bytes": 5 + 12,
+        }
+        assert snapshot["helper"] == {
+            "outbound_bytes": 9 + 12,
+            "inbound_bytes": 10 + 12,
+        }
+
+
+@pytest.mark.asyncio
+async def test_reconnect_reinstalls_counters_on_new_streams_without_duplicates():
+    traffic._reset()
+    seen_payloads = []
+    connection_count = 0
+
+    async def handler(reader, writer):
+        nonlocal connection_count
+        try:
+            payload = await _read_frame(reader)
+            seen_payloads.append(payload)
+            connection_count += 1
+            response = bytes([connection_count]) * (5 + connection_count)
+            writer.write(_frame(response, seq=1))
+            await writer.drain()
+            await _keep_open_until_client_closes(reader)
+        except Exception:
+            pass
+        finally:
+            await _finish(writer)
+
+    async with _server(handler) as port:
+        conn = ConnectionTcpFull("127.0.0.1", port, 2, loggers=_LOGGERS)
+        assert traffic.instrument_connection(traffic.ROLE_SELF, conn) is True
+
+        await conn.connect()
+        await conn.send(b"first")
+        assert await asyncio.wait_for(conn.recv(), timeout=3) == b"\x01" * 6
+        await conn.disconnect()
+
+        await conn.connect()
+        try:
+            await conn.send(b"second!")
+            assert await asyncio.wait_for(conn.recv(), timeout=3) == b"\x02" * 7
+            snapshot = traffic._snapshot()
+            assert seen_payloads == [b"first", b"second!"]
+            assert snapshot["self"] == {
+                "outbound_bytes": (5 + 12) + (7 + 12),
+                "inbound_bytes": (6 + 12) + (7 + 12),
+            }
+        finally:
+            await conn.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_instrumenting_live_connection_counts_the_current_stream():
+    traffic._reset()
+
+    async def handler(reader, writer):
+        try:
+            payload = await _read_frame(reader)
+            writer.write(_frame(payload, seq=1))
+            await writer.drain()
+            await _keep_open_until_client_closes(reader)
+        except Exception:
+            pass
+        finally:
+            await _finish(writer)
+
+    async with _server(handler) as port:
+        conn = ConnectionTcpFull("127.0.0.1", port, 2, loggers=_LOGGERS)
+        await conn.connect()
+        try:
+            assert traffic.instrument_connection(traffic.ROLE_SELF, conn) is True
+            await conn.send(b"live")
+            assert await asyncio.wait_for(conn.recv(), timeout=3) == b"live"
+            assert traffic._snapshot()["self"] == {
+                "outbound_bytes": 4 + 12,
+                "inbound_bytes": 4 + 12,
+            }
+        finally:
+            await conn.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_client_connection_class_is_counted_and_set_proxy_stays_valid():
+    traffic._reset()
+    client = TelegramClient(StringSession(), 12345, "test-hash")
+    assert isinstance(client._connection, type)
     assert traffic.instrument_client(traffic.ROLE_SELF, client) is True
 
-    first = client._connection("127.0.0.1", 443, 2, loggers=_LOGGERS)
-    second = client._connection("127.0.0.1", 443, 4, loggers=_LOGGERS)
+    wrapped = client._connection
+    assert isinstance(wrapped, type)
+    assert issubclass(wrapped, ConnectionTcpFull)
+    assert wrapped._lifeos_traffic_class_role == traffic.ROLE_SELF
+    assert traffic.instrument_client(traffic.ROLE_SELF, client) is True
+    assert client._connection is wrapped
+    assert traffic.instrument_client(traffic.ROLE_HELPER, client) is False
+
+    # The existing Telethon set_proxy path calls issubclass(self._connection, ...).
+    client.set_proxy(None)
+
+    first = wrapped("127.0.0.1", 443, 2, loggers=_LOGGERS)
+    second = wrapped("127.0.0.1", 443, 4, loggers=_LOGGERS)
     assert first is not second
     assert first._lifeos_traffic_role == traffic.ROLE_SELF
     assert second._lifeos_traffic_role == traffic.ROLE_SELF
-
-    first._connected = True
-    second._connected = True
-    await first.send(b"a" * 3)
-    first._send_queue.get_nowait()
-    await second.send(b"b" * 4)
-    second._send_queue.get_nowait()
-    assert traffic._snapshot()["self"]["outbound_bytes"] == 7
-
-    # Re-instrumenting the client and the same connection must not double count.
-    assert traffic.instrument_client(traffic.ROLE_SELF, client) is True
     assert traffic.instrument_connection(traffic.ROLE_SELF, first) is True
-    await first.send(b"c" * 2)
-    first._send_queue.get_nowait()
-    assert traffic._snapshot()["self"]["outbound_bytes"] == 9
+    assert traffic.instrument_connection(traffic.ROLE_HELPER, first) is False
 
 
 @pytest.mark.asyncio
-async def test_a_connection_is_counted_for_exactly_one_role():
+async def test_factory_created_connection_counts_exactly_once():
     traffic._reset()
-    conn = _connection()
-    assert traffic.instrument_connection(traffic.ROLE_SELF, conn) is True
-    assert traffic.instrument_connection(traffic.ROLE_HELPER, conn) is False
-    conn._connected = True
-    await conn.send(b"x" * 5)
-    conn._send_queue.get_nowait()
 
-    snapshot = traffic._snapshot()
-    assert snapshot["self"]["outbound_bytes"] == 5
-    assert snapshot["helper"]["outbound_bytes"] == 0
+    async def handler(reader, writer):
+        try:
+            payload = await _read_frame(reader)
+            writer.write(_frame(b"z" * 3, seq=1))
+            await writer.drain()
+            await _keep_open_until_client_closes(reader)
+        except Exception:
+            pass
+        finally:
+            await _finish(writer)
+
+    async with _server(handler) as port:
+        client = TelegramClient(StringSession(), 12345, "test-hash")
+        assert traffic.instrument_client(traffic.ROLE_SELF, client) is True
+        conn = client._connection("127.0.0.1", port, 2, loggers=_LOGGERS)
+        await conn.connect()
+        try:
+            await conn.send(b"factory")
+            assert await asyncio.wait_for(conn.recv(), timeout=3) == b"zzz"
+            assert traffic._snapshot()["self"] == {
+                "outbound_bytes": 7 + 12,
+                "inbound_bytes": 3 + 12,
+            }
+        finally:
+            await conn.disconnect()
 
 
 @pytest.mark.asyncio
-async def test_failed_send_is_not_counted():
+async def test_cdn_client_connections_use_the_parent_role_once():
     traffic._reset()
+
+    class _FakeClient:
+        _connection = ConnectionTcpFull
+
+        def __init__(self):
+            self._sender = type("Sender", (), {"_connection": None})()
+
+    class _CdnHost(_FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.cdn_client = _FakeClient()
+
+        async def _get_cdn_client(self, cdn_redirect):
+            return self.cdn_client
+
+    host = _CdnHost()
+    assert traffic.instrument_client(traffic.ROLE_SELF, host) is True
+    cdn_client = await host._get_cdn_client(object())
+    assert cdn_client is host.cdn_client
+    assert isinstance(cdn_client._connection, type)
+    assert issubclass(cdn_client._connection, ConnectionTcpFull)
+    conn = cdn_client._connection("127.0.0.1", 443, 2, loggers=_LOGGERS)
+    assert conn._lifeos_traffic_role == traffic.ROLE_SELF
+    assert traffic.instrument_client(traffic.ROLE_HELPER, cdn_client) is False
+
+
+@pytest.mark.asyncio
+async def test_failed_writer_does_not_count_and_propagates():
+    traffic._reset()
+
+    class _BrokenWriter:
+        def write(self, data):
+            raise ConnectionError("closed")
 
     class _BrokenConnection:
-        async def send(self, data):
-            raise ConnectionError("closed")
+        def __init__(self):
+            self._connected = False
+            self._reader = None
+            self._writer = None
 
-        async def recv(self):
-            raise ConnectionError("closed")
+        async def _connect(self, timeout=None, ssl=None):
+            self._writer = _BrokenWriter()
+            self._connected = True
 
     conn = _BrokenConnection()
     assert traffic.instrument_connection(traffic.ROLE_SELF, conn) is True
+    await conn._connect()
     with pytest.raises(ConnectionError):
-        await conn.send(b"never sent")
+        conn._writer.write(b"never written")
     assert traffic._snapshot()["self"]["outbound_bytes"] == 0
-
-
-@pytest.mark.asyncio
-async def test_cdn_client_connections_are_counted_once():
-    traffic._reset()
-    host = _CdnHost()
-    assert traffic.instrument_client(traffic.ROLE_SELF, host) is True
-
-    cdn_client = await host._get_cdn_client(object())
-    assert cdn_client is host.cdn_client
-    conn = cdn_client._connection("127.0.0.1", 443, 2, loggers=_LOGGERS)
-    assert conn._lifeos_traffic_role == traffic.ROLE_SELF
-
-    conn._connected = True
-    await conn.send(b"d" * 11)
-    conn._send_queue.get_nowait()
-    assert traffic._snapshot()["self"]["outbound_bytes"] == 11
 
 
 def test_interval_aggregation_and_reset(caplog):
@@ -157,6 +348,7 @@ def test_interval_aggregation_and_reset(caplog):
 
     with caplog.at_level(logging.INFO, logger=traffic.__name__):
         snapshot = traffic.maybe_emit(now=1300.0)
+        assert traffic.maybe_emit(now=1301.0) is None
 
     assert snapshot is not None
     assert snapshot["interval_s"] == pytest.approx(300.0)
@@ -167,37 +359,70 @@ def test_interval_aggregation_and_reset(caplog):
         for record in caplog.records
         if record.getMessage().startswith("TELETHON_TRAFFIC")
     ]
-    assert len(lines) == 1
-    assert "interval_s=300.0" in lines[0]
-    assert "self_outbound_bytes=120" in lines[0]
-    assert "helper_inbound_bytes=45" in lines[0]
+    assert lines == [
+        "TELETHON_TRAFFIC interval_s=300.0 outbound_bytes=125 "
+        "inbound_bytes=75 total_bytes=200 self_outbound_bytes=120 "
+        "self_inbound_bytes=30 helper_outbound_bytes=5 "
+        "helper_inbound_bytes=45"
+    ]
+    assert traffic._snapshot() == {
+        "self": {"outbound_bytes": 0, "inbound_bytes": 0},
+        "helper": {"outbound_bytes": 0, "inbound_bytes": 0},
+    }
 
-    assert traffic._snapshot()["self"] == {
-        "outbound_bytes": 0,
-        "inbound_bytes": 0,
-    }
-    assert traffic._snapshot()["helper"] == {
-        "outbound_bytes": 0,
-        "inbound_bytes": 0,
-    }
-    assert traffic.maybe_emit(now=1301.0) is None
+    traffic._add(traffic.ROLE_HELPER, "inbound_bytes", 9)
+    second = traffic.maybe_emit(now=1600.0)
+    assert second is not None
+    assert second["outbound_bytes"] == 0
+    assert second["inbound_bytes"] == 9
+    assert traffic._snapshot()["helper"]["inbound_bytes"] == 0
 
 
 @pytest.mark.asyncio
-async def test_log_contains_no_payload(caplog):
+async def test_log_contains_only_bounded_byte_totals(caplog):
     traffic._reset()
-    conn = _connection()
-    traffic.instrument_connection(traffic.ROLE_SELF, conn)
-    conn._connected = True
-    secret = b"secret-payload-do-not-log-7f31c9"
-    await conn.send(secret)
+    secret_out = b"secret-outbound-payload-7f31c9"
+    secret_in = b"secret-inbound-payload-9a02e4"
 
-    traffic._last_report_at = 2000.0
-    with caplog.at_level(logging.INFO, logger=traffic.__name__):
-        traffic.maybe_emit(now=2300.0)
+    async def handler(reader, writer):
+        try:
+            await _read_frame(reader)
+            writer.write(_frame(secret_in, seq=1))
+            await writer.drain()
+            await _keep_open_until_client_closes(reader)
+        except Exception:
+            pass
+        finally:
+            await _finish(writer)
 
-    assert "secret-payload-do-not-log" not in caplog.text
-    assert f"outbound_bytes={len(secret)}" in caplog.text
+    async with _server(handler) as port:
+        conn = ConnectionTcpFull("127.0.0.1", port, 2, loggers=_LOGGERS)
+        traffic.instrument_connection(traffic.ROLE_SELF, conn)
+        await conn.connect()
+        try:
+            await conn.send(secret_out)
+            assert await asyncio.wait_for(conn.recv(), timeout=3) == secret_in
+            traffic._last_report_at = 2000.0
+            with caplog.at_level(logging.INFO, logger=traffic.__name__):
+                traffic.maybe_emit(now=2300.0)
+        finally:
+            await conn.disconnect()
+
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == traffic.__name__
+    ]
+    assert messages == [
+        f"TELETHON_TRAFFIC interval_s=300.0 outbound_bytes={len(secret_out) + 12} "
+        f"inbound_bytes={len(secret_in) + 12} "
+        f"total_bytes={len(secret_out) + len(secret_in) + 24} "
+        f"self_outbound_bytes={len(secret_out) + 12} "
+        f"self_inbound_bytes={len(secret_in) + 12} "
+        "helper_outbound_bytes=0 helper_inbound_bytes=0"
+    ]
+    assert secret_out.decode() not in caplog.text
+    assert secret_in.decode() not in caplog.text
 
 
 def test_client_without_a_connection_factory_is_not_changed():
