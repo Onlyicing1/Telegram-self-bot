@@ -2,6 +2,11 @@
 
 **Date:** 2026-12-17
 
+> **Follow-up remediation (baseline `origin/main` `9216a89`)** — verified fixes
+> for Task editor stale-version saves, Automatic Fallback persistence, and the
+> shared model-catalog cache are documented in section 6 below.
+
+
 **Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)
 
 **Baseline:** `origin/main` `b058e10c1bd9151173006b21540c903280209fd9`
@@ -118,6 +123,79 @@ and in-memory repositories; Telegram UX is verified at handler/render level.
 
 This latency reference example is preserved because
 `tests/test_ai_latency_instrumentation.py` parses it from this report:
+
+## 6. Follow-up: task editor stale version, fallback persistence, catalog cache
+
+Inspected baseline: `origin/main` `9216a8900453e800e1dbf8b0c67d26637b686756`.
+
+### Confirmed root causes and implemented fixes
+
+1. **Task editor stale-version saves**
+   - Confirmed: `ai_tasks.version` is the shared CAS token and runtime
+     bookkeeping (the scheduler's `advance_next_run` writing `next_run_at`)
+     increments it. An open edit form therefore failed stale even when the
+     task DEFINITION had not changed; a genuine concurrent definition edit
+     correctly failed stale, and Reload rebuilt the editor from the current
+     task version.
+   - Fix: `TaskDraft` now records a canonical `editing_base` fingerprint of the
+     editable definition when the editor opens (`definition_fingerprint`). On a
+     CAS miss in `_wizard_create`, the task is re-read: only when the stored
+     definition still exactly matches the opened base (runtime-only version
+     bump) does the handler rebase to the current version and retry the same
+     CAS `update_definition`. Any real definition change still returns the
+     stale notice and writes nothing; explicit Reload still re-prefills from the
+     current stored task and adopts its version.
+2. **Automatic Fallback persistence**
+   - Confirmed: the toggle-only route `{mode, provider, model, fallback}` was
+     already used by the wizard and in-memory repository, but the Supabase
+     update path serialized the RAW incoming `model_routing` map after only
+     validating the merged copy. Legacy list/scope fields in an update could
+     therefore be persisted instead of the canonical primary + toggle. The
+     global Model Fallback panel also read the in-memory cache without first
+     loading the durable settings document.
+   - Fix: Supabase `update_task` now writes the normalized
+     `merged["model_routing"]`, so the canonical fallback boolean persists and
+     legacy fields are stripped. The Model Fallback panel/toggle uses
+     `fallback_settings.ensure_loaded()` so the persisted setting is shown and
+     toggled only after the durable document is loaded. No schema change or
+     new column was added; the existing `ai_tasks.model_routing` JSON format
+     carries the contract.
+3. **Model catalog cache**
+   - Confirmed: Taskloom kept a second process cache (`_MODEL_CATALOGS`) that
+     could stay stale after the shared `model_discovery` cache was refreshed by
+     Model Testing or another caller. Separately, opening Test Modules always
+     called `test_snapshot.load_snapshot()` even when the authoritative
+     in-memory `_last_test_payload` already held the latest results.
+   - Fix: removed `_MODEL_CATALOGS` from Taskloom. `_model_choices` reads the
+     shared `model_discovery` cache through `catalog_models`; status reads the
+     same cache's recorded fetch status/source; `reset_model_catalog_cache`
+     clears the shared cache. `_ai_test_models_action` returns the in-memory
+     `_last_test_payload` when it has results and only reads the durable
+     snapshot on a cold process. No additional polling, cache, or registry was
+     added.
+
+### Regression coverage and validation
+
+- New `tests/test_editor_fallback_catalog_regressions.py` covers: runtime-only
+  version advance saving without stale while preserving edits; real concurrent
+  definition change still failing stale and Reload adopting current version;
+  fallback ON surviving save, reopen and later updates; Supabase persistence of
+  the canonical toggle and legacy-field stripping; selector visibility of
+  shared-cache refreshes without a second cache; and Test Modules reopening
+  from the in-memory payload with no DB snapshot read while showing newly
+  eligible models after refresh.
+- Existing ON/OFF runtime behavior remains covered by
+  `tests/test_automatic_fallback_contract.py` and
+  `tests/test_automatic_model_fallback.py`.
+- Focused suites: 186 passed (task editor, routing, contract, selector catalog,
+  model tester snapshot/grid, repository, automatic fallback).
+- Broader suite (`PYTHONPATH=/tmp/pydeps:. python3 -m pytest -q`): 8,586
+  passed, 27 skipped; 5 failures only in `tests/test_egress_attribution.py`
+  caused by the test environment resolving httpx 0.29.0 instead of the pinned
+  httpx 0.27.0. Re-running that file with httpx 0.27.0 installed in an isolated
+  path: **55 passed**.
+- `python3 -m compileall -q backend tests`: exit 0.
+- `git diff --check`: exit 0.
 
 ```
 AI_LATENCY_TRACE id=9f3a1c7d2e40 outcome=success total_ms=1619.8 stage_count=11 dropped=0 skipped=0 provider=gemini model=gemini-2.5-flash provider_calls=2 provider_retries=0 tool_calls=0 db_calls=6 db_ms=48.2 stages=telegram_update:1.8:ok,semaphore_wait:0.3:ok,config_load:12.4:ok,telegram_context:41.6:ok(messages=10),ai_history_restore:26.7:ok(depth=1,count=50),context_build:1.2:ok(depth=1),prompt_build:8.9:ok(depth=1),provider_request:1498.3:ok(depth=1,attempt=1,call=primary),conversation_update:0.6:ok(depth=1),ai_engine:1536.9:ok,telegram_delivery:26.8:ok(chunks=1)

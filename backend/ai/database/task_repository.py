@@ -1485,7 +1485,7 @@ class SupabaseTaskRepository(TaskRepository):
         if current is None or current.version!=expected_version:return None
         if "status" in updates and not _task_status_transition_allowed(current,updates["status"]):raise ValueError("invalid task status transition")
         merged=current.as_dict();merged.update(updates);merged["owner_id"]=owner_id;_validate_task_input(merged);outgoing={k:_serialize(v) for k,v in updates.items() if k not in {"id","created_at","updated_at","terminal_at","version"}};outgoing["version"]=expected_version+1
-        if "model_routing" in updates: outgoing["model_routing"]=dict(updates.get("model_routing") or {})
+        if "model_routing" in updates: outgoing["model_routing"]=dict(merged.get("model_routing") or {})
         if updates.get("status") in _TERMINAL_TASK_STATUSES and current.terminal_at is None:outgoing["terminal_at"]=_now().isoformat()
         try:
             result=await self._run(lambda:self._client.table("ai_tasks").update(outgoing).eq("id",task_id).eq("owner_id",owner_id).eq("version",expected_version).execute());row=getattr(result,"data",None);self._mark_supabase_ok();updated=_task_from_row(row[0] if isinstance(row,list) else row) if row else None

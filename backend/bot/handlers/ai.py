@@ -721,7 +721,7 @@ async def _ai_model_fallback_panel_handler(event, extra: str) -> tuple[str, str,
     """Settings -> AI -> Model fallback: shared tested-model fallback policy."""
     from backend.ai import fallback_settings
 
-    settings = fallback_settings.current()
+    settings = await fallback_settings.ensure_loaded()
     enabled = bool(settings.get("enabled", True))
     threshold = int(settings.get("failure_threshold", 5))
     quarantine = int(settings.get("quarantine_seconds", 600))
@@ -757,7 +757,7 @@ async def _ai_model_fallback_inline_builder(event, extra: str) -> list:
 async def _ai_toggle_auto_fallback_action(event, extra: str, chat_id: int):
     from backend.ai import fallback_settings
 
-    current = fallback_settings.current()
+    current = await fallback_settings.ensure_loaded()
     ok, detail = await fallback_settings.update(enabled=not bool(current.get("enabled", True)))
     title, body, buttons = await _ai_model_fallback_panel_handler(event, "")
     if not ok:
@@ -1766,6 +1766,14 @@ async def _ai_test_models_action(event, extra: str, chat_id: int) -> tuple[str, 
 
     if _test_running:
         return _test_running_view()
+
+    # The in-memory payload is the authoritative cache for this process: a
+    # completed run already replaced it, so reopening the panel (or paging)
+    # must not poll the durable snapshot again. Only a cold process reads it.
+    cached = _last_test_payload or {}
+    if cached.get("results"):
+        body, buttons = _render_test_results(cached)
+        return "Test Modules", body, buttons
 
     loaded = await test_snapshot.load_snapshot()
     snapshot = loaded.snapshot or {}

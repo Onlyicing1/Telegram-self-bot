@@ -34,6 +34,8 @@ the single per-owner in-progress draft lives in the Telegram handler.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
@@ -222,6 +224,11 @@ class TaskDraft:
     # contract and the same CAS update path, never a second task definition.
     editing_task_id: int = 0
     editing_version: int = 0
+    # Fingerprint of the stored DEFINITION this draft was opened from. Runtime
+    # bookkeeping (next_run_at / status / version) can advance while the form
+    # is open; a version mismatch whose definition still matches this base is
+    # rebased safely, while a real definition edit elsewhere stays stale.
+    editing_base: str = ""
 
     def updated(self, **changes: Any) -> "TaskDraft":
         return replace(self, **changes)
@@ -609,6 +616,39 @@ def missing_requirement(
 
 # ── edit-mode prefill (from a STORED task definition) ───────────────────────
 
+def definition_fingerprint(task: Any) -> str:
+    """Canonical digest of the editable DEFINITION of one stored task.
+
+    Runtime-only fields (version, status, next_run_at, timestamps) are
+    deliberately excluded: the scheduler advancing a boundary must not make a
+    user's open edit form stale. Any field an edit can change is included so a
+    genuine concurrent definition change still fails the CAS check.
+    """
+    raw_routing = getattr(task, "model_routing", None) or {}
+    try:
+        routing = task_model_routing.normalize_routing(
+            raw_routing, require_catalog=False
+        )
+    except task_model_routing.TaskModelRoutingError:
+        routing = raw_routing
+    payload = {
+        "label": str(getattr(task, "label", "") or ""),
+        "schedule_type": str(getattr(task, "schedule_type", "") or ""),
+        "schedule": dict(getattr(task, "schedule", None) or {}),
+        "timezone": str(getattr(task, "timezone", "") or ""),
+        "actions": list(getattr(task, "actions", None) or []),
+        "ai_instruction": getattr(task, "ai_instruction", None),
+        "model_routing": routing,
+        "notification_destination": dict(
+            getattr(task, "notification_destination", None) or {}
+        ),
+    }
+    encoded = json.dumps(
+        payload, sort_keys=True, default=str, ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
 def draft_from_task(task: Any, *, step: str = STEP_SCHEDULE) -> TaskDraft:
     """Prefill a draft from the owner's OWN stored task definition.
 
@@ -754,6 +794,7 @@ def draft_from_task(task: Any, *, step: str = STEP_SCHEDULE) -> TaskDraft:
         fallback_enabled=bool(stored_routing.get("fallback")),
         editing_task_id=int(getattr(task, "id", 0) or 0),
         editing_version=int(getattr(task, "version", 1) or 1),
+        editing_base=definition_fingerprint(task),
     )
 
 

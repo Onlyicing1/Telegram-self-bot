@@ -85,9 +85,6 @@ _DEFAULT_TZ = "UTC"
 # model_routing, never this snapshot. A successful discovery is reused for a
 # short time; a failure is retried sooner, and Refresh always forces a new
 # provider request.
-_MODEL_CATALOGS: dict[str, dict] = {}
-_MODEL_CATALOG_TTL_S = 300.0
-_MODEL_CATALOG_RETRY_S = 30.0
 
 #: Set by ``register`` from trusted runtime configuration; used only to render
 #: the owner's global content language in review/editor lines.
@@ -1267,12 +1264,32 @@ async def _wizard_create(draft: TaskDraft, chat_id: int) -> tuple[str, str, list
         if draft.editing_task_id:
             from backend.ai.task_management import TaskManagementService
 
-            task = await TaskManagementService(repository, owner).update_definition(
+            service = TaskManagementService(repository, owner)
+            task = await service.update_definition(
                 draft.editing_task_id,
                 draft.editing_version,
                 validated.as_creation_candidate(),
                 now,
             )
+            if task is None and draft.editing_base:
+                # The version is a CAS token shared with runtime bookkeeping
+                # (the scheduler advancing next_run_at bumps it). If the stored
+                # DEFINITION is still exactly what this form was opened from,
+                # rebase to the current version and retry the SAME CAS write;
+                # a genuine definition edit elsewhere still fails stale.
+                current = await repository.get_task(owner, draft.editing_task_id)
+                if (
+                    current is not None
+                    and task_wizard.definition_fingerprint(current) == draft.editing_base
+                ):
+                    draft = draft.updated(editing_version=current.version)
+                    _store(draft, owner)
+                    task = await service.update_definition(
+                        draft.editing_task_id,
+                        current.version,
+                        validated.as_creation_candidate(),
+                        now,
+                    )
             if task is None:
                 # Stale CAS: keep the WHOLE draft and stay in the editor. The
                 # hub's "⟳ Reload from task" adopts the current version
@@ -1551,53 +1568,53 @@ def _provider_choices() -> list[dict[str, str]]:
 
 
 def reset_model_catalog_cache() -> None:
-    """Drop the selector's discovered-catalog snapshots (tests/explicit reset)."""
-    _MODEL_CATALOGS.clear()
+    """Drop the shared discovered-catalog cache (tests/explicit reset)."""
+    from backend.ai import model_discovery
+
+    model_discovery.clear_cache()
 
 
 async def _ensure_model_catalog(provider: str, *, refresh: bool = False) -> dict:
     """Load one provider's COMPLETE chat catalog for the selector.
 
-    This uses the SAME ``model_discovery.fetch_models`` path as the Model
-    Tester and the catalog endpoints. Reading only the process cache was the
-    defect: with nothing to populate that cache, the selector silently showed
-    the curated two-model offline list. A newer complete discovery always
-    replaces the stored snapshot; a failed or partial one is returned with
-    its state so the panel can say so.
+    This uses the SAME ``model_discovery.fetch_models`` cache as the Model
+    Tester and the catalog endpoints. The selector keeps no second catalog
+    cache: it reads the shared in-memory discovery cache through
+    ``catalog_models``, so any normal cache refresh (including a Model Testing
+    run or an explicit Refresh) is visible immediately.
     """
     provider = " ".join(str(provider or "").split())[:64]
     if not provider:
-        return {"models": [], "status": {"status": "unknown_provider"}, "at": 0.0}
-    cached = _MODEL_CATALOGS.get(provider)
-    if cached is not None and not refresh:
-        state = str((cached.get("status") or {}).get("status") or "")
-        ttl = _MODEL_CATALOG_TTL_S if state == "ok" else _MODEL_CATALOG_RETRY_S
-        if (time.monotonic() - float(cached.get("at") or 0.0)) < ttl:
-            return cached
+        return {"models": [], "status": {"status": "unknown_provider"}}
     models, status = await task_wizard.task_model_routing.discover_catalog_models(
         provider, refresh=refresh
     )
-    entry = {
-        "models": list(models),
-        "status": dict(status or {}),
-        "at": time.monotonic(),
-    }
-    _MODEL_CATALOGS[provider] = entry
-    return entry
+    return {"models": list(models), "status": dict(status or {})}
 
 
 def _model_choices(provider: str) -> list[str]:
-    """The COMPLETE catalog-backed model list for one provider (never cut)."""
-    provider = " ".join(str(provider or "").split())
-    entry = _MODEL_CATALOGS.get(provider)
-    if entry is not None:
-        return list(entry.get("models") or [])
-    return task_wizard.task_model_routing.catalog_models(provider)
+    """The COMPLETE catalog-backed model list from the shared cache."""
+    return task_wizard.task_model_routing.catalog_models(
+        " ".join(str(provider or "").split())
+    )
 
 
 def _model_catalog_status(provider: str) -> dict:
-    entry = _MODEL_CATALOGS.get(" ".join(str(provider or "").split()))
-    return dict(entry.get("status") or {}) if entry else {}
+    """Current discovery state from the shared cache (no second cache)."""
+    from backend.ai import model_discovery
+
+    provider = " ".join(str(provider or "").split())
+    if not provider:
+        return {}
+    models = task_wizard.task_model_routing.catalog_models(provider)
+    status = model_discovery.get_last_fetch_status(provider) or ""
+    if not status and not models:
+        return {}
+    return {
+        "status": status or ("ok" if models else ""),
+        "source": model_discovery.get_last_fetch_source(provider) or "",
+        "count": len(models),
+    }
 
 
 def _catalog_state_line(provider: str, status: dict, count: int) -> str:

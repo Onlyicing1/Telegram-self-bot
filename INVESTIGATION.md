@@ -2,6 +2,11 @@
 
 Date: 2026-12-17
 
+> **Follow-up investigation (baseline `origin/main` `9216a89`)** — Task editor
+> stale-version root cause, Automatic Fallback persistence gap, and model
+> catalog cache findings are recorded in section F below.
+
+
 Repository: `Onlyicing1/Telegram-self-bot`
 
 Inspected baseline: `origin/main` at
@@ -124,3 +129,84 @@ Every layer still exposed or depended on user-selected fallback models:
   strip them.
 - No Supabase SQL/schema, secret, Render configuration, scheduler, executor,
   ToolRegistry, or ToolExecutor authority change was made.
+
+## F. Follow-up investigation: editor stale version, fallback persistence, catalog cache
+
+Inspected baseline: `origin/main` `9216a8900453e800e1dbf8b0c67d26637b686756`.
+
+### F.1 Task editor stale-version failure
+
+- Lifecycle traced: task detail Edit button -> `_wizard_panel("edit:<id>")` ->
+  `_start_edit` -> `draft_from_task(view.task)` captures `editing_version` ->
+  `TaskDraft` -> review -> `_wizard_create` -> `TaskManagementService.
+  update_definition` -> repository CAS on `(id, owner_id, version)`.
+- Root cause: `version` is one CAS token shared by definition edits AND runtime
+  bookkeeping. `TaskScheduler` advances `next_run_at` through
+  `repository.advance_next_run`, which writes `version = expected_version + 1`.
+  A user editing a scheduled task while it runs therefore got a stale-version
+  refusal even though no definition field had changed. Genuine concurrent
+  definition writes also correctly increment the version and must not be
+  overwritten.
+- Fix: `TaskDraft` now stores `editing_base`, a canonical SHA-256 fingerprint
+  of the editable definition (`label`, schedule, timezone, actions,
+  `ai_instruction`, canonical `model_routing`, destination) captured at open.
+  `_wizard_create` on a CAS miss re-reads the task; if the definition
+  fingerprint still matches `editing_base`, it updates the draft's version and
+  retries the SAME CAS update. If any definition field changed, it keeps the
+  existing stale notice and saves nothing. Explicit Reload still rebuilds the
+  draft from the stored task and adopts its current version.
+
+### F.2 Automatic Fallback persistence
+
+- Traced toggle UI -> `TaskDraft.fallback_enabled` -> `draft_routing` ->
+  `TaskCandidate` / `TaskCreationService` / `TaskManagementService.
+  update_definition` -> repository -> `draft_from_task` -> runtime
+  `ProviderManager._routing_eligible`.
+- Root causes found: (a) `SupabaseTaskRepository.update_task` validated the
+  merged row but serialized the RAW incoming `updates["model_routing"]` into
+  the PATCH payload, so legacy `fallback_scope`/`fallbacks` fields could be
+  written back instead of the canonical primary + toggle; (b) the Model
+  Fallback settings panel/toggle read `fallback_settings.current()` without
+  ensuring the durable document had been loaded, so a reopened panel could show
+  defaults instead of the saved toggle.
+- Fix: the Supabase PATCH now writes the normalized
+  `merged["model_routing"]` (canonical `{mode, provider, model, fallback}`);
+  the fallback panel/toggle now await `fallback_settings.ensure_loaded()`.
+  The existing `ai_tasks.model_routing` JSON configuration is reused; no
+  schema change or dedicated fallback column is needed.
+- Contract preserved: primary-only configuration plus one Automatic Fallback
+  toggle; ON uses the shared eligible Model Testing pool dynamically and OFF
+  uses only the primary. No per-task fallback model list is stored.
+
+### F.3 Model catalog cache
+
+- Found two distinct cache issues:
+  1. Taskloom maintained its own `_MODEL_CATALOGS` snapshot and TTL beside the
+     shared `model_discovery` cache used by Model Testing and catalog paths.
+     A refresh of the shared cache (or an invalidation of it) did not update
+     the selector until the separate TTL expired.
+  2. `_ai_test_models_action` always called `test_snapshot.load_snapshot()`
+     (a durable `bot_settings` read) even when `_last_test_payload` already
+     held the latest in-memory results from a completed Model Testing run.
+- Fix: removed `_MODEL_CATALOGS`; `_model_choices` and `_model_catalog_status`
+  read the authoritative shared `model_discovery` cache and its recorded
+  status/source, and `reset_model_catalog_cache` clears that shared cache.
+  `_ai_test_models_action` renders `_last_test_payload` when it has results and
+  only loads the snapshot on a cold process. No additional polling, duplicate
+  cache, or second model registry was introduced; newly eligible models appear
+  after the normal in-memory cache refresh/run.
+
+### F.4 Validation
+
+- Focused suites (new regression file plus editor, routing, Automatic
+  Fallback contract, selector catalog, model tester snapshot/grid, repository,
+  automatic fallback): **186 passed**.
+- Broader suite: 8,586 passed, 27 skipped; the only 5 failures were in
+  `tests/test_egress_attribution.py` from the environment's unpinned httpx
+  0.29.0 JSON spacing, and that file passes **55 passed** when httpx 0.27.0 is
+  used.
+- `python3 -m compileall -q backend tests`: exit 0; `git diff --check`: exit 0.
+- Limits: no live Telegram session, provider call, production Model Testing
+  pool inspection, or deployment was performed; tests use real handlers with
+  in-memory repositories, scripted/fake clients, and patched provider
+  boundaries.
