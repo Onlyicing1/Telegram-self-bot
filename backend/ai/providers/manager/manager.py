@@ -312,7 +312,11 @@ class ProviderManager:
                 routing, needs_tools, needs_json, matrix, excluded,
                 auto_fallback=auto_fallback_enabled,
             )
-            if auto_fallback_enabled:
+            # The task-level fallback flag controls whether ANY alternatives
+            # are eligible. The global Automatic Fallback setting can only
+            # narrow that pool (it disables the shared pool when off); it must
+            # never silently override an explicitly disabled task route.
+            if auto_fallback_enabled and routing.get("fallback"):
                 shared_fallback_pairs = {
                     pair for pair in self._automatic_fallback_pairs(
                         priority_provider=routing["provider"]
@@ -1381,12 +1385,12 @@ class ProviderManager:
         """The configured attempts, in order, plus the shared fallback pool.
 
         Same-provider scope keeps only the primary provider's configured
-        entries; cross-provider scope keeps the configured order. When
-        automatic fallback is ON, every AVAILABLE Model Testing pair is
-        appended after the configured pairs (deduped) so a manual route with
-        an empty fallback list still has a shared tested pool. Capabilities,
-        credentials (registration), health and exclusions are checked per
-        pair before any call.
+        entries; cross-provider scope keeps the configured order. The shared
+        Model Testing pool is appended only when BOTH the task's fallback flag
+        and the global Automatic Fallback setting are on; with the task flag
+        off only the primary is eligible. Capabilities, credentials
+        (registration), health and exclusions are checked per pair before any
+        call.
         """
         from backend.ai.providers.manager.health import ProviderHealthState
         from backend.ai.task_model_routing import (
@@ -1399,7 +1403,7 @@ class ProviderManager:
             primary_provider = routing["provider"]
             pairs = [(p, m) for p, m in pairs if p == primary_provider]
         candidates = list(pairs)
-        if auto_fallback:
+        if auto_fallback and routing.get("fallback"):
             primary_pair = (routing["provider"], routing["model"])
             for pair in self._automatic_fallback_pairs(
                 priority_provider=routing["provider"]

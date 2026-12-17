@@ -7,14 +7,16 @@ output is validated against this policy before it can ever be executed,
 and rejected output is regenerated — never truncated, never guessed.
 
 Named-source requests are carried through the contract as GENERATED
-in-character dialogue: the content must open with the requested source's
-name followed by a separator (a deterministic token match — never a regex,
-never a corpus lookup), so a different speaker, a short form, or
-unattributed generic text is rejected and regenerated. The system never
-claims canonical-quote verification: an explicit exact-quote request fails
-closed because no trusted source corpus or independent verifier is
-configured, and a speaker label is enforced only as self-attribution of the
-generated line — never presented as an authenticated quotation.
+in-character dialogue. The requested source is established by trusted task
+data (the stored instruction, parsed deterministically) and carried in
+``PreparationPolicy.trusted_attribution``; the model does not have to
+reproduce a speaker prefix. If the model does include an opening speaker
+label, it must match that trusted source exactly (full name, in order) or
+the content is rejected as a mismatch instead of trusting the model's label.
+A policy that names a source without trusted attribution fails closed with
+``attribution_missing``. The system never claims canonical-quote
+verification: an explicit exact-quote request fails closed because no
+trusted source corpus or independent verifier is configured.
 
 Language policy is DERIVED FROM THE INSTRUCTION ONLY. If the instruction
 does not name a language, no language constraint is imposed. Detection is
@@ -23,15 +25,14 @@ language-appropriate marks never count as violations. English is a named
 language like the others: it is imposed only when the instruction names it.
 
 Source DISPLAY is separate from source IDENTITY and defaults to OFF: naming a
-source never implies its name is rendered. By default attribution is still
-validated on the generated line (it must open with the requested source),
-while the language/length checks apply to the VISIBLE content and the
-validated opening label is removed from the executed text by the
-coordinator's presentation step. The label is displayed only when the
-instruction explicitly asks for it ("show the source name", "اسمش هم اولش
-باشه", "منبع رو نمایش بده"). The validator itself never rewrites content, so
-every validation pass — preparation, persisted metadata, execution boundary
-— sees the same deterministic result.
+source never implies its name is rendered. Language/length checks apply to
+the VISIBLE content the coordinator will execute: with display off, a
+matching model-authored opening label is removed; with display on, a
+missing label is rendered from the trusted task source (a matching
+model-authored label is kept as written). The validator never rewrites the
+stored text, so every validation pass — preparation, persisted metadata,
+execution boundary — sees the same deterministic result; presentation is a
+separate final step.
 """
 from __future__ import annotations
 
@@ -215,6 +216,10 @@ class PreparationPolicy:
     length_text: str = ""
     source: str = ""       # required source/person/character, "" = unconstrained
     source_text: str = ""  # the raw spoken source phrase (diagnostics)
+    #: Source label established by trusted task data (the stored instruction).
+    #: Empty means trustworthy attribution is unavailable; validation fails
+    #: closed with ``attribution_missing`` when ``source`` is constrained.
+    trusted_attribution: str = ""
     quote_exact: bool = False  # explicit exact-canonical-quote request: fails closed
     show_source: bool = False  # True = validated source label kept in the visible content
 
@@ -245,16 +250,16 @@ class PreparationPolicy:
             else:
                 parts.append(
                     f"requested source/person/character={self.source}; content MUST BE "
-                    f"a GENERATED dialogue from that source: open with "
-                    f"'{self.source}:' followed by the line — never another speaker, "
-                    f"never a short form, never generic text"
+                    f"a GENERATED dialogue from that trusted source — never attribute "
+                    f"it to another speaker and never use a short form of the source name. "
+                    f"The task contract supplies the trusted source attribution; an "
+                    f"opening speaker label is optional, and any label you write must "
+                    f"match the requested source"
                     + (
-                        "; the visible content MUST KEEP that opening source "
-                        "attribution"
+                        "; the visible content MUST show the trusted source name first"
                         if self.show_source
-                        else "; the validated opening source label is REMOVED from the "
-                        "visible content — the source is a generation constraint "
-                        "only and is NOT displayed by default"
+                        else "; the trusted source name is NOT displayed in the final "
+                        "content (a matching opening label is removed)"
                     )
                 )
         return ", ".join(parts) if parts else "no content constraints"
@@ -395,6 +400,9 @@ def derive_policy(instruction: str) -> PreparationPolicy:
         length_text=length_text,
         source=source,
         source_text=source_phrase,
+        # The source was parsed deterministically from the trusted stored
+        # instruction; it is the trusted attribution the contract can apply.
+        trusted_attribution=source,
         quote_exact=quote_exact,
         # Source DISPLAY defaults to OFF: only an explicit show request turns
         # it on, and an explicit hide request always wins. A named source with
@@ -592,11 +600,11 @@ def _check_attribution(text: str, source: str) -> None:
 
 
 def strip_attribution_prefix(text: str, source: str) -> str | None:
-    """The visible line for a LABEL-FREE source task: the verified opening
-    attribution removed, or ``None`` when the text does not carry it.
+    """The visible line for a LABEL-FREE source task when the text carries an
+    explicit matching label, or ``None`` when it does not.
 
-    Presentation only — never used as validation, never applied to text that
-    did not already pass the deterministic attribution check.
+    Presentation helper for explicit labels only; unprefixed trusted-source
+    dialogue is handled by :func:`render_content`.
     """
     try:
         return _attributed_line(text, source)
@@ -604,36 +612,126 @@ def strip_attribution_prefix(text: str, source: str) -> str | None:
         return None
 
 
+def _trusted_attribution(policy: PreparationPolicy) -> str:
+    """Return the trusted source label the task contract established.
+
+    ``source`` is the requirement parsed from the instruction;
+    ``trusted_attribution`` is the application-supplied attribution data.
+    Validation must never infer or invent this from generated text: a missing
+    or mismatching trusted attribution fails closed.
+    """
+    source = policy.source.strip()
+    attribution = policy.trusted_attribution.strip()
+    if not source:
+        if attribution:
+            raise PreparationPolicyError(
+                "trusted source attribution is present but the task has no trusted source requirement",
+                code="attribution_mismatch",
+            )
+        return ""
+    if not attribution:
+        raise PreparationPolicyError(
+            f"trusted source attribution for {source!r} is unavailable; the task's "
+            "stored source contract must provide the attribution before content can run",
+            code="attribution_missing",
+        )
+    source_tokens = [token.casefold() for token in source.split()]
+    attribution_tokens = [token.casefold() for token in attribution.split()]
+    if source_tokens != attribution_tokens:
+        raise PreparationPolicyError(
+            f"trusted source attribution {attribution!r} does not match the task source {source!r}",
+            code="attribution_mismatch",
+        )
+    return attribution
+
+
+def _is_bare_source_only(text: str, source: str) -> bool:
+    """Whether the text is only the source name (no dialogue to attribute)."""
+    stripped = text.lstrip()
+    while stripped and stripped[0] in _ATTRIBUTION_OPENERS:
+        stripped = stripped[1:].lstrip()
+    trim_chars = " \t\r\n" + "".join(
+        sorted(_ATTRIBUTION_NAME_SUFFIX | _ATTRIBUTION_SEPARATORS)
+    )
+    tokens = stripped.rstrip(trim_chars).split()
+    source_tokens = source.split()
+    return bool(tokens) and len(tokens) == len(source_tokens) and all(
+        actual.casefold() == expected.casefold()
+        for actual, expected in zip(tokens, source_tokens, strict=True)
+    )
+
+
+def _trusted_dialogue(text: str, policy: PreparationPolicy) -> tuple[bool, str]:
+    """Return ``(had_explicit_label, dialogue_line)`` for trusted-source text.
+
+    An explicit opening speaker label must match the trusted source exactly.
+    A missing label is accepted because attribution comes from trusted task
+    data, not from the model reproducing a prefix. A bare source name with no
+    dialogue is rejected as ``attribution_missing``.
+    """
+    _trusted_attribution(policy)
+    if not policy.source:
+        return False, text
+    try:
+        return True, _attributed_line(text, policy.source)
+    except PreparationPolicyError as exc:
+        if exc.code in ("attribution_mismatch", "empty_content"):
+            raise
+        if exc.code != "attribution_missing":
+            raise
+        if _is_bare_source_only(text, policy.source):
+            raise PreparationPolicyError(
+                f"content must include a dialogue line attributed to the trusted "
+                f"source {policy.source!r}",
+                code="attribution_missing",
+            ) from exc
+        return False, text
+
+
+def render_content(text: str, policy: PreparationPolicy) -> str:
+    """Return the owner-visible content after applying trusted attribution.
+
+    Presentation is driven by the trusted task source, never by a source
+    inferred from model output. With ``show_source`` off, a matching opening
+    label is removed and unprefixed dialogue is unchanged. With it on, a
+    matching model-authored label is kept as written and an omitted label is
+    rendered from the trusted task source.
+    """
+    attribution = _trusted_attribution(policy)
+    if not policy.source:
+        return text
+    explicit, dialogue = _trusted_dialogue(text, policy)
+    if policy.show_source:
+        return text if explicit else f"{attribution}: {dialogue}"
+    return dialogue
+
+
 def validate_content(text: Any, policy: PreparationPolicy) -> str:
     """Validate one generated content string; return it unchanged when valid.
 
     Fail-closed: raises PreparationPolicyError on any violation. The text is
-    never modified, truncated, or repaired.
+    never modified, truncated, or repaired; the language/length contract is
+    checked on the owner-visible form computed by :func:`render_content`.
     """
     if not isinstance(text, str):
         raise PreparationPolicyError("content must be a string", code="invalid_content_type")
     _check_garbage(text)
     visible = text
-    if policy.source:
-        if policy.quote_exact:
-            # An explicit exact-canonical-quote request cannot be honored
-            # without a trusted corpus/verifier: a generated line — even
-            # correctly self-attributed — is not an authenticated quotation.
-            raise PreparationPolicyError(
-                f"exact canonical quote from {policy.source!r} cannot be "
-                "independently verified: no trusted source corpus or verifier "
-                "is configured",
-                code="unverifiable_exact_quote",
-            )
-        # Generated in-character dialogue: deterministic self-attribution is
-        # enforced (a provider label is never treated as canon, only as the
-        # line's own opening attribution).
-        _check_attribution(text, policy.source)
-        if not policy.show_source:
-            # Default LABEL-FREE presentation: the identity proof above is
-            # required, but the visible content is the dialogue line itself, so
-            # the language/length contract applies to what the owner will see.
-            visible = strip_attribution_prefix(text, policy.source) or text
+    if policy.source or policy.trusted_attribution:
+        _trusted_attribution(policy)
+        if policy.source:
+            if policy.quote_exact:
+                # An explicit exact-canonical-quote request cannot be honored
+                # without a trusted corpus/verifier: generated content — even
+                # with trusted source attribution — is not an authenticated
+                # quotation.
+                raise PreparationPolicyError(
+                    f"exact canonical quote from {policy.source!r} cannot be "
+                    "independently verified: no trusted source corpus or verifier "
+                    "is configured",
+                    code="unverifiable_exact_quote",
+                )
+            visible = render_content(text, policy)
     if policy.language is not None:
         _check_language(visible, policy.language)
     _check_length(visible, policy)
@@ -648,6 +746,8 @@ def validate_prepared_arguments(arguments: dict[str, Any], policy: PreparationPo
     """
     if not isinstance(arguments, dict):
         return
+    if policy.source or policy.trusted_attribution:
+        _trusted_attribution(policy)
     found_content = False
     for field in CONTENT_FIELDS:
         value = arguments.get(field)
@@ -656,6 +756,7 @@ def validate_prepared_arguments(arguments: dict[str, Any], policy: PreparationPo
             validate_content(value, policy)
     if policy.source and not found_content:
         raise PreparationPolicyError(
-            f"source-specific content for {policy.source!r} has no verifiable content field",
+            f"source-specific content for {policy.source!r} has no content field; "
+            "add a text or content field so the trusted source attribution can be checked",
             code="attribution_missing",
         )

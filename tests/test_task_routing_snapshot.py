@@ -86,7 +86,7 @@ def _normalized() -> dict[str, Any]:
 # ── Definition and occurrence lifecycle ──────────────────────────────────────
 
 
-def test_a_stored_empty_fallback_route_stays_readable_but_not_a_new_definition():
+def test_an_empty_fallback_route_is_valid_and_stays_readable():
     normalized = _normalized()
     assert normalized["provider"] == "gemini"
     assert normalized["model"] == "gemini-3.5-flash"
@@ -94,10 +94,9 @@ def test_a_stored_empty_fallback_route_stays_readable_but_not_a_new_definition()
     assert normalized["fallback_scope"] == "same_provider"
     assert normalized["fallbacks"] == []
 
-    # The same shape cannot be SAVED again: fallback on with nothing to fall
-    # back to is refused at definition time.
-    with pytest.raises(routing_contract.TaskModelRoutingError, match="alternate"):
-        routing_contract.normalize_routing(_routing())
+    # Empty manual fallbacks are valid for new definitions too: the shared
+    # Model Testing pool supplies runtime alternatives when enabled.
+    assert routing_contract.normalize_routing(_routing()) == normalized
 
 
 @pytest.mark.asyncio

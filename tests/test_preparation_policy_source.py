@@ -2,14 +2,14 @@
 
 Contract under test: a task instruction that names a source/person/character
 ("dialogue from Ayanami Rei" / "دیالوگ ... از آیانامی ری") preserves that
-source in the derived policy. Source requests are GENERATED in-character
-dialogue: the content must deterministically SELF-ATTRIBUTE to the requested
-source (open with the full name and a separator) — a different speaker, a
-short form, an in-text mention, or unattributed generic text is rejected,
-never executed, never truncated. Exact-canonical-quote requests fail closed:
-no trusted source corpus or verifier is configured, so a generated line is
-never presented as an authenticated quotation. Also pins the "below/under N
-characters" semantics as a MAXIMUM of N-1, not an exact-length requirement.
+source in the derived policy and its trusted attribution. Source requests are
+GENERATED in-character dialogue: unprefixed dialogue is accepted using the
+trusted task source, while a fabricated/mismatched speaker label, a short
+form, a bare source name, or empty dialogue is rejected and never truncated.
+A policy that names a source without trusted attribution fails closed.
+Exact-canonical-quote requests fail closed: no trusted source corpus or
+verifier is configured. Also pins the "below/under N characters" semantics as
+a MAXIMUM of N-1, not an exact-length requirement.
 """
 from __future__ import annotations
 
@@ -78,20 +78,51 @@ def test_compound_persian_name_survives_change_verb():
 @pytest.mark.parametrize(
     "drifted",
     [
-        "Ayumi: Ready for adventure!",       # live-observed drift
+        "Ayumi: Ready for adventure!",       # fabricated/mismatched speaker
         "Rei: different romanization",        # short form of the name
-        "آیانامی ری",                          # name alone, no line at all
-        "آیانامی ری:",                         # name + separator, no line
-        "hello آیانامی ری: world",            # source mentioned, not the speaker
+        "آیانامی ری",                          # name alone, no dialogue
+        "آیانامی ری:",                         # label/separator, no dialogue
         "نوا: سلام",                          # another speaker entirely
-        "Every star begins as a dream!",     # generic motivational text
-        "دنیا زیباست و ستاره‌ها می‌درخشند",     # Persian generic text, no attribution
     ],
 )
-def test_wrong_speaker_or_unattributed_content_is_rejected(drifted):
+def test_fabricated_or_mismatched_speaker_labels_are_rejected(drifted):
     policy = derive_policy(PERSIAN_TASK)
     with pytest.raises(PreparationPolicyError):
         validate_content(drifted, policy)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Every star begins as a dream!",
+        "hello آیانامی ری: world",
+        "دنیا زیباست و ستاره‌ها می‌درخشند",
+    ],
+)
+def test_unprefixed_dialogue_uses_the_trusted_task_source(text):
+    policy = derive_policy(PERSIAN_TASK)
+    assert policy.trusted_attribution == "آیانامی ری"
+    assert validate_content(text, policy) == text
+
+
+def test_missing_trusted_attribution_fails_closed():
+    policy = PreparationPolicy(
+        language="english", source="Ayanami Rei", show_source=False,
+    )
+    with pytest.raises(PreparationPolicyError) as caught:
+        validate_content("Ready!", policy)
+    assert caught.value.code == "attribution_missing"
+    assert "trusted source attribution" in str(caught.value)
+
+
+def test_mismatched_trusted_attribution_fails_closed():
+    policy = PreparationPolicy(
+        language="english", source="Ayanami Rei",
+        trusted_attribution="Ayumi", show_source=False,
+    )
+    with pytest.raises(PreparationPolicyError) as caught:
+        validate_content("Ready!", policy)
+    assert caught.value.code == "attribution_mismatch"
 
 
 def test_matching_attributed_line_accepted_as_generated_dialogue():

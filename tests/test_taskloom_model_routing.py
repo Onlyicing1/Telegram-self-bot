@@ -5,7 +5,9 @@ Covered contract:
 - Empty routing means AUTO: the existing owner-wide routing is untouched and
   no routing metadata is produced.
 - MANUAL names one exact catalog (provider, model) plus an optional bounded,
-  ordered fallback list, scoped same-provider or cross-provider.
+  ordered fallback list, scoped same-provider or cross-provider. Fallback ON
+  with an empty list is valid: the shared Model Testing pool supplies runtime
+  alternatives when the global setting allows them.
 - Every entry is validated against the EXISTING provider catalog; an unknown
   provider or model is refused, never substituted.
 - Fallback OFF tries only the primary and reports failure.
@@ -30,6 +32,7 @@ from backend.ai.providers.base.config import ProviderConfig
 from backend.ai.providers.base.contract import BaseProvider, ProviderResponse
 from backend.ai.providers.manager.manager import ProviderManager
 from backend.ai.task_candidate import TaskCandidate, TaskCandidateError
+from backend.ai.task_creation import TaskCreationService
 from backend.ai.task_management import TaskManagementService
 from backend.ai.task_wizard import (
     STEP_MODEL,
@@ -88,12 +91,15 @@ def test_fallback_entries_require_fallback_on():
         })
 
 
-def test_fallback_on_without_an_alternate_model_is_rejected_for_new_writes():
-    with pytest.raises(routing.TaskModelRoutingError, match="alternate"):
-        routing.normalize_routing({
-            "mode": "manual", "provider": OPENAI, "model": PRIMARY,
-            "fallback": True, "fallback_scope": "same_provider", "fallbacks": [],
-        })
+def test_fallback_on_without_manual_alternates_is_valid():
+    value = routing.normalize_routing({
+        "mode": "manual", "provider": OPENAI, "model": PRIMARY,
+        "fallback": True, "fallback_scope": "same_provider", "fallbacks": [],
+    })
+    assert value["fallback"] is True
+    assert value["fallbacks"] == []
+    assert routing.routing_pairs(value) == [(OPENAI, PRIMARY)]
+    assert "shared pool" in routing.describe(value)
 
 
 def test_an_already_stored_empty_fallback_route_stays_readable():
@@ -109,13 +115,66 @@ def test_an_already_stored_empty_fallback_route_stays_readable():
     assert routing.routing_pairs(stored) == [(OPENAI, PRIMARY)]
 
 
-def test_the_wizard_refuses_to_save_fallback_on_with_no_entries():
+def test_the_wizard_accepts_fallback_on_with_no_manual_entries():
     draft = _bio_draft(
         model_mode="manual", model_provider=OPENAI, model_name=PRIMARY,
         fallback_enabled=True, fallback_entries=(),
     )
-    with pytest.raises(TaskWizardError, match="alternate"):
-        build_candidate(draft)
+    candidate = build_candidate(draft)
+    assert candidate["model_routing"]["fallback"] is True
+    assert candidate["model_routing"]["fallbacks"] == []
+    from backend.ai.task_wizard import routing_problem
+    assert routing_problem(draft) is None
+    lines = dict(review_lines(draft))
+    assert lines["Fallback"] == "On"
+    assert "shared pool" in lines["Model"]
+
+
+def test_task_with_empty_fallback_list_can_be_created_and_edited_unchanged():
+    from datetime import datetime, timezone
+
+    repo = InMemoryTaskRepository()
+    candidate = _bio_candidate(_manual(
+        fallback=True, scope="same_provider", fallbacks=[],
+    ))
+    reference = datetime.now(timezone.utc)
+    created = _run(TaskCreationService(repo, OWNER).create(candidate, reference))
+    assert created.model_routing["fallback"] is True
+    assert created.model_routing["fallbacks"] == []
+
+    updated = _run(TaskManagementService(repo, OWNER).update_definition(
+        created.id, created.version, candidate, reference,
+    ))
+    assert updated is not None
+    assert updated.model_routing == created.model_routing
+    reloaded = _run(repo.get_task(OWNER, created.id))
+    assert reloaded.model_routing == {
+        "mode": "manual",
+        "provider": OPENAI,
+        "model": PRIMARY,
+        "fallback": True,
+        "fallback_scope": "same_provider",
+        "fallbacks": [],
+    }
+
+
+def test_wizard_draft_from_legacy_empty_fallback_task_round_trips_unchanged():
+    from datetime import datetime, timezone
+
+    repo = InMemoryTaskRepository()
+    stored = _manual(fallback=True, scope="same_provider", fallbacks=[])
+    candidate = _bio_candidate(stored)
+    task = _run(TaskCreationService(repo, OWNER).create(
+        candidate, datetime.now(timezone.utc),
+    ))
+    from backend.ai.task_wizard import routing_label
+
+    draft = draft_from_task(task)
+    assert draft.fallback_enabled is True
+    assert draft.fallback_entries == ()
+    assert "shared pool" in routing_label(draft)
+    rebuilt = build_candidate(draft)
+    assert rebuilt["model_routing"] == task.model_routing
 
 
 def test_fallback_order_is_preserved_and_deduplicated():

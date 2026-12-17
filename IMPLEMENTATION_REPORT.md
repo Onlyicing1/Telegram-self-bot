@@ -1,147 +1,207 @@
-# Implementation Report — Shared Automatic Model Fallback and Recovery
+# Implementation Report — Bio Attribution Preparation and Fallback Routing Configuration
 
-**Date:** 2026-12-15
+**Date:** 2026-12-17
 
 **Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS), branch `main`
 
-**Baseline commit:** `f6d6e6240ce088cd6c4e520aecb5ef1a403c35a8`; merged with remote `main` at `bf9f1513322164126c5b91eff1fa3e619d264c35` before delivery
+**Baseline HEAD:** `3fc2958b465d5a8109edd11932945b0d2708cbe2`
 
-**Status:** implemented, tested and documented. No Supabase schema change,
-migration or SQL was made. No Render setting, environment variable or
-deployment was changed. No live provider or Telegram UI behavior is claimed as
-verified here.
-
----
-
-## 1. What changed
-
-The existing `ProviderManager` now owns one shared automatic fallback and
-recovery policy on top of the existing Model Testing results:
-
-1. **Primary priority** — the explicitly selected model is attempted first.
-   A healthy primary is never replaced. Manual and automatic routing order
-   stay intact.
-2. **Shared tested fallback pool** — Model Testing still publishes only live
-   `AVAILABLE` results through `set_model_candidates` (and the durable
-   `ai_model_candidates:v1` document restored at boot). `ProviderManager`
-   now also appends that pool after a manual task route's configured primary
-   and fallbacks, so a stored empty-fallback route such as Task #22 can use
-   tested models without editing its task row. Untested, failed, cached,
-   disabled, unavailable and quarantined models are never selected.
-3. **Configurable per-model quarantine** — `ProviderHealthTracker` tracks
-   consecutive failures per `(provider, model)`. Reaching the configured
-   threshold quarantines only that pair for the configured duration; the
-   model is skipped completely while quarantined and becomes eligible again
-   when it expires. A confirmed success resets the streak. Provider-wide
-   auth/quota/outage failures keep provider-wide scope; model-scoped rate
-   limits and timeouts do not quarantine the whole provider.
-4. **Bounded fallback** — each eligible pair is attempted at most once per
-   request (outside the existing one-retry policy), repeats are excluded by
-   `attempted_candidates`, and exhaustion returns the existing honest failure
-   with the matrix and errors. A manual empty-fallback route reports
-   `fallback_exhausted: true` only when the shared tested pool was actually
-   attempted and failed.
-5. **Settings UI** — Settings → AI → Model fallback exposes:
-   - Automatic Fallback (default On);
-   - Consecutive Failures Before Quarantine (default 5, range 1–20);
-   - Quarantine Duration (default 600 s, range 1–86400 s).
-   Values validate before writing, persist in the existing `bot_settings`
-   JSON document `ai_automatic_fallback:v1`, apply to the live manager
-   immediately, and load at startup through `RuntimeSupervisor`.
-
-No second provider manager, scheduler, executor, retry system or database
-object was added.
+**Status:** implemented, tested, and documented for the two scoped fixes. No
+Supabase SQL/schema change, migration, `DATABASE_ARCHITECTURE.md` change,
+secret, Render setting, deployment, scheduler, executor, ToolRegistry, or
+ToolExecutor authority change was made. Live Telegram/Render behavior is not
+claimed as verified here.
 
 ---
 
-## 2. Exact files changed
+## 1. Bio attribution preparation
+
+### Root cause
+
+`AIActionPreparator.prepare` generated a `bio_set_text` action, but
+`validate_prepared_arguments` → `validate_content` → `_check_attribution`
+required the model's raw `arguments["text"]` to literally start with the
+source name and separator. `show_source` defaults to `False`, and the prefix
+was stripped only after validation, so valid `bio_set_text` content without
+the literal prefix failed as `attribution_missing` after three bounded
+attempts. Execution never reached `ToolExecutor` or the Bio/Telegram layer.
+
+### Exact fix
+
+- `backend/ai/preparation_policy.py`
+  - Added `PreparationPolicy.trusted_attribution`, populated by
+    `derive_policy` only from the named source deterministically parsed from
+    the trusted stored task instruction. No attribution is inferred from
+    generated text or provider metadata.
+  - `_trusted_attribution` fails closed when a source-constrained policy has
+    no trusted attribution (`attribution_missing`, actionable message) or
+    when trusted attribution disagrees with the policy source
+    (`attribution_mismatch`).
+  - `_trusted_dialogue` and `render_content` accept unprefixed dialogue under
+    the trusted source. A model-authored opening speaker label must still
+    match the full requested source; fabricated/mismatched labels fail
+    `attribution_mismatch`, a bare source name fails `attribution_missing`,
+    and label-without-dialogue fails `empty_content`.
+  - `validate_content` keeps type/garbage, language, length, and exact-quote
+    fail-closed checks, but evaluates language/length on the owner-visible
+    form from `render_content`. It returns stored text unchanged and never
+    fabricates, repairs, or truncates content.
+  - `validate_prepared_arguments` validates trusted attribution before
+    content fields and still fails closed when no content field exists.
+  - `describe()` states that the trusted task contract supplies attribution,
+    that an opening label is optional, and that any label must match.
+- `backend/ai/task_execution.py`
+  - `present_calls` uses `render_content`: when `show_source=False`, a
+    matching model-authored label is stripped and unprefixed dialogue stays
+    unchanged; when `show_source=True`, a matching label is kept and a missing
+    label is rendered from the trusted source as `<source>: <dialogue>`.
+  - Presentation happens after validation at the execution boundary and
+    never mutates the validated/persisted action. Mismatched labels are not
+    rewritten in presentation; validation rejects them upstream.
+
+### Preserved behavior
+
+- Display defaults to OFF; explicit show/hide parsing is unchanged.
+- Hidden-source language/length checks apply to the visible dialogue;
+  shown-source checks apply to the rendered text including the prefix.
+- Exact canonical quote requests still fail closed
+  (`unverifiable_exact_quote`).
+- Bounded regeneration, content-free failure diagnostics, and the single
+  `ToolExecutor` execution path are unchanged.
+
+---
+
+## 2. Fallback configuration and runtime routing
+
+### Root causes
+
+1. `normalize_routing(require_catalog=True)` rejected `fallback=true` with an
+   empty manual `fallbacks` list. Wizard validation, candidate construction,
+   `TaskCandidate.from_untrusted`, `TaskCreationService.create`, and
+   `TaskManagementService.update_definition` all share that validator, so
+   creating a task or re-saving a legacy empty-list task unchanged failed.
+2. `ProviderManager._routing_eligible` appended the shared Model Testing pool
+   when the global Automatic Fallback setting was enabled without checking
+   the task route's `fallback` flag. `shared_fallback_pairs` evidence also
+   used the global flag only.
+
+### Exact fix
+
+- `backend/ai/task_model_routing.py`
+  - Removed only the `require_catalog and fallback and not fallbacks`
+    rejection. Empty fallback lists are valid; catalog validation, bounds,
+    deduplication, ordering, scope checks, and the rule that fallback entries
+    require fallback on are preserved.
+  - Stored legacy records continue to load structurally with
+    `require_catalog=False`; no migration or rewrite is performed.
+  - `describe()` shows `shared pool` for fallback on with no manual entries.
+- `backend/ai/providers/manager/manager.py`
+  - Shared Model Testing pool candidates are appended only when BOTH the
+    task-level `fallback` flag and the global Automatic Fallback setting are
+    on.
+  - Task fallback OFF is primary-only even when global Automatic Fallback is
+    ON.
+  - Global Automatic Fallback OFF suppresses the shared pool even when task
+    fallback is ON.
+  - Explicit configured legacy fallback lists remain executable in stored
+    order when task fallback is ON, including when the global pool is off.
+  - Shared-pool evidence uses the same task+global gate. Retry, cooldown,
+    quarantine, provider eligibility, capability/exclusion checks, and
+    ProviderManager responsibilities are unchanged.
+  - The shared pool remains dynamic runtime state; Model Testing updates
+    affect subsequent executions without changing stored task records.
+- `backend/bot/handlers/taskloom.py`
+  - Empty manual fallback state is described as using the shared Model
+    Testing pool when Automatic Fallback is enabled instead of showing a
+    blocking missing-alternate message.
+- Auto routing (`model_routing={}`) has no task-level flag and remains
+  governed by the global Automatic Fallback setting.
+
+---
+
+## 3. Team settings and Add Ask from Review
+
+A fresh repository-wide search found no implementation, handler, model,
+persistence, or test for Team settings or Add Ask from Review. The only
+matches were unrelated history-panel fixture names and an unrelated todo test
+name. No files were invented or changed for these flows.
+
+**Exact limitation:** these flows are absent from this repository tree, so
+their contract could not be updated or verified. If they exist on another
+branch or service, that component must be located and updated to use the same
+`normalize_routing` empty-fallback contract and task-level
+fallback/shared-pool semantics. Legacy Team-record compatibility cannot be
+assessed here because no Team storage/model code exists in this tree.
+
+---
+
+## 4. Files changed
 
 | File | Change |
 |---|---|
-| `backend/ai/fallback_settings.py` | **New.** Validation, durable `bot_settings` persistence, in-memory runtime cache and live manager application. |
-| `backend/ai/providers/manager/health.py` | Configurable policy; per-model failure streaks and quarantine state/expiry; success reset; provider quarantine uses the same configured policy. |
-| `backend/ai/providers/manager/manager.py` | Applies fallback settings; appends the shared tested pool after configured manual routes when enabled; disables automatic expansion when off; precise quarantine skips; accurate exhaustion for shared-pool attempts; routing evidence includes automatic-fallback state. |
-| `backend/ai/model_tester.py` | The existing candidate feed also publishes an `AVAILABLE` provider that was not present in the provider-status list (existing default-model exclusion and cached-result rejection stay unchanged). |
-| `backend/bot/handlers/ai.py` | New Model Fallback panel, toggle action, threshold/duration inputs, registration and Settings link. |
-| `backend/runtime/supervisor.py` | Loads the persisted fallback policy at boot before routing starts. |
-| `AGENTS.md` | Documents the shared fallback system and Settings link. |
-| `tests/test_automatic_model_fallback.py` | **New.** 13 focused regression tests. |
-| `IMPLEMENTATION_REPORT.md` | This report (replaced). |
+| `backend/ai/preparation_policy.py` | Trusted source attribution field/data path, strict mismatch/missing validation, trusted rendering for show/hide and language/length checks, updated prompt description. |
+| `backend/ai/task_execution.py` | Presentation uses trusted `render_content` for hidden/shown source while preserving audit copy and fail-closed validation. |
+| `backend/ai/task_model_routing.py` | Allow fallback on with empty manual fallback list; describe shared pool; preserve all other routing validation and legacy reads. |
+| `backend/ai/providers/manager/manager.py` | Gate shared-pool eligibility and evidence on task fallback AND global Automatic Fallback; preserve explicit legacy lists and all other routing/retry/health behavior. |
+| `backend/bot/handlers/taskloom.py` | Clarify empty manual fallback state uses shared Model Testing pool when Automatic Fallback is enabled. |
+| `tests/test_preparation_policy_source.py` | Trusted attribution acceptance, missing/mismatched trusted attribution fail-closed tests, fabricated-label rejection tests. |
+| `tests/test_bio_source_display.py` | Show_source on/off, trusted prefix rendering, hidden stripping, missing/mismatched attribution, audit-copy preservation tests. |
+| `tests/test_preparation_policy_codes.py` | Missing trusted attribution vs fabricated/mismatched code coverage. |
+| `tests/test_preparation_failure_diagnosis.py` | Unprefixed trusted dialogue executes; mismatched/bare content rejected with distinct codes. |
+| `tests/test_task_source_fidelity.py` | Boundary tests updated for trusted unprefixed dialogue and mismatched speaker rejection. |
+| `tests/test_task_nl_interval_creation.py` | Source fidelity updated for trusted unprefixed dialogue. |
+| `tests/test_taskloom_model_routing.py` | Empty fallback list validation, wizard, creation, unchanged editing, legacy draft round-trip tests. |
+| `tests/test_task_routing_snapshot.py` | Empty fallback route valid for new definitions and readable legacy records. |
+| `tests/test_automatic_model_fallback.py` | Task enabled/disabled runtime routing, global interaction, dynamic pool update, legacy explicit-list tests. |
+| `INVESTIGATION.md` | Updated investigation findings and implementation record. |
+| `IMPLEMENTATION_REPORT.md` | This report. |
 
-No SQL is needed: both the candidate pool and the new settings document use
-the existing `bot_settings` key/value store through
-`backend.db.client.settings_document_state` / `settings_document_write`.
-
----
-
-## 3. Validation coverage
-
-`tests/test_automatic_model_fallback.py` pins:
-
-- healthy selected primary is always first and never replaced;
-- failed primary triggers automatic fallback;
-- every eligible Model Testing success can participate, including cross-provider;
-- untested, failed and cached models are never selected;
-- configured consecutive-failure threshold quarantines the model;
-- quarantined models are skipped completely while other eligible models serve;
-- primary becomes eligible again after quarantine expires;
-- successful execution resets the consecutive-failure counter;
-- model-scoped 429 quarantines only the model, while quota/auth failures keep
-  provider scope;
-- fallback exhaustion is bounded and reports accurate metadata;
-- Task #22-style manual routing with an empty fallback list uses the shared
-  tested pool without a task-row change;
-- Automatic Fallback Off disables the shared pool;
-- persisted settings round-trip, validate input, report write failures
-  honestly and apply to the live manager;
-- the Model Fallback panel and input validation render and save correctly.
-
-Existing routing, candidate-pool, model-tester, provider-mesh and settings
-tests stay green.
+No SQL, schema, `DATABASE_ARCHITECTURE.md`, secrets, Render/deployment, or
+unrelated files were changed.
 
 ---
 
-## 4. Commands and exact results
+## 5. Commands and exact results
 
 | Check | Result |
 |---|---|
+| Focused tests (preparation policy/display/source/diagnosis, task wizard, taskloom routing, routing snapshot, automatic fallback, routing reliability) | **293 passed** |
 | `python3 -m compileall -q backend tests` | exit 0 |
 | `git diff --check` | exit 0 |
-| Focused tests after remote merge (`test_automatic_model_fallback`, `test_provider_fallback_traffic`, `test_task_model_routing`, `test_gemini_model_discovery`, `test_model_candidate_pool`) | **84 passed** |
-| Full suite after remote merge `python3 -m pytest -q` | **8,549 passed, 27 skipped**; one unrelated timing-sensitive failure in `test_media_stt_chunking.py::test_a_spent_aggregate_deadline_fails_the_operation` passed on isolated rerun (1 passed) |
-| `git status --short --branch` | clean on `main` after commit; remote verified separately |
+| Full suite `python3 -m pytest -q` | **8,562 passed, 27 skipped** (230.16s), 3 deprecation/pending warnings |
 
-No dependency, frontend build, environment, Render or Supabase change was
+No dependency, frontend build, environment, Render, or Supabase change was
 needed.
 
 ---
 
-## 5. Known limits and unverified behavior
+## 6. Known limits and unverified behavior
 
-- **No live provider reliability was verified.** Tests use scripted providers
-  and local doubles; no live provider calls, quota, latency or recovery were
-  observed.
-- **The Telegram UI was not opened interactively.** Panel and input handlers
-  are covered by unit tests only.
-- **Existing router contract kept:** a provider's configured/default model is
-  still dropped from the published candidate feed because the router already
-  tries that model first on its provider; all other proven `AVAILABLE` models
-  enter the shared pool.
-- **No deployment was performed.** Render state, environment variables and the
-  connected Supabase project were not touched.
-- **Quarantine is process-local in memory**, matching the existing provider
-  health tracker. Settings persist across restarts; live failure counters and
-  active quarantine timers start fresh on process start.
-- **Remote merge:** remote `main` had advanced through `bf9f151`
-  (per-model tool-incompatible evidence, chat-scoped history/reply context,
-  latency tracing, Exa search and reaction scheduling). The merge keeps those
-  changes; `ProviderManager` combines the remote tool-incompatible skip with
-  our quarantine skip reason, and manual routing passes `needs_tools` into the
-  merged per-model availability check.
+- **No live Telegram execution evidence.** The Bio path was verified with
+  scripted providers and coordinator/unit tests only; Task #22 was not run in
+  production and Bio end-to-end behavior is not claimed as verified.
+- **No live provider/model behavior verified.** Whether the production model
+  omits or fabricates a speaker label under the updated prompt was not
+  observed live; fabricated/mismatched labels fail closed by design.
+- **Task #22 live data not inspected.** Stored instruction/routing and
+  provider attempt metadata were not queried from production; generated
+  content is intentionally never logged.
+- **Telegram UI not opened interactively.** Taskloom/model panel changes are
+  covered by handler-level tests only.
+- **Model Testing pool state in production not inspected.** Dynamic pool
+  tests exercise the existing runtime candidate-feed path, not a live
+  discovery run.
+- **Team settings and Add Ask from Review absent.** No implementation or
+  compatibility check was possible in this tree.
+- **Pre-existing branch history.** Local `main` was 11 commits ahead of
+  `origin/main` (`f6d6e6240ce088cd6c4e520aecb5ef1a403c35a8`) before this work.
+  Delivery fast-forwards `origin/main` with this scoped commit on top of
+  local `main`; no rebase, force-push, or history rewrite was performed.
+  Commit/remote verification is recorded in the final delivery report.
 
 ---
 
-## 6. Preserved reference example (latency instrumentation)
+## 7. Preserved reference example (latency instrumentation)
 
 This line is kept because `tests/test_ai_latency_instrumentation.py` parses it
 from this report to check the documented arithmetic:

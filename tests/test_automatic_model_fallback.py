@@ -11,8 +11,10 @@ Model Testing candidate feed and health tracker:
 * model-specific and provider-wide failures keep their actual scope;
 * exhausted fallback returns one bounded, accurate failure;
 * persisted settings apply at runtime;
-* a Task #22-style manual route with an empty fallback list uses the shared
-  tested-model pool without a task-row change.
+* a Task #22-style manual route with fallback enabled and an empty fallback
+  list uses the shared tested-model pool dynamically without a task-row
+  change, while task fallback OFF stays primary-only even when the global
+  setting is ON.
 """
 from __future__ import annotations
 
@@ -232,7 +234,9 @@ async def test_every_available_model_testing_pair_can_serve_as_fallback():
         [_Status("gemini", "primary"), _Status("groq", "configured")],
     )
 
-    response = await pm.chat(MESSAGES, routing=_manual(pm, "gemini", "primary"))
+    response = await pm.chat(
+        MESSAGES, routing=_manual(pm, "gemini", "primary", fallback=True)
+    )
 
     assert response.success is True
     assert probe.calls == [("gemini", "primary"), ("groq", "groq-tested")]
@@ -496,10 +500,108 @@ async def test_disabled_automatic_fallback_does_not_use_the_shared_pool():
         {"enabled": False, "failure_threshold": 5, "quarantine_seconds": 600}
     )
 
-    response = await pm.chat(MESSAGES, routing=_manual(pm, "p", "primary"))
+    # The task enables fallback, but the global Automatic Fallback setting
+    # suppresses the shared pool.
+    response = await pm.chat(
+        MESSAGES, routing=_manual(pm, "p", "primary", fallback=True)
+    )
 
     assert response.success is False
     assert probe.calls == [("p", "primary")]
+
+
+@pytest.mark.asyncio
+async def test_task_disabled_fallback_is_primary_only_even_with_global_enabled():
+    probe = _Probe()
+    gemini = _Provider(
+        "gemini", "primary", responses={"primary": [_model_not_found()]}, probe=probe
+    )
+    groq = _Provider(
+        "groq", "configured", responses={"groq-tested": [_ok()]}, probe=probe
+    )
+    pm = _manager(gemini, groq)
+    _feed(
+        pm,
+        [_available("groq", "groq-tested")],
+        [_Status("gemini", "primary"), _Status("groq", "configured")],
+    )
+
+    # Global Automatic Fallback defaults to ON, but the task's explicit OFF
+    # flag must keep the route primary-only.
+    assert fallback_settings.current()["enabled"] is True
+    response = await pm.chat(
+        MESSAGES, routing=_manual(pm, "gemini", "primary", fallback=False)
+    )
+
+    assert response.success is False
+    assert probe.calls == [("gemini", "primary")]
+    assert response.metadata["routing"]["fallback_enabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_shared_pool_is_dynamic_and_never_frozen_into_the_task_route():
+    probe = _Probe()
+    gemini = _Provider(
+        "gemini",
+        "primary",
+        responses={"gemini-3.5-flash": [_model_not_found(), _model_not_found()]},
+        probe=probe,
+    )
+    groq = _Provider(
+        "groq",
+        "configured",
+        responses={"groq-tested": [_ok()], "groq-new": [_ok()]},
+        probe=probe,
+    )
+    pm = _manager(gemini, groq)
+    route = _task22_route()  # empty fallbacks
+
+    _feed(
+        pm,
+        [_available("groq", "groq-tested")],
+        [_Status("gemini", "primary"), _Status("groq", "configured")],
+    )
+    first = await pm.chat(MESSAGES, routing=route)
+    assert first.success is True
+    assert probe.calls[-1] == ("groq", "groq-tested")
+
+    # The pool is replaced by a newer Model Testing result; the stored task
+    # route is unchanged and the next execution follows the new pool.
+    _feed(
+        pm,
+        [_available("groq", "groq-new")],
+        [_Status("gemini", "primary"), _Status("groq", "configured")],
+    )
+    second = await pm.chat(MESSAGES, routing=route)
+    assert second.success is True
+    assert probe.calls[-1] == ("groq", "groq-new")
+    assert route["fallbacks"] == []
+
+
+@pytest.mark.asyncio
+async def test_configured_legacy_fallback_list_still_runs_when_global_pool_is_off():
+    probe = _Probe()
+    p = _Provider(
+        "p",
+        "primary",
+        responses={"primary": [_model_not_found()], "legacy": [_ok()]},
+        probe=probe,
+    )
+    pm = _manager(p)
+    _feed(pm, [_available("p", "shared")], [_Status("p", "primary")])
+    pm.apply_fallback_settings(
+        {"enabled": False, "failure_threshold": 5, "quarantine_seconds": 600}
+    )
+    legacy_route = _manual(
+        pm, "p", "primary", fallback=True,
+        fallbacks=[{"provider": "p", "model": "legacy"}],
+    )
+
+    response = await pm.chat(MESSAGES, routing=legacy_route)
+
+    assert response.success is True
+    assert probe.calls == [("p", "primary"), ("p", "legacy")]
+    assert response.metadata["routing"]["fallback_occurred"] is True
 
 
 # ── Persisted settings and runtime application ───────────────────────────────

@@ -179,8 +179,24 @@ async def test_visible_length_is_enforced_on_generated_content():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("generated", [DIALOGUE, "Shikamaru: " + DIALOGUE])
-async def test_attribution_to_the_requested_source_is_required(generated):
+async def test_unprefixed_dialogue_uses_the_trusted_source():
+    providers = _ScriptedProviders(_response(_json_body(DIALOGUE)))
+    result, stored, calls = await _run(providers)
+
+    assert result.success and result.status == "succeeded"
+    assert calls == [("bio_set_text", {"text": DIALOGUE}, 42)]
+    assert stored.preparation_metadata["action"]["arguments"]["text"] == DIALOGUE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "generated, code",
+    [
+        ("Shikamaru: " + DIALOGUE, "attribution_mismatch"),
+        ("Shikamaru Nara", "attribution_missing"),
+    ],
+)
+async def test_fabricated_or_missing_attribution_content_is_rejected(generated, code):
     providers = _ScriptedProviders(_response(_json_body(generated)))
     result, stored, calls = await _run(providers)
 
@@ -188,6 +204,7 @@ async def test_attribution_to_the_requested_source_is_required(generated):
     assert calls == []
     assert stored.error_metadata["error_class"] == "content_policy_rejected"
     assert stored.error_metadata["failure_stage"] == "content_policy"
+    assert stored.error_metadata["policy_violation"] == code
 
 
 # ── Precise violation codes through the real coordinator ──────────────────
@@ -207,7 +224,7 @@ async def test_visible_length_code_is_persisted():
 
 @pytest.mark.asyncio
 async def test_missing_and_wrong_attribution_persist_distinct_codes():
-    missing = _ScriptedProviders(_response(_json_body(DIALOGUE)))
+    missing = _ScriptedProviders(_response(_json_body("Shikamaru Nara")))
     _, stored, calls = await _run(missing)
     assert calls == []
     assert stored.error_metadata["policy_violation"] == "attribution_missing"

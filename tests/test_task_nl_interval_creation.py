@@ -294,14 +294,15 @@ def test_max_length_semantics_still_strict():
 
 
 def test_source_fidelity_still_enforced():
-    """The live Ayumi drift and unattributed generic text are still rejected;
-    a self-attributed generated dialogue passes (no canonical claim)."""
+    """Fabricated/mismatched speakers are rejected; unprefixed dialogue uses
+    the trusted task source, and a matching label passes too."""
     policy = derive_policy(LIVE_REQUEST_1)
     assert policy.source == "آیانامی ری"
+    assert policy.trusted_attribution == "آیانامی ری"
     with pytest.raises(PreparationPolicyError):
         validate_content("Ayumi: Every star begins as a dream!", policy)
-    with pytest.raises(PreparationPolicyError):
-        validate_content("Every star begins as a dream!", policy)
+    generic = "Every star begins as a dream!"
+    assert validate_content(generic, policy) == generic
     line = "آیانامی ری: " + "د" * 40
     assert validate_content(line, policy) == line
 

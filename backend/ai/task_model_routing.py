@@ -345,11 +345,10 @@ def normalize_routing(value: Any, *, require_catalog: bool = True) -> dict[str, 
         fallbacks.append({"provider": fb_provider, "model": fb_model})
     if fallbacks and not fallback:
         raise TaskModelRoutingError("fallback models require fallback on")
-    if require_catalog and fallback and not fallbacks:
-        # Definition time: "fallback on" with nothing to fall back to is a
-        # configuration the owner cannot have meant. Stored records keep
-        # loading (``require_catalog=False``) so nothing already saved breaks.
-        raise TaskModelRoutingError("fallback on needs at least one alternate model")
+    # Fallback on with an empty list is valid: the primary is tried first and
+    # eligible alternatives come from the current shared Model Testing pool at
+    # runtime (ProviderManager owns that policy). Manual fallback entries stay
+    # optional and legacy explicit lists remain stored as written.
     if scope == FALLBACK_SCOPE_SAME_PROVIDER:
         foreign = [item for item in fallbacks if item["provider"] != provider]
         if foreign:
@@ -423,4 +422,6 @@ def describe(routing: Any) -> str:
         return f"{label} · fallback off"
     scope = "same provider" if normalized["fallback_scope"] == FALLBACK_SCOPE_SAME_PROVIDER else "cross-provider"
     count = len(normalized["fallbacks"])
+    if count == 0:
+        return f"{label} · fallback on ({scope}, shared pool)"
     return f"{label} · fallback on ({scope}, {count} alternate{'s' if count != 1 else ''})"

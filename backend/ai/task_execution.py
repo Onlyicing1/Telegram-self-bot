@@ -63,7 +63,7 @@ from backend.ai.preparation_policy import (
     PreparationPolicy,
     PreparationPolicyError,
     derive_policy,
-    strip_attribution_prefix,
+    render_content,
     validate_prepared_arguments,
 )
 from backend.ai.retry import FailureClass, classify_failure, retry_delay, can_retry
@@ -284,23 +284,22 @@ class TaskPreparationError(ValueError):
 def present_calls(calls: list[dict[str, Any]], instruction: str) -> list[dict[str, Any]]:
     """Apply the task's PRESENTATION contract to validated calls.
 
-    Separation of the two concepts a named-source task carries: source
-    IDENTITY is validated on the generated line (preparation, persisted
-    metadata, boundary) and the owner-visible FORMATTING is applied here —
-    after the last validation and immediately before the ToolExecutor — so a
-    source task executes "Don't be afraid…" while still having proven the line
-    was attributed to the requested source. Displaying the source is opt-in:
-    the label is kept ONLY when the instruction explicitly asked for it.
+    Source attribution comes from the trusted task instruction. The model
+    does not have to reproduce a speaker prefix: a matching opening label is
+    removed when the source is hidden, and an omitted label is rendered from
+    the trusted source when display is enabled. A mismatched label is never
+    rewritten here — validation rejects it upstream.
 
     The validated calls are never mutated: they remain what is persisted as
     the occurrence's prepared action, so every later re-validation sees the
-    same deterministic attributed text. Returns the input unchanged when the
-    task requested the visible-source presentation.
+    same deterministic text. Returns the input unchanged when no content
+    field changes (including the existing explicit-label show-source path).
     """
     policy = derive_policy(instruction)
-    if policy.show_source or not policy.source:
+    if not policy.source and not policy.trusted_attribution:
         return calls
     presented: list[dict[str, Any]] = []
+    changed = False
     for call in calls:
         arguments = call.get("arguments")
         if not isinstance(arguments, dict):
@@ -311,17 +310,21 @@ def present_calls(calls: list[dict[str, Any]], instruction: str) -> list[dict[st
             value = arguments.get(field)
             if not isinstance(value, str):
                 continue
-            visible = strip_attribution_prefix(value, policy.source)
-            if visible is None or not visible.strip():
+            try:
+                visible = render_content(value, policy)
+            except PreparationPolicyError:
+                continue
+            if visible == value or not visible.strip():
                 continue
             if rewritten is None:
                 rewritten = dict(arguments)
             rewritten[field] = visible
+            changed = True
         presented.append(
             {"name": call.get("name"), "arguments": rewritten}
             if rewritten is not None else call
         )
-    return presented
+    return presented if changed else calls
 
 
 def _load_preparation_json(raw: str) -> Any:

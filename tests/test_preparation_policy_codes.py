@@ -11,6 +11,7 @@ import pytest
 from backend.ai.preparation_policy import (
     DEFAULT_VIOLATION_CODE,
     POLICY_VIOLATION_CODES,
+    PreparationPolicy,
     PreparationPolicyError,
     derive_policy,
     validate_content,
@@ -69,14 +70,28 @@ def test_exact_length_violation_is_a_mismatch_not_exceeded():
     assert validate_content("a" * 10, policy) == "a" * 10
 
 
-def test_missing_attribution_is_distinguished_from_a_wrong_speaker():
+def test_missing_trusted_attribution_is_distinguished_from_a_wrong_speaker():
     policy = derive_policy(INSTRUCTION)
-    # No speaker label was attempted at all.
-    assert _code(DIALOGUE, policy) == "attribution_missing"
+    # Unprefixed dialogue is valid because the task instruction supplies the
+    # trusted source attribution; no model prefix is required.
+    assert validate_content(DIALOGUE, policy) == DIALOGUE
+    # A source policy without trusted attribution data fails closed.
+    untrusted = PreparationPolicy(
+        language="english", max_length=70, source="Shikamaru Nara",
+    )
+    assert _code(DIALOGUE, untrusted) == "attribution_missing"
     # A label exists but names a different speaker.
     assert _code("Naruto Uzumaki: " + DIALOGUE, policy) == "attribution_mismatch"
     # A short form of the requested name is still a mismatch.
     assert _code("Shikamaru: " + DIALOGUE, policy) == "attribution_mismatch"
+    # A trusted attribution that disagrees with the policy source is rejected.
+    fabricated = PreparationPolicy(
+        language="english", max_length=70, source="Shikamaru Nara",
+        trusted_attribution="Naruto Uzumaki",
+    )
+    assert _code(DIALOGUE, fabricated) == "attribution_mismatch"
+    # A bare source name has no dialogue to attribute.
+    assert _code("Shikamaru Nara", policy) == "attribution_missing"
 
 
 def test_label_without_a_dialogue_line_is_empty_content():

@@ -28,6 +28,7 @@ from backend.helper import symbols as sym
 
 from backend.ai.database.task_repository import InMemoryTaskRepository
 from backend.ai.preparation_policy import (
+    PreparationPolicy,
     PreparationPolicyError,
     derive_policy,
     strip_attribution_prefix,
@@ -132,23 +133,51 @@ def test_show_marker_without_a_source_is_inert():
 # ── source fidelity, language and length are unchanged ──────────────────────
 
 
-def test_identity_validation_is_unchanged_by_the_display_default():
+def test_trusted_attribution_accepts_unprefixed_dialogue():
     policy = derive_policy(EN_SOURCE_ONLY)
     assert policy.show_source is False
-    # The generated line must STILL self-attribute to the requested source.
+    assert policy.trusted_attribution == EN_SOURCE
+    # The model does not have to reproduce the trusted source prefix.
+    assert validate_content(EN_LINE, policy) == EN_LINE
     assert validate_content(EN_ATTRIBUTED, policy) == EN_ATTRIBUTED
-    with pytest.raises(PreparationPolicyError):
+    # A fabricated/mismatched speaker label is still rejected.
+    with pytest.raises(PreparationPolicyError) as caught:
         validate_content("Ayumi: Every star begins as a dream!", policy)
-    with pytest.raises(PreparationPolicyError):
-        validate_content(EN_LINE, policy)  # unattributed generic text
+    assert caught.value.code == "attribution_mismatch"
 
 
-def test_explicit_show_is_validated_on_the_rendered_text():
+@pytest.mark.parametrize("show_source", [False, True])
+def test_missing_trusted_attribution_fails_closed_for_both_displays(show_source):
+    policy = PreparationPolicy(
+        language="english", source=EN_SOURCE, show_source=show_source,
+    )
+    with pytest.raises(PreparationPolicyError) as caught:
+        validate_content(EN_LINE, policy)
+    assert caught.value.code == "attribution_missing"
+    assert "trusted source attribution" in str(caught.value)
+
+
+def test_mismatched_trusted_attribution_fails_closed():
+    policy = PreparationPolicy(
+        language="english", source=EN_SOURCE, trusted_attribution="Ayumi",
+    )
+    with pytest.raises(PreparationPolicyError) as caught:
+        validate_content(EN_LINE, policy)
+    assert caught.value.code == "attribution_mismatch"
+
+
+def test_explicit_show_renders_the_trusted_prefix_for_unprefixed_dialogue():
     policy = derive_policy(EN_SOURCE_SHOWN)
     assert policy.show_source is True
-    assert validate_content(EN_ATTRIBUTED, policy) == EN_ATTRIBUTED
-    with pytest.raises(PreparationPolicyError):
-        validate_content(EN_LINE, policy)
+    assert validate_content(EN_LINE, policy) == EN_LINE
+    calls = [{"name": "bio_set_text", "arguments": {"text": EN_LINE}}]
+    presented = present_calls(calls, EN_SOURCE_SHOWN)
+    assert presented[0]["arguments"]["text"] == EN_ATTRIBUTED
+    assert calls[0]["arguments"]["text"] == EN_LINE  # audit copy untouched
+    assert present_calls(
+        [{"name": "bio_set_text", "arguments": {"text": EN_ATTRIBUTED}}],
+        EN_SOURCE_SHOWN,
+    )[0]["arguments"]["text"] == EN_ATTRIBUTED
 
 
 def test_length_applies_to_the_visible_text_when_the_label_is_hidden():
@@ -208,11 +237,9 @@ def test_tasks_without_a_source_are_untouched():
     assert present_calls(calls, "every 5 minutes send hello") is calls
 
 
-def test_presentation_never_invents_content_for_an_unattributed_line():
+def test_presentation_leaves_unprefixed_dialogue_unchanged_when_hidden():
     calls = [{"name": "bio_set_text", "arguments": {"text": EN_LINE}}]
-    # The line cannot be stripped (no verified attribution) — it is passed
-    # through unchanged; validation upstream would already have rejected it.
-    assert present_calls(calls, EN_SOURCE_ONLY)[0]["arguments"]["text"] == EN_LINE
+    assert present_calls(calls, EN_SOURCE_ONLY) is calls
     assert strip_attribution_prefix(EN_LINE, EN_SOURCE) is None
 
 
