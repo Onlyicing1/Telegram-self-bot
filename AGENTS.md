@@ -630,6 +630,22 @@ error.
   (`backend/ai/tools/websearch.py`). A confirmed billing (402) or
   authentication (401/403) failure disables it through the shared health
   tracker and is latched in the adapter, so it is never retried.
+- **Web fetch capability**: the READ_ONLY `web_fetch` tool
+  (`backend/ai/tools/webfetch.py` → `backend/services/web_fetch_service.py`)
+  reads one public http(s) URL supplied by the owner. Every URL and redirect
+  target is validated (http/https only, standard port only, no embedded
+  credentials, no localhost/metadata hostnames, DNS answers and IP literals
+  must be globally routable). Each connection is pinned to the validated IP
+  while the Host header and TLS SNI/hostname verification stay the real
+  hostname, so DNS rebinding and redirect bypasses fail closed. No cookies,
+  Authorization header, proxy environment or referer are sent. URL length,
+  response bytes, parser work, timeout, redirect count and content types
+  (`text/html`, `application/xhtml+xml`, `text/plain`, identity encoding)
+  are bounded; errors carry fixed bounded text only. Extracted title, main
+  readable text, final URL and source metadata return to the model as
+  clearly marked UNTRUSTED data — page content never becomes system
+  instructions, permissions, or commands. No login, forms, browser
+  automation, database change or new dependency.
 - **Intent boundary**: natural-language intent is decided by the AI alone.
   Immediate workflow vs durable task is a prompt-contract distinction
   (`backend/ai/prompt/template.py`), not a keyword detector — `weekly`,

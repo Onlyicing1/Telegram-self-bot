@@ -64,6 +64,7 @@ _STATUS_LABELS: dict[str, str] = {
     "save": sym.label(sym.OP_SAVE, "Saving..."),
     "save_by_link": sym.label(sym.OP_SAVE, "Saving from link..."),
     "search": sym.label(sym.OP_SEARCH, "Searching saved items..."),
+    "web_fetch": sym.label(sym.ICON_WEB, "Reading web page..."),
     "list_saves": sym.label(sym.CONTENT_STATIC, "Loading saved items..."),
     "database_stats": sym.label(sym.ICON_STATS, "Checking database..."),
     "delete": sym.label(sym.OP_DELETE, "Deleting..."),

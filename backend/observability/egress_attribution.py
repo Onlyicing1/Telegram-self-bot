@@ -153,6 +153,8 @@ _LABELS = frozenset({
     "task_repository", "dashboard_reads",
     # Application response route classes (fixed, never a path).
     "health", "api", "assets", "guide", "spa",
+    # Call-site labels for other known HTTP work.
+    "web_fetch",
 })
 
 _FIELDS = (
