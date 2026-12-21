@@ -588,6 +588,17 @@ async def _ai_settings_panel_handler(event, extra: str) -> tuple[str, str, list]
         lines.append("My message in replies · unavailable (database read failed)")
     else:
         lines.append(f"My message in replies · {'On' if show_question else 'Off'}")
+    try:
+        from backend.ai import chat_modes
+        await chat_modes.ensure_loaded()
+        interaction_default = chat_modes.resolve_cached(0)["default"]
+        interaction_count = len(chat_modes.list_configured_chats())
+        lines.append(
+            f"Interaction mode · default {chat_modes.mode_label(interaction_default)}"
+            + f" · {interaction_count} chat override(s)"
+        )
+    except Exception:  # noqa: BLE001 — settings text never blocks the panel
+        pass
 
     builder = InlinePanelBuilder()
     builder.add_row("English wake word", "input:ai_settings:trigger_en")
@@ -604,6 +615,7 @@ async def _ai_settings_panel_handler(event, extra: str) -> tuple[str, str, list]
         f"Output language: {content_language['label']} → next",
         "action:ai_content_language",
     )
+    builder.add_row("Interaction mode", "action:ai_chat_modes_current")
     builder.add_row("Model fallback", "panel:ai_model_fallback")
     builder.add_row("Advanced", "panel:ai_settings_adv")
     _nav_buttons(builder)

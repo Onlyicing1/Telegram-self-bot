@@ -890,6 +890,17 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
     # active-request exclusion and as the boundary for "up to this message".
     request_chat_id = getattr(event, "chat_id", None)
     request_message_id = getattr(getattr(event, "message", None), "id", None)
+    # Snapshot the effective interaction mode once for this request. Mode
+    # changes made while it runs affect later requests only.
+    from backend.ai import chat_modes
+    try:
+        mode_snapshot = await chat_modes.resolve_mode(request_chat_id)
+        request_mode = mode_snapshot.get("mode") or chat_modes.MODE_EDIT
+    except Exception as exc:  # noqa: BLE001 — a mode read never breaks a request
+        logger.warning("AI handler: interaction mode resolve failed: %s", type(exc).__name__)
+        request_mode = chat_modes.MODE_EDIT
+    hybrid_mode = request_mode == chat_modes.MODE_HYBRID
+    replace_handle = None
     rid = ai_diag.new_request_id()
     ai_diag.register_start(rid, owner_id=owner_id)
     # The trace starts at the Telegram update receipt, so the dispatch work the
@@ -1002,17 +1013,41 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
             request_media_type=request_media_type,
         )
 
+        # Replace mode: register the request first, obtain a Helper message,
+        # and only then remove the original message. Any failure leaves the
+        # original untouched and safely falls back to Edit mode.
+        if request_mode == chat_modes.MODE_REPLACE:
+            from backend.ai import chat_interaction
+            replace_handle = await chat_interaction.begin_replace_request(
+                owner_id=owner_id,
+                chat_id=request_chat_id,
+                message_id=request_message_id,
+                prompt=prompt_text,
+                display_prompt=display_prompt,
+                show_question=show_question,
+                event=event,
+                client=client,
+            )
+            if replace_handle is None:
+                request_mode = chat_modes.MODE_EDIT
+
         async def _status_callback(status: str) -> None:
+            if replace_handle is not None:
+                await replace_handle.status(status)
+                return
+            if hybrid_mode:
+                return
             try:
                 from backend.ai.tools.delivery import format_status
                 await event.edit(format_status(display_prompt, status, show_question))
             except Exception as exc:
                 logger.debug("AI handler: status edit failed: %s", exc)
 
-        try:
-            await event.edit(_format_thinking(display_prompt, show_question))
-        except Exception as exc:
-            logger.warning("AI handler: failed to edit thinking state: %s", exc)
+        if replace_handle is None and not hybrid_mode:
+            try:
+                await event.edit(_format_thinking(display_prompt, show_question))
+            except Exception as exc:
+                logger.warning("AI handler: failed to edit thinking state: %s", exc)
 
         async with ai_latency.stage("ai_engine"):
             result = await asyncio.wait_for(
@@ -1059,6 +1094,8 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
             if wizard is not None:
                 ai_diag.set_stage(rid, "TASK_WIZARD")
                 if await _open_task_wizard(event, client, owner_id, wizard):
+                    if replace_handle is not None:
+                        await replace_handle.finish_silent()
                     trace_outcome = "success"
                     ai_latency.mark_skipped("telegram_delivery", "task_wizard")
                     ai_diag.mark_success("TASK_WIZARD")
@@ -1095,14 +1132,17 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                 ai_latency.mark_skipped("telegram_delivery", "silent_delete")
                 ai_diag.set_stage(rid, "DELETE_SILENT")
                 ai_diag.mark_success("DELETE_SILENT")
-                try:
-                    await event.edit(display_prompt)
-                except Exception as exc:
-                    logger.debug(
-                        "AI handler: silent delete revert edit skipped "
-                        "(request message likely deleted as part of the "
-                        "operation): %s", exc,
-                    )
+                if replace_handle is not None:
+                    await replace_handle.finish_silent()
+                else:
+                    try:
+                        await event.edit(display_prompt)
+                    except Exception as exc:
+                        logger.debug(
+                            "AI handler: silent delete revert edit skipped "
+                            "(request message likely deleted as part of the "
+                            "operation): %s", exc,
+                        )
                 return
             ai_diag.set_stage(rid, "TELEGRAM_REPLY")
             logger.info("AI_RESPONSE_SEND_START id=%s", rid)
@@ -1130,7 +1170,57 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                     notes.append(f"_{line}_")
             if notes and not is_media_answer:
                 response_text = f"{response_text}\n\n" + "\n".join(notes)
-            if is_media_answer:
+            if replace_handle is not None:
+                # Replace / Helper Panel: the answer is shown through the Helper
+                # Bot; the original message was removed only after the Helper
+                # placeholder existed.
+                async with ai_latency.stage("telegram_delivery") as delivery_span:
+                    delivery_result = await replace_handle.deliver_success(
+                        user_message=display_prompt,
+                        response_text=response_text,
+                        result=result,
+                        event=event,
+                        client=client,
+                    )
+                    delivery_span.add_meta(
+                        chunks=delivery_result.chunks_delivered
+                    )
+            elif hybrid_mode:
+                # Hybrid / Companion Panel: keep the original message intact and
+                # deliver the normal answer as new reply message(s).
+                async with ai_latency.stage("telegram_delivery") as delivery_span:
+                    if is_media_answer:
+                        delivery_result = await deliver_single_message(
+                            event, display_prompt, response_text, show_question,
+                            client=client, notes=tuple(notes),
+                            preserve_request=True,
+                        )
+                    else:
+                        delivery_result = await deliver_response(
+                            event, display_prompt, response_text, show_question,
+                            preserve_request=True,
+                        )
+                    delivery_span.add_meta(
+                        chunks=delivery_result.chunks_delivered
+                    )
+                if delivery_result.success:
+                    try:
+                        from backend.ai import chat_interaction
+                        await chat_interaction.send_hybrid_companion(
+                            owner_id=owner_id,
+                            chat_id=request_chat_id,
+                            message_id=request_message_id,
+                            prompt=prompt_text,
+                            display_prompt=display_prompt,
+                            show_question=show_question,
+                            result=result,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "AI handler: hybrid companion failed: %s",
+                            type(exc).__name__,
+                        )
+            elif is_media_answer:
                 # A media answer is ONE logical result: delivered as ONE
                 # controlled response (the complete result attached when it
                 # cannot fit one message), never as one message per page.
@@ -1163,9 +1253,15 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
             )
             from backend.ai.context.reply_resolver import get_resolver
             meta = result.metadata or {}
+            assistant_message_id = int(
+                getattr(getattr(event, "message", None), "id", 0) or 0
+            )
+            if replace_handle is not None or hybrid_mode:
+                delivered_ids = tuple(getattr(delivery_result, "message_ids", ()) or ())
+                assistant_message_id = int(delivered_ids[0]) if delivered_ids else 0
             get_resolver().register(
-                telegram_msg_id=event.message.id,
-                chat_id=getattr(event, "chat_id", 0) or 0,
+                telegram_msg_id=assistant_message_id,
+                chat_id=int(request_chat_id or 0) or int(getattr(event, "chat_id", 0) or 0),
                 session_id=session_id,
                 role="assistant",
                 content=result.response,
@@ -1189,23 +1285,43 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
             final_text = _format_failure(
                 display_prompt, _failure_notice(result), show_question
             )
-            try:
-                await event.edit(final_text)
-            except Exception as exc:
-                logger.warning("AI handler: failed to edit error response: %s", exc)
+            if replace_handle is not None:
+                await replace_handle.deliver_failure(
+                    notice_text=final_text, result=result, event=event, client=client,
+                )
+            elif hybrid_mode:
                 try:
                     await event.reply(final_text)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("AI handler: failed to reply error response: %s", exc)
+            else:
+                try:
+                    await event.edit(final_text)
+                except Exception as exc:
+                    logger.warning("AI handler: failed to edit error response: %s", exc)
+                    try:
+                        await event.reply(final_text)
+                    except Exception:
+                        pass
         else:
             trace_outcome = "failed"
             ai_latency.mark_skipped("telegram_delivery", "empty_result")
             error_msg = _describe_empty_result(result)
             final_text = _format_error(display_prompt, error_msg, show_question)
-            try:
-                await event.edit(final_text)
-            except Exception as exc:
-                logger.warning("AI handler: failed to edit no-response error: %s", exc)
+            if replace_handle is not None:
+                await replace_handle.deliver_failure(
+                    notice_text=final_text, result=result, event=event, client=client,
+                )
+            elif hybrid_mode:
+                try:
+                    await event.reply(final_text)
+                except Exception as exc:
+                    logger.warning("AI handler: failed to reply no-response error: %s", exc)
+            else:
+                try:
+                    await event.edit(final_text)
+                except Exception as exc:
+                    logger.warning("AI handler: failed to edit no-response error: %s", exc)
 
     except asyncio.TimeoutError:
         trace_outcome = "timeout"
@@ -1220,10 +1336,20 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
             f"Request timed out after {int(_AI_EXECUTE_TIMEOUT)} seconds.",
             show_question,
         )
-        try:
-            await event.edit(error_text)
-        except Exception as exc:
-            logger.error("AI handler: failed to edit timeout error: %s", exc)
+        if replace_handle is not None:
+            await replace_handle.deliver_failure(
+                notice_text=error_text, event=event, client=client,
+            )
+        elif hybrid_mode:
+            try:
+                await event.reply(error_text)
+            except Exception as exc:
+                logger.error("AI handler: failed to reply timeout error: %s", exc)
+        else:
+            try:
+                await event.edit(error_text)
+            except Exception as exc:
+                logger.error("AI handler: failed to edit timeout error: %s", exc)
 
     except asyncio.CancelledError:
         trace_outcome = "cancelled"
@@ -1234,10 +1360,23 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
         logger.exception("AI handler error: %s (id=%s)", exc, rid)
         trace("AI_HANDLER_ERROR", error=str(exc))
         error_text = _format_error(display_prompt, _humanize_error(str(exc)), show_question)
-        try:
-            await event.edit(error_text)
-        except Exception as edit_exc:
-            logger.error("AI handler: failed to edit error state: %s", edit_exc)
+        if replace_handle is not None:
+            try:
+                await replace_handle.deliver_failure(
+                    notice_text=error_text, event=event, client=client,
+                )
+            except Exception:
+                logger.exception("AI handler: helper error delivery failed")
+        elif hybrid_mode:
+            try:
+                await event.reply(error_text)
+            except Exception as edit_exc:
+                logger.error("AI handler: failed to reply error state: %s", edit_exc)
+        else:
+            try:
+                await event.edit(error_text)
+            except Exception as edit_exc:
+                logger.error("AI handler: failed to edit error state: %s", edit_exc)
 
     finally:
         ai_diag.register_end(rid)

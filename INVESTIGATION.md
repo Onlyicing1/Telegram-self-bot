@@ -210,3 +210,82 @@ Inspected baseline: `origin/main` `9216a8900453e800e1dbf8b0c67d26637b686756`.
   pool inspection, or deployment was performed; tests use real handlers with
   in-memory repositories, scripted/fake clients, and patched provider
   boundaries.
+
+## G. Per-chat AI interaction modes (2026-12-20)
+
+Inspected baseline: `origin/main`
+`c7b03896ae8473dbeff3c5effc8a5a67cf4557ba` (clean worktree, HEAD equal to
+origin/main before edits). No Notion page was available in the workspace, so
+the implementation follows the task requirements and source inspection.
+
+### G.1 Findings and constraints
+
+- `_execute_ai` in `backend/bot/handlers/ai_unified.py` owns the request
+  lifecycle and calls the existing delivery layer (`deliver_response` /
+  `deliver_single_message`) after the engine runs; Edit mode edits the
+  original event message in place.
+- The Helper Bot (`backend/helper/client.py`) is a separate optional client.
+  It owns only messages it sends; it cannot edit/delete Self-Bot messages.
+  Helper callbacks pass through the existing `panels.register_callback_handlers`
+  router, which requires owner admission and a lifecycle session matching the
+  clicked `(chat_id, message_id)` (or inline message id).
+- Durable settings use the existing `bot_settings` JSON document helpers
+  (`db_client.settings_document_state` / `settings_document_write`); no new
+  table or schema change was needed. `DATABASE_ARCHITECTURE.md` was not changed.
+- Helper Bot message edits must use the Helper client (not the self client
+  editor) and raw answer text must not be re-styled by the panel renderer;
+  helper views are rendered directly through `helper.edit_message`.
+
+### G.2 Implementation
+
+- `chat_modes.py`: global default + per-chat overrides in
+  `ai_chat_interaction_mode:v1`; default `edit`; `inherit` clears an override;
+  invalid/unreadable store fails closed and refuses writes; no configured-chat
+  count cap; boot preload in `runtime/supervisor.py`.
+- `chat_interaction.py`: bounded request registry in
+  `ai_chat_interaction_requests:v1`; Replace sequence is register (write the
+  full prompt) → send Helper placeholder with prompt excerpt → persist Helper
+  handoff → delete exact original via self client. Registration or placeholder
+  failure returns no handle and leaves the original untouched for Edit
+  fallback. Final Helper edit/send failure falls back to a self-client message
+  so the answer is not lost; the placeholder/registry keeps the prompt. Hybrid
+  keeps the original and normal new reply message, then best-effort sends a
+  Helper companion; companion failure never affects the answer. Source buttons
+  are extracted only from real `web_search`/`web_fetch` result records and
+  stored with the request; callback modes/sources/answer/dismiss validate
+  exact clicked chat, owner, request id, and closed state, and are idempotent.
+- `delivery.py`: added `DeliveryResult.message_ids`, public
+  `render_answer_chunks`, and `preserve_request` reply delivery; Edit-mode
+  behavior/signatures remain unchanged.
+- `ai_unified.py`: snapshots effective mode once at request start; Replace
+  routes status/thinking/success/failure through the Helper handle and never
+  edits the original; Hybrid skips original edits and delivers new reply
+  message(s) via `preserve_request=True`, then companion; Edit keeps existing
+  calls. ReplyResolver registers the actual delivered message id.
+- `ai_chat_mode.py` + `ai.py`: AI Settings shows default/override count and an
+  `Interaction mode` button; current-chat switch happens immediately; manage
+  view paginates all configured chats; registered through existing panel,
+  inline-builder, and action registries in `router.py`.
+- `helper/lifecycle.py`: `attach_external_session` / `detach_session` attach
+  Helper-owned response messages to the existing callback session table without
+  adding a timer, client, scheduler, executor, or update loop.
+
+### G.3 Validation
+
+- `tests/test_chat_interaction_modes.py`: **26 passed**.
+- Focused/regression batch (15 files): **497 passed**.
+- Full suite `.venv/bin/python -m pytest -q --asyncio-mode=auto`:
+  **8,718 passed, 27 skipped** in **204.78s** (exit 0).
+- `.venv/bin/python -m compileall -q backend tests`: exit 0.
+- `git diff --check`: exit 0.
+
+### G.4 Limits / unverified live behavior
+
+- No real Telegram session, Helper Bot startup, group/supergroup permission
+  check, message deletion, or Render deployment was run. Tests use fake
+  self/Helper clients, in-memory `bot_settings` documents, and a fake engine.
+- A real Helper Bot needs the owner to have started it for private chats and
+  needs membership/send/edit/delete rights in groups; it cannot delete or edit
+  Self-Bot messages, so original deletion relies on the self account's rights.
+- The Notion design page named in the task was not available; requirements were
+taken from the user task and verified source behavior.

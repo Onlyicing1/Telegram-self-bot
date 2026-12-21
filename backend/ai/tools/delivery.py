@@ -254,12 +254,32 @@ def process_output(text: str) -> RenderedOutput:
     entities = _render_entities(text)
     return RenderedOutput(rendered, _profile(rendered), rendered != text, len(entities), entities)
 
+
+def render_answer_chunks(
+    user_message: str, response_text: str, show_question: bool = False,
+) -> list[str]:
+    """Render one successful answer into its normal presentation chunk(s).
+
+    Uses the exact same normalization, pagination, presentation and durable
+    provenance as ``deliver_response``. Exposed for the Helper-Bot delivery
+    path so it never invents a second renderer.
+    """
+    processed = process_output(response_text)
+    rendered_text = processed.text
+    return [
+        apply_presentation_provenance(message, user_message, show_question)
+        for message in _format_chunks(user_message, rendered_text, show_question)
+    ]
+
 @dataclass(frozen=True)
 class DeliveryResult:
     success: bool
     chunks_delivered: int
     total_chunks: int
     error: str = ""
+    #: Telegram message ids actually created when the response was sent as new
+    #: message(s). Empty for the classic edit-in-place path.
+    message_ids: tuple[int, ...] = ()
 
 
 # ── Chat presentation ────────────────────────────────────────────────────────
@@ -770,6 +790,7 @@ async def deliver_single_message(
     *,
     client: Any = None,
     notes: tuple[str, ...] = (),
+    preserve_request: bool = False,
 ) -> DeliveryResult:
     """Deliver ONE logical result as exactly ONE controlled Telegram response.
 
@@ -794,10 +815,19 @@ async def deliver_single_message(
         is used as a last resort so extracted content is never silently lost.
     """
     if not isinstance(response_text, str) or not response_text.strip():
+        failure_text = format_failure(
+            user_message, "Error\nAI returned no response.", show_question
+        )
+        if preserve_request:
+            try:
+                sent = await event.reply(failure_text)
+            except Exception as exc:
+                logger.warning("delivery: empty-response reply failed: %s", exc)
+                return DeliveryResult(False, 0, 0, str(exc))
+            msg_id = int(getattr(sent, "id", 0) or 0)
+            return DeliveryResult(True, 1, 1, message_ids=((msg_id,) if msg_id > 0 else ()))
         try:
-            await event.edit(
-                format_failure(user_message, "Error\nAI returned no response.", show_question)
-            )
+            await event.edit(failure_text)
         except Exception as exc:
             logger.warning("delivery: empty-response edit failed: %s", exc)
             return DeliveryResult(False, 0, 0, str(exc))
@@ -830,6 +860,15 @@ async def deliver_single_message(
     rendered = _format_chunks(user_message, f"{response_text}{notes_block}", show_question)
     if len(rendered) == 1:
         messages = [apply_presentation_provenance(rendered[0], user_message, show_question)]
+        if preserve_request:
+            try:
+                sent = await event.reply(messages[0])
+            except Exception as exc:
+                return DeliveryResult(False, 0, 1, f"reply failed: {exc}")
+            msg_id = int(getattr(sent, "id", 0) or 0)
+            return DeliveryResult(
+                True, 1, 1, message_ids=((msg_id,) if msg_id > 0 else ()),
+            )
         delivered = 0
         try:
             await event.edit(messages[0])
@@ -855,25 +894,38 @@ async def deliver_single_message(
             "delivery: single-message media attachment failed (%s) \u2014 falling back "
             "to the paginated delivery so the extracted content is never lost", exc,
         )
-        return await deliver_response(event, user_message, response_text, show_question)
+        return await deliver_response(
+            event, user_message, response_text, show_question,
+            preserve_request=preserve_request,
+        )
     notice = apply_presentation_provenance(
         format_presentation(
             user_message, _attachment_notice(len(response_text), notes_block), show_question,
         ),
         user_message, show_question,
     )
-    try:
-        await event.edit(notice)
-    except Exception as exc:
-        logger.warning("delivery: media attachment notice edit failed: %s", exc)
+    notice_id = 0
+    if preserve_request:
         try:
-            await event.reply(notice)
-        except Exception as exc2:
-            logger.warning("delivery: media attachment notice reply failed: %s", exc2)
+            sent = await event.reply(notice)
+            notice_id = int(getattr(sent, "id", 0) or 0)
+        except Exception as exc:
+            logger.warning("delivery: media attachment notice reply failed: %s", exc)
+    else:
+        try:
+            await event.edit(notice)
+        except Exception as exc:
+            logger.warning("delivery: media attachment notice edit failed: %s", exc)
+            try:
+                await event.reply(notice)
+            except Exception as exc2:
+                logger.warning("delivery: media attachment notice reply failed: %s", exc2)
     logger.info(
         "delivery: media result delivered as ONE attachment chars=%d", len(response_text),
     )
-    return DeliveryResult(True, 1, 1)
+    return DeliveryResult(
+        True, 1, 1, message_ids=((notice_id,) if notice_id > 0 else ()),
+    )
 
 
 async def deliver_response(
@@ -881,16 +933,27 @@ async def deliver_response(
     user_message: str,
     response_text: str,
     show_question: bool = False,
+    *,
+    preserve_request: bool = False,
 ) -> DeliveryResult:
     if not isinstance(response_text, str) or not response_text.strip():
         # A whitespace-only response is NO response (live evidence: response
         # == " " passed the truthiness check, then normalization raised
         # ValueError and a header-only shell was delivered anyway). FAILURE
         # state: no answer connector may imply a produced answer.
+        failure_text = format_failure(
+            user_message, "Error\nAI returned no response.", show_question
+        )
+        if preserve_request:
+            try:
+                sent = await event.reply(failure_text)
+            except Exception as exc:
+                logger.warning("delivery: empty-response reply failed: %s", exc)
+                return DeliveryResult(False, 0, 0, str(exc))
+            msg_id = int(getattr(sent, "id", 0) or 0)
+            return DeliveryResult(True, 1, 1, message_ids=((msg_id,) if msg_id > 0 else ()))
         try:
-            await event.edit(
-                format_failure(user_message, "Error\nAI returned no response.", show_question)
-            )
+            await event.edit(failure_text)
         except Exception as exc:
             logger.warning("delivery: empty-response edit failed: %s", exc)
             return DeliveryResult(False, 0, 0, str(exc))
@@ -914,6 +977,26 @@ async def deliver_response(
         apply_presentation_provenance(message, user_message, show_question)
         for message in _format_chunks(user_message, response_text, show_question)
     ]
+    if preserve_request:
+        # Hybrid / Companion: the owner's request message stays untouched and
+        # the normal answer is delivered as new reply message(s).
+        delivered = 0
+        message_ids: list[int] = []
+        for index, message in enumerate(messages):
+            try:
+                sent = await event.reply(message)
+            except Exception as exc:
+                return DeliveryResult(
+                    False, delivered, len(messages),
+                    f"chunk {index + 1}/{len(messages)} reply failed: {exc}",
+                )
+            delivered += 1
+            msg_id = int(getattr(sent, "id", 0) or 0)
+            if msg_id > 0:
+                message_ids.append(msg_id)
+        return DeliveryResult(
+            True, delivered, len(messages), message_ids=tuple(message_ids),
+        )
     delivered = 0
     try:
         await event.edit(messages[0])

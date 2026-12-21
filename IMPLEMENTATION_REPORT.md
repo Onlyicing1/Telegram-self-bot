@@ -1,3 +1,146 @@
+# Implementation Report — Per-Chat AI Interaction Modes (2026-12-20)
+
+**Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)
+
+**Inspected baseline:** `origin/main` `c7b03896ae8473dbeff3c5effc8a5a67cf4557ba`
+
+**Status:** implemented, tested, and documented locally. No database migration,
+SQL, Supabase write, new table/column, secret, Render change, deployment,
+second executor, scheduler, Telegram client, update loop, or change to
+`DATABASE_ARCHITECTURE.md` was made. Live Telegram behavior was not verified.
+
+## 1. Confirmed existing capabilities and constraints
+
+- The canonical AI path is `backend/bot/handlers/ai_unified.py::_execute_ai`,
+  using the existing `ProviderManager`/engine, `ToolRegistry`, `ToolExecutor`,
+  and `backend/ai/tools/delivery.py` edit/reply delivery.
+- AI settings panels/actions live in `backend/bot/handlers/ai.py` and use the
+  existing `InlinePanelBuilder`, panel registry, action handlers, and helper
+  callback router.
+- The Helper Bot is an optional separate Telethon client
+  (`backend/helper/client.py`). It can send/edit/delete messages that IT owns
+  (subject to privacy/membership/permissions), but it cannot edit or delete
+  Self-Bot messages. The Self-Bot owns its own original messages and removes
+  them through its existing client.
+- Existing durable key/value JSON documents use
+  `db_client.settings_document_state` / `settings_document_write` in the
+  existing `bot_settings` store (for example `ai_model_candidates:v1`,
+  `ai_automatic_fallback:v1`, and optional-traffic controls). No new schema is
+  needed.
+- Helper message edits for the answer panel are performed through the Helper
+  client itself, so the existing panel renderer's font styling and self-client
+  edit path do not overwrite the Helper message.
+- Media Analysis and Saved Items remain isolated from Telegram context; no
+  code in those paths was changed.
+
+## 2. Implementation completed
+
+- **Modes and persistence** (`backend/ai/chat_modes.py`): global default
+  (`edit` by default) plus independent per-chat overrides with
+  `inherit`/default clearing, stored in the existing
+  `ai_chat_interaction_mode:v1` `bot_settings` document. Unreadable or invalid
+  documents fail safe to Edit and refuse writes; configured chats have no
+  fixed count limit (UI paginates 8 per page).
+- **Request registry and Helper delivery** (`backend/ai/chat_interaction.py`):
+  bounded request records in `ai_chat_interaction_requests:v1` (active records
+  kept, recent terminal records bounded). Replace registers the full prompt
+  before any delete, sends a Helper placeholder containing the prompt excerpt,
+  persists the Helper handoff, and only then deletes the exact
+  `(chat_id, message_id)` original through the self client. If registration
+  or placeholder fails, the original stays intact and `_execute_ai` falls
+  back to Edit. If final Helper delivery fails, the owner's account sends a
+  fallback response and the prompt remains in the registry/placeholder.
+- **Hybrid** preserves the original and sends the normal answer via new reply
+  message(s), then sends a Helper companion with chat-mode, source, and
+  dismiss buttons; companion failure never blocks or alters the answer.
+- **Delivery** (`backend/ai/tools/delivery.py`): `DeliveryResult.message_ids`,
+  public `render_answer_chunks`, and `preserve_request=True` reply mode; the
+  default Edit path and its call signature are unchanged.
+- **Snapshot and callbacks**: `_execute_ai` snapshots the effective mode once
+  at request start; later mode changes apply only to later requests. Helper
+  response callbacks validate the clicked `chat_id` plus no closed record,
+  matching owner, and request id, and are idempotent. Source URL buttons are
+  extracted only from real `web_search`/`web_fetch` tool result records stored
+  with the request; invalid schemes and duplicates are dropped.
+- **UI** (`backend/bot/handlers/ai_chat_mode.py` plus `ai.py`): AI Settings
+  shows the global default/override count and an `Interaction mode` button;
+  the current-chat view switches mode immediately, and the manage view lists
+  all configured chats with pagination. Registered through the existing
+  panel/action/inline-builder registries in `backend/bot/router.py`.
+- **Lifecycle/runtime**: added `attach_external_session` / `detach_session` to
+  the existing lifecycle session manager so Helper callbacks resolve exact
+  Helper message coordinates; startup preloads the mode document
+  (`backend/runtime/supervisor.py`).
+
+## 3. Files changed
+
+- `backend/ai/chat_modes.py` (new)
+- `backend/ai/chat_interaction.py` (new)
+- `backend/bot/handlers/ai_chat_mode.py` (new)
+- `backend/ai/tools/delivery.py` (modified)
+- `backend/bot/handlers/ai_unified.py` (modified)
+- `backend/bot/handlers/ai.py` (modified)
+- `backend/helper/lifecycle.py` (modified)
+- `backend/bot/router.py` (modified)
+- `backend/runtime/supervisor.py` (modified)
+- `tests/test_chat_interaction_modes.py` (new)
+- `AGENTS.md`, `INVESTIGATION.md`, `IMPLEMENTATION_REPORT.md` (updated)
+
+## 4. Tests and exact results
+
+- New focused suite: `tests/test_chat_interaction_modes.py` — **26 passed**.
+  Covers global default/override/inherit persistence, unreadable fail-closed,
+  25 configured chats without a cap, mode snapshot, registration → helper
+  send → original delete ordering, registration/handoff failure prompt
+  preservation, Helper send failure Edit fallback, final Helper failure self
+  fallback, real source records/buttons/reload, chat/owner/closed callback
+  validation and idempotency, pagination, Edit/Hybrid/Replace integration,
+  unchanged Edit behavior, and delivery preserve-request behavior.
+- Focused/regression batch (15 files including settings UX, AI output
+  pipeline, provenance, task wizard bridge, latency, media delivery, silent
+  delete, presentation redesign, Telegram context, optional traffic, model
+  candidates, automatic fallback, web fetch): **497 passed**.
+- Full suite `.venv/bin/python -m pytest -q --asyncio-mode=auto`:
+  **8,718 passed, 27 skipped** in **204.78s** (exit 0).
+- Compilation check `.venv/bin/python -m compileall -q backend tests`: exit 0
+  (verified after final edits).
+- `git diff --check`: exit 0 (verified after final edits).
+
+No live Telegram/Render verification was performed. Tests use fake/scripted
+Telegram clients, helpers, and engines; handler/render/storage behavior is
+verified, not Telegram client rendering or real network delivery.
+
+## 5. Database changes required
+
+None. Only the existing `bot_settings` JSON document mechanism is used
+(`ai_chat_interaction_mode:v1` and `ai_chat_interaction_requests:v1`). No SQL,
+Supabase change, new table/column, or `DATABASE_ARCHITECTURE.md` edit was made.
+
+## 6. Telegram limitations not verified live
+
+- A real Helper Bot can send to the owner's private chat only after the owner
+  has started that bot, and to groups/supergroups only when it is a member
+  with send/edit/delete rights. Failure is handled by the safe fallbacks above.
+- Helper Bot cannot edit/delete Self-Bot messages; original deletion therefore
+  uses the self client and requires the owner's account permission in that
+  chat. If deletion fails, the Helper panel still carries the prompt/answer.
+- Helper callback buttons require the existing owner gate/callback session and
+  the Helper message's exact `(chat_id, message_id)` session attachment.
+- Local test environment uses fake clients only; no real Telegram message was
+  sent, edited, or deleted.
+
+## 7. Remaining work and required live test
+
+- Required live check after deployment (not performed here): open Settings →
+  AI → Interaction mode, set Replace/Hybrid/Inherit for a real chat, send a
+  real AI request with Helper Bot enabled, verify placeholder registration,
+  original deletion/permission behavior, Helper answer/buttons, source URLs,
+  mode switching, Dismiss idempotency, and fallback when Helper is disabled or
+  lacks chat permission.
+- No code deployment or Render configuration change was made.
+
+---
+
 # Implementation Report — Final Automatic Fallback UX and Runtime Contract
 
 **Date:** 2026-12-17

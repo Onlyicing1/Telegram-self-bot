@@ -1,0 +1,1212 @@
+"""Per-chat AI interaction request registry and Helper-Bot delivery.
+
+The request registry is persisted in ONE bounded JSON document in the
+existing durable ``bot_settings`` store (no new table/column/migration). A
+request is registered BEFORE its original message can be removed. The
+original message is removed only after the Helper Bot owns a delivered
+placeholder message containing the request, so the original prompt survives
+a Helper-Bot failure.
+
+Callback data is always tied to the request id and validated against the
+actual click chat. Record lookups and field updates are atomic under one
+lock, and terminal actions are idempotent.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import secrets
+from copy import deepcopy
+from datetime import datetime, timezone
+from typing import Any
+from urllib.parse import urlsplit
+
+from backend.ai import chat_modes
+from backend.ai.tools import delivery as delivery_mod
+from backend.db import client as db_client
+from backend.helper import symbols as sym
+
+logger = logging.getLogger(__name__)
+
+DOCUMENT_KEY = "ai_chat_interaction_requests:v1"
+SCHEMA_VERSION = 1
+
+#: Bounded recent request history (active records are always kept). This is
+#: NOT a limit on configured chats.
+MAX_REQUESTS = 100
+PROMPT_LIMIT = 4096
+MAX_RESPONSE_CHARS = 50000
+MAX_SOURCES = 16
+MAX_HELPER_MESSAGES = 8
+HELPER_RPC_TIMEOUT_S = 15.0
+
+_REQUEST_ID_RE = re.compile(r"^[0-9a-f]{10}$")
+
+_lock = asyncio.Lock()
+_loaded = False
+_readable = False
+_cache: dict[str, dict[str, Any]] = {}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _valid_request_id(request_id: Any) -> bool:
+    return isinstance(request_id, str) and bool(_REQUEST_ID_RE.fullmatch(request_id))
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _owner_id() -> int:
+    try:
+        from backend.helper.inline_engine import get_owner_id
+        return _safe_int(get_owner_id())
+    except Exception:
+        return 0
+
+
+def _record_allowed(record: dict[str, Any], chat_id: int) -> bool:
+    if _safe_int(record.get("chat_id")) != _safe_int(chat_id):
+        return False
+    owner = _owner_id()
+    record_owner = _safe_int(record.get("owner_id"))
+    if owner and record_owner and owner != record_owner:
+        return False
+    return True
+
+
+def _bounded_text(value: Any, limit: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value.replace("\x00", "")[:limit]
+
+
+def _valid_source_url(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    url = value.strip()
+    if not url or len(url) > 2048 or any(ch.isspace() for ch in url):
+        return ""
+    try:
+        parsed = urlsplit(url)
+    except Exception:
+        return ""
+    if parsed.scheme.lower() not in ("http", "https"):
+        return ""
+    if not parsed.hostname or parsed.username or parsed.password:
+        return ""
+    return url
+
+
+def _hostname(url: str) -> str:
+    try:
+        return urlsplit(url).hostname or "source"
+    except Exception:
+        return "source"
+
+
+def normalize_sources(sources: Any) -> list[dict[str, str]]:
+    result: list[dict[str, str]] = []
+    seen: set[str] = set()
+    if not isinstance(sources, list):
+        return result
+    for item in sources:
+        if not isinstance(item, dict):
+            continue
+        url = _valid_source_url(item.get("url"))
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        title = " ".join(str(item.get("title") or "").split())[:80] or _hostname(url)
+        result.append({
+            "title": title,
+            "url": url,
+            "kind": str(item.get("kind") or "web")[:16],
+            "tool": str(item.get("tool") or "")[:32],
+        })
+        if len(result) >= MAX_SOURCES:
+            break
+    return result
+
+
+def extract_sources(result: Any) -> list[dict[str, str]]:
+    """Extract real source records from a completed engine result.
+
+    Only URLs actually returned by the web tools (or explicit source records)
+    become buttons; nothing is synthesized.
+    """
+    metadata = getattr(result, "metadata", None) if result is not None else None
+    if not isinstance(metadata, dict):
+        return []
+    found: list[dict[str, str]] = []
+    direct = metadata.get("sources")
+    if isinstance(direct, list):
+        found.extend(item for item in direct if isinstance(item, dict))
+    for entry in metadata.get("tool_results") or []:
+        if not isinstance(entry, dict):
+            continue
+        tool = str(entry.get("tool_name") or "")
+        data = entry.get("data")
+        if not isinstance(data, dict):
+            continue
+        if tool == "web_search" or isinstance(data.get("results"), list):
+            for item in data.get("results") or []:
+                if not isinstance(item, dict):
+                    continue
+                url = item.get("url")
+                title = item.get("title") or ""
+                if _valid_source_url(url):
+                    found.append({
+                        "title": title,
+                        "url": url,
+                        "kind": "search",
+                        "tool": tool or "web_search",
+                    })
+        if tool == "web_fetch":
+            url = data.get("final_url") or data.get("url")
+            if _valid_source_url(url):
+                found.append({
+                    "title": data.get("title") or data.get("site_name") or "",
+                    "url": url,
+                    "kind": "page",
+                    "tool": "web_fetch",
+                })
+    return normalize_sources(found)
+
+
+# ── Durable request registry ────────────────────────────────────────────────
+
+
+def _empty_cache() -> dict[str, dict[str, Any]]:
+    return {}
+
+
+def _sanitize_record(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    request_id = raw.get("id")
+    if not _valid_request_id(request_id):
+        return None
+    mode = chat_modes.normalize_mode(raw.get("mode"))
+    if mode not in chat_modes.MODES:
+        mode = chat_modes.MODE_REPLACE
+    helper_ids = []
+    raw_ids = raw.get("helper_message_ids")
+    if isinstance(raw_ids, list):
+        for item in raw_ids:
+            msg_id = _safe_int(item)
+            if msg_id > 0 and msg_id not in helper_ids:
+                helper_ids.append(msg_id)
+            if len(helper_ids) >= MAX_HELPER_MESSAGES:
+                break
+    rendered_chunks: list[str] = []
+    total = 0
+    raw_chunks = raw.get("rendered_chunks")
+    if isinstance(raw_chunks, list):
+        for item in raw_chunks:
+            if not isinstance(item, str):
+                continue
+            remaining = MAX_RESPONSE_CHARS - total
+            if remaining <= 0:
+                break
+            chunk = item[:remaining]
+            rendered_chunks.append(chunk)
+            total += len(chunk)
+    return {
+        "id": request_id,
+        "owner_id": _safe_int(raw.get("owner_id")),
+        "chat_id": _safe_int(raw.get("chat_id")),
+        "message_id": _safe_int(raw.get("message_id")),
+        "mode": mode,
+        "prompt": _bounded_text(raw.get("prompt"), PROMPT_LIMIT),
+        "display_prompt": _bounded_text(raw.get("display_prompt"), PROMPT_LIMIT),
+        "show_question": bool(raw.get("show_question", False)),
+        "status": _bounded_text(str(raw.get("status") or "registered"), 32) or "registered",
+        "original_deleted": bool(raw.get("original_deleted", False)),
+        "helper_chat_id": _safe_int(raw.get("helper_chat_id")),
+        "helper_message_ids": helper_ids,
+        "rendered_chunks": rendered_chunks,
+        "response_text": _bounded_text(raw.get("response_text"), MAX_RESPONSE_CHARS),
+        "companion_text": _bounded_text(raw.get("companion_text"), 4096),
+        "sources": normalize_sources(raw.get("sources")),
+        "closed": bool(raw.get("closed", False)),
+        "created_at": _bounded_text(str(raw.get("created_at") or ""), 64),
+        "updated_at": _bounded_text(str(raw.get("updated_at") or ""), 64),
+    }
+
+
+def _parse(document: str | None) -> dict[str, dict[str, Any]]:
+    if not isinstance(document, str) or not document.strip():
+        return _empty_cache()
+    try:
+        payload = json.loads(document)
+    except (TypeError, ValueError):
+        return _empty_cache()
+    if not isinstance(payload, dict) or payload.get("schema_version") != SCHEMA_VERSION:
+        return _empty_cache()
+    raw_requests = payload.get("requests")
+    if not isinstance(raw_requests, dict):
+        return _empty_cache()
+    parsed: dict[str, dict[str, Any]] = {}
+    for request_id, raw_record in raw_requests.items():
+        record = _sanitize_record(raw_record)
+        if record is None or record["id"] != request_id:
+            continue
+        parsed[request_id] = record
+    return parsed
+
+
+def _prune(requests: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    if len(requests) <= MAX_REQUESTS:
+        return requests
+    active = {
+        rid: rec for rid, rec in requests.items()
+        if rec.get("status") not in ("completed", "failed", "closed")
+    }
+    terminal = [
+        (rid, rec) for rid, rec in requests.items() if rid not in active
+    ]
+    terminal.sort(key=lambda item: item[1].get("created_at") or "", reverse=True)
+    keep = int(MAX_REQUESTS) - len(active)
+    if keep < 0:
+        keep = 0
+    kept = dict(active)
+    for rid, rec in terminal[:keep]:
+        kept[rid] = rec
+    return kept
+
+
+def _render_document(requests: dict[str, dict[str, Any]]) -> str:
+    return json.dumps(
+        {
+            "schema_version": SCHEMA_VERSION,
+            "requests": requests,
+            "updated_at": _now(),
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+
+
+async def _load_locked() -> None:
+    global _loaded, _readable, _cache
+    try:
+        raw, readable = await db_client.settings_document_state(DOCUMENT_KEY)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[AI_INTERACTION] registry read failed: %s", type(exc).__name__)
+        raw, readable = None, False
+    _cache = _parse(raw) if readable else _empty_cache()
+    _readable = bool(readable)
+    _loaded = True
+
+
+async def load() -> None:
+    async with _lock:
+        await _load_locked()
+
+
+async def ensure_loaded() -> None:
+    global _loaded
+    if _loaded:
+        return
+    async with _lock:
+        if not _loaded:
+            await _load_locked()
+
+
+def reset_for_tests() -> None:
+    global _loaded, _readable, _cache
+    _loaded = False
+    _readable = False
+    _cache = _empty_cache()
+
+
+def _new_request_id() -> str:
+    for _ in range(8):
+        candidate = secrets.token_hex(5)
+        if candidate not in _cache:
+            return candidate
+    return secrets.token_hex(6)[:10]
+
+
+async def register_request(
+    *,
+    owner_id: int,
+    chat_id: int,
+    message_id: int,
+    mode: str,
+    prompt: str,
+    display_prompt: str,
+    show_question: bool,
+) -> tuple[dict[str, Any] | None, str]:
+    """Persist one request record BEFORE any original-message deletion."""
+    global _loaded, _readable, _cache
+    if not _safe_int(chat_id):
+        return None, "Unknown chat."
+    normalized = chat_modes.normalize_mode(mode)
+    if normalized not in chat_modes.MODES:
+        return None, "Unknown interaction mode."
+    async with _lock:
+        if not _loaded:
+            await _load_locked()
+        if not _readable:
+            return None, "The request registry could not be read; the original message was kept."
+        updated = deepcopy(_cache)
+        request_id = _new_request_id()
+        now = _now()
+        record = {
+            "id": request_id,
+            "owner_id": _safe_int(owner_id),
+            "chat_id": _safe_int(chat_id),
+            "message_id": _safe_int(message_id),
+            "mode": normalized,
+            "prompt": _bounded_text(prompt, PROMPT_LIMIT),
+            "display_prompt": _bounded_text(display_prompt or prompt, PROMPT_LIMIT),
+            "show_question": bool(show_question),
+            "status": "registered",
+            "original_deleted": False,
+            "helper_chat_id": 0,
+            "helper_message_ids": [],
+            "rendered_chunks": [],
+            "response_text": "",
+            "companion_text": "",
+            "sources": [],
+            "closed": False,
+            "created_at": now,
+            "updated_at": now,
+        }
+        updated[request_id] = record
+        updated = _prune(updated)
+        if request_id not in updated:
+            return None, "The request registry is full."
+        written = await db_client.settings_document_write(
+            DOCUMENT_KEY, _render_document(updated)
+        )
+        if not written:
+            return None, "The request registry refused the write; the original message was kept."
+        _cache = updated
+        _loaded = True
+        return deepcopy(record), ""
+
+
+async def get_request(request_id: str) -> dict[str, Any] | None:
+    if not _valid_request_id(request_id):
+        return None
+    await ensure_loaded()
+    record = _cache.get(request_id)
+    return deepcopy(record) if isinstance(record, dict) else None
+
+
+def _apply_updates(record: dict[str, Any], fields: dict[str, Any]) -> None:
+    if "status" in fields:
+        record["status"] = _bounded_text(str(fields["status"] or ""), 32) or record["status"]
+    if "original_deleted" in fields:
+        record["original_deleted"] = bool(fields["original_deleted"])
+    if "closed" in fields:
+        record["closed"] = bool(fields["closed"])
+    if "helper_chat_id" in fields:
+        record["helper_chat_id"] = _safe_int(fields["helper_chat_id"])
+    if "helper_message_ids" in fields:
+        ids: list[int] = []
+        for item in fields["helper_message_ids"] or []:
+            msg_id = _safe_int(item)
+            if msg_id > 0 and msg_id not in ids:
+                ids.append(msg_id)
+            if len(ids) >= MAX_HELPER_MESSAGES:
+                break
+        record["helper_message_ids"] = ids
+    if "rendered_chunks" in fields:
+        chunks: list[str] = []
+        total = 0
+        for item in fields["rendered_chunks"] or []:
+            if not isinstance(item, str):
+                continue
+            remaining = MAX_RESPONSE_CHARS - total
+            if remaining <= 0:
+                break
+            chunk = item[:remaining]
+            chunks.append(chunk)
+            total += len(chunk)
+        record["rendered_chunks"] = chunks
+    if "response_text" in fields:
+        record["response_text"] = _bounded_text(
+            fields["response_text"], MAX_RESPONSE_CHARS
+        )
+    if "companion_text" in fields:
+        record["companion_text"] = _bounded_text(fields["companion_text"], 4096)
+    if "sources" in fields:
+        record["sources"] = normalize_sources(fields["sources"])
+    if "display_prompt" in fields:
+        record["display_prompt"] = _bounded_text(
+            fields["display_prompt"], PROMPT_LIMIT
+        )
+    if "show_question" in fields:
+        record["show_question"] = bool(fields["show_question"])
+    record["updated_at"] = _now()
+
+
+async def update_request(request_id: str, **fields: Any) -> bool:
+    global _loaded, _readable, _cache
+    if not _valid_request_id(request_id):
+        return False
+    async with _lock:
+        if not _loaded:
+            await _load_locked()
+        if not _readable:
+            return False
+        updated = deepcopy(_cache)
+        record = updated.get(request_id)
+        if not isinstance(record, dict):
+            return False
+        _apply_updates(record, fields)
+        written = await db_client.settings_document_write(
+            DOCUMENT_KEY, _render_document(updated)
+        )
+        if not written:
+            return False
+        _cache = updated
+        _loaded = True
+        return True
+
+
+# ── Helper-Bot transport ────────────────────────────────────────────────────
+
+
+def _helper_client() -> Any:
+    try:
+        from backend.helper.client import get_client
+        return get_client()
+    except Exception:
+        return None
+
+
+async def _rpc(coro, label: str, timeout: float = HELPER_RPC_TIMEOUT_S) -> Any:
+    from backend.helper.rpc_timeout import rpc_await
+    return await rpc_await(coro, timeout=timeout, label=label)
+
+
+def _built_buttons(raw_rows: list) -> list | None:
+    if not raw_rows:
+        return None
+    from backend.helper.panel_render import render_edit
+    _text, built = render_edit("", "", raw_rows)
+    return built or None
+
+
+def _styled_body(body: str, raw_rows: list | None = None) -> tuple[str, list | None]:
+    from backend.helper.panel_render import render_edit
+    text, built = render_edit("", body, raw_rows or [])
+    return text, (built or None)
+
+
+async def _send_helper_message(
+    chat_id: int, text: str, raw_rows: list | None = None,
+) -> Any | None:
+    helper = _helper_client()
+    if helper is None:
+        return None
+    try:
+        sent = await _rpc(
+            helper.send_message(chat_id, text, buttons=_built_buttons(raw_rows or [])),
+            label="ai_interaction.helper_send",
+        )
+        if _safe_int(getattr(sent, "id", 0)) <= 0:
+            logger.warning("[AI_INTERACTION] helper send returned no message id")
+            return None
+        return sent
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — helper transport failure is reported
+        logger.warning("[AI_INTERACTION] helper send failed: %s", type(exc).__name__)
+        return None
+
+
+async def _edit_helper_message(
+    chat_id: int, message_id: int, text: str, raw_rows: list | None = None,
+) -> bool:
+    helper = _helper_client()
+    if helper is None or not chat_id or not message_id:
+        return False
+    try:
+        await _rpc(
+            helper.edit_message(
+                chat_id, message_id, text, buttons=_built_buttons(raw_rows or []),
+            ),
+            label="ai_interaction.helper_edit",
+        )
+        return True
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        if "not modified" in str(exc).lower():
+            return True
+        logger.warning(
+            "[AI_INTERACTION] helper edit failed chat=%s msg=%s: %s",
+            chat_id, message_id, type(exc).__name__,
+        )
+        return False
+
+
+async def _delete_helper_messages(chat_id: int, message_ids: list[int]) -> bool:
+    helper = _helper_client()
+    if helper is None:
+        return False
+    ids = [int(mid) for mid in message_ids if _safe_int(mid) > 0]
+    if not ids:
+        return True
+    try:
+        await _rpc(
+            helper.delete_messages(chat_id, ids),
+            label="ai_interaction.helper_delete",
+        )
+        return True
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[AI_INTERACTION] helper delete failed: %s", type(exc).__name__)
+        return False
+
+
+async def _delete_original(
+    client: Any, event: Any, chat_id: int, message_id: int,
+) -> bool:
+    if not chat_id or not message_id:
+        return False
+    target = client if client is not None else getattr(event, "client", None)
+    if target is not None and hasattr(target, "delete_messages"):
+        try:
+            await _rpc(
+                target.delete_messages(chat_id, [message_id]),
+                label="ai_interaction.delete_original",
+            )
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[AI_INTERACTION] original delete failed chat=%s msg=%s: %s",
+                chat_id, message_id, type(exc).__name__,
+            )
+    if event is not None and hasattr(event, "delete"):
+        try:
+            await _rpc(event.delete(), label="ai_interaction.delete_original_event")
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+    return False
+
+
+async def _send_self_fallback(
+    event: Any, client: Any, chat_id: int, text: str,
+) -> int:
+    target = client if client is not None else getattr(event, "client", None)
+    if target is not None and hasattr(target, "send_message"):
+        try:
+            sent = await _rpc(
+                target.send_message(chat_id, text),
+                label="ai_interaction.self_fallback",
+            )
+            return _safe_int(getattr(sent, "id", 0))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[AI_INTERACTION] self fallback send failed: %s", type(exc).__name__
+            )
+    return 0
+
+
+# ── Prompt / view text ──────────────────────────────────────────────────────
+
+
+def _prompt_excerpt(text: Any, limit: int = 1200) -> str:
+    clean = " ".join(str(text or "").split())
+    return clean[:limit]
+
+
+def placeholder_text(prompt: str, status: str = "Working...") -> str:
+    excerpt = _prompt_excerpt(prompt)
+    body = (
+        f"**AI · Helper Panel**\n\n"
+        f"**Request**\n{excerpt}\n\n"
+        f"{sym.OP_REFRESH} {status}"
+    )
+    return _styled_body(body)[0]
+
+
+def companion_text(prompt: str, mode_text: str = "") -> str:
+    excerpt = _prompt_excerpt(prompt)
+    mode_line = f"Mode · {mode_text}\n" if mode_text else ""
+    body = (
+        f"**AI · Companion**\n\n"
+        f"{mode_line}"
+        f"**Request**\n{excerpt}\n\n"
+        f"{sym.STATE_COMPLETED} Answer delivered above."
+    )
+    return _styled_body(body)[0]
+
+
+# ── Buttons / views (used by both delivery and callbacks) ───────────────────
+
+
+def _source_label(source: dict[str, Any]) -> str:
+    title = " ".join(str(source.get("title") or "").split())
+    label = title or _hostname(str(source.get("url") or ""))
+    if len(label) > 42:
+        label = label[:41].rstrip() + "…"
+    return f"{sym.ICON_WEB} {label}"
+
+
+def reply_answer_text(record: dict[str, Any]) -> str:
+    if record.get("mode") == chat_modes.MODE_HYBRID:
+        text = str(record.get("companion_text") or "")
+        if text:
+            return text
+        return companion_text(str(record.get("prompt") or ""))
+    chunks = record.get("rendered_chunks") or []
+    if chunks:
+        text = str(chunks[0])
+        if len(chunks) > 1:
+            text += f"\n\n_({len(chunks)} parts; all delivered above)_"
+        return text
+    return str(record.get("response_text") or "Response delivered.")
+
+
+def reply_answer_rows(record: dict[str, Any]) -> list:
+    from backend.helper import InlinePanelBuilder
+
+    rid = str(record.get("id") or "")
+    builder = InlinePanelBuilder()
+    sources = record.get("sources") or []
+    for source in sources[:3]:
+        builder.add_url(_source_label(source), str(source["url"]))
+    if len(sources) > 3:
+        builder.add_row(
+            sym.label(sym.ICON_WEB, f"All sources ({len(sources)})"),
+            f"action:ai_reply_sources:{rid}:0",
+        )
+    effective = chat_modes.resolve_cached(record.get("chat_id"))
+    builder.add_row(
+        f"{sym.OP_CHAT} Chat mode: {chat_modes.mode_label(effective['mode'])}",
+        f"action:ai_reply_view:{rid}:modes",
+    )
+    builder.add_row(
+        sym.label(sym.OP_CLOSE, "Dismiss"),
+        f"action:ai_reply_close:{rid}",
+    )
+    return builder.build()
+
+
+def reply_mode_view(record: dict[str, Any], notice: str = "") -> tuple[str, list]:
+    from backend.helper import InlinePanelBuilder
+
+    rid = str(record.get("id") or "")
+    chat_id = _safe_int(record.get("chat_id"))
+    info = chat_modes.resolve_cached(chat_id)
+    lines = [
+        "**Chat interaction mode**",
+        "",
+        f"Chat: `{chat_id}`",
+        f"Global default: {chat_modes.mode_label(info['default'])}",
+        f"This chat: {chat_modes.mode_label(info['override'] or chat_modes.MODE_INHERIT)}",
+        f"Effective: {chat_modes.mode_label(info['mode'], long=True)}",
+        "",
+        "_This changes later requests only. The current response keeps its snapshot._",
+    ]
+    if notice:
+        lines.insert(0, f"{notice}\n")
+    builder = InlinePanelBuilder()
+    for mode in chat_modes.MODES:
+        mark = sym.STATE_COMPLETED if info["override"] == mode else sym.SELECT_EMPTY
+        builder.add_row(
+            f"{mark} {chat_modes.mode_label(mode, long=True)}",
+            f"action:ai_reply_set_mode:{rid}:{mode}",
+        )
+    inherit_mark = (
+        sym.STATE_COMPLETED if not info["override"] else sym.SELECT_EMPTY
+    )
+    builder.add_row(
+        f"{inherit_mark} Inherit / Default",
+        f"action:ai_reply_set_mode:{rid}:inherit",
+    )
+    builder.add_row(
+        sym.label(sym.OP_BACK, "Back to answer"),
+        f"action:ai_reply_view:{rid}:answer",
+    )
+    body = _styled_body("\n".join(lines))[0]
+    return body, builder.build()
+
+
+def reply_sources_view(record: dict[str, Any], page: int = 0) -> tuple[str, list]:
+    from backend.helper import InlinePanelBuilder
+
+    rid = str(record.get("id") or "")
+    sources = record.get("sources") or []
+    page_size = 8
+    total = len(sources)
+    pages = max(1, (total + page_size - 1) // page_size)
+    page = max(0, min(page, pages - 1))
+    start = page * page_size
+    lines = [
+        "**Sources**",
+        "",
+        f"Stored source records: {total}",
+    ]
+    builder = InlinePanelBuilder()
+    if not sources:
+        lines.append("_No source records for this response._")
+    for source in sources[start:start + page_size]:
+        builder.add_url(_source_label(source), str(source["url"]))
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append((
+                sym.label(sym.OP_PREV, "Prev"),
+                f"action:ai_reply_sources:{rid}:{page - 1}",
+            ))
+        nav.append((f"{page + 1}/{pages}", f"action:ai_reply_sources:{rid}:{page}"))
+        if page < pages - 1:
+            nav.append((
+                sym.label(sym.OP_NEXT, "Next"),
+                f"action:ai_reply_sources:{rid}:{page + 1}",
+            ))
+        builder.add_buttons(*nav)
+    builder.add_row(
+        sym.label(sym.OP_BACK, "Back to answer"),
+        f"action:ai_reply_view:{rid}:answer",
+    )
+    builder.add_row(
+        sym.label(sym.OP_CLOSE, "Dismiss"),
+        f"action:ai_reply_close:{rid}",
+    )
+    body = _styled_body("\n".join(lines))[0]
+    return body, builder.build()
+
+
+# ── Replace / Helper Panel lifecycle ────────────────────────────────────────
+
+
+async def _attach_helper_session(
+    chat_id: int, message_id: int, request_id: str, owner_id: int,
+) -> None:
+    try:
+        from backend.helper.lifecycle import get_lifecycle
+        await get_lifecycle().attach_external_session(
+            chat_id, message_id, panel_type="ai_reply",
+            extra=request_id, owner_id=owner_id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[AI_INTERACTION] session attach failed: %s", type(exc).__name__)
+
+
+async def _detach_helper_session(chat_id: int, message_id: int) -> None:
+    try:
+        from backend.helper.lifecycle import get_lifecycle
+        await get_lifecycle().detach_session(chat_id, message_id)
+    except Exception:
+        pass
+
+
+class ReplaceRequestHandle:
+    """One Replace-mode request bound to exact chat/message coordinates."""
+
+    def __init__(self, record: dict[str, Any]) -> None:
+        self.record = record
+        self.request_id = str(record["id"])
+        self.owner_id = _safe_int(record.get("owner_id"))
+        self.chat_id = _safe_int(record.get("chat_id"))
+        self.message_id = _safe_int(record.get("message_id"))
+        self.prompt = str(record.get("prompt") or "")
+        self.helper_chat_id = _safe_int(record.get("helper_chat_id")) or self.chat_id
+        self.helper_message_id = 0
+        self.helper_message_ids: list[int] = []
+        self.original_deleted = False
+
+    async def status(self, status: str) -> None:
+        if not self.helper_message_id:
+            return
+        text = placeholder_text(self.prompt, status or "Working...")
+        await _edit_helper_message(
+            self.helper_chat_id, self.helper_message_id, text, None,
+        )
+
+    async def _deliver_texts(
+        self,
+        chunks: list[str],
+        sources: list[dict[str, str]],
+        *,
+        final_status: str,
+        event: Any,
+        client: Any,
+        fallback_text: str | None = None,
+    ) -> delivery_mod.DeliveryResult:
+        if not chunks:
+            chunks = [fallback_text or "Response delivered."]
+        record_for_buttons = await get_request(self.request_id) or dict(self.record)
+        record_for_buttons["sources"] = sources
+        record_for_buttons["rendered_chunks"] = chunks
+        record_for_buttons["mode"] = chat_modes.MODE_REPLACE
+        await update_request(
+            self.request_id,
+            status="delivering",
+            sources=sources,
+            rendered_chunks=chunks,
+            response_text="\n\n".join(chunks),
+        )
+        rows = reply_answer_rows(record_for_buttons)
+        await _attach_helper_session(
+            self.helper_chat_id, self.helper_message_id, self.request_id, self.owner_id,
+        )
+        delivered = 0
+        ids: list[int] = []
+        first_text = chunks[0]
+        edited = await _edit_helper_message(
+            self.helper_chat_id, self.helper_message_id, first_text, rows,
+        )
+        if edited:
+            delivered = 1
+            ids.append(self.helper_message_id)
+        else:
+            old_chat, old_id = self.helper_chat_id, self.helper_message_id
+            sent = await _send_helper_message(self.chat_id, first_text, rows)
+            if sent is not None:
+                msg_id = _safe_int(getattr(sent, "id", 0))
+                msg_chat = _safe_int(getattr(sent, "chat_id", 0)) or self.chat_id
+                if msg_id > 0:
+                    self.helper_chat_id = msg_chat
+                    self.helper_message_id = msg_id
+                    self.helper_message_ids = [msg_id]
+                    await _attach_helper_session(
+                        msg_chat, msg_id, self.request_id, self.owner_id,
+                    )
+                    delivered = 1
+                    ids.append(msg_id)
+                    # The replacement Helper message is delivered; remove the
+                    # stale placeholder only after that succeeded.
+                    if old_id and old_id != msg_id:
+                        await _delete_helper_messages(old_chat, [old_id])
+                        await _detach_helper_session(old_chat, old_id)
+            if delivered == 0:
+                # Last resort: the owner's account sends the answer so it is
+                # never lost. The prompt remains in the registry and (if it
+                # still exists) the Helper placeholder.
+                fallback_id = await _send_self_fallback(
+                    event, client, self.chat_id, first_text,
+                )
+                if fallback_id > 0:
+                    ids.append(fallback_id)
+                    delivered = 1
+                await update_request(
+                    self.request_id,
+                    status="failed",
+                    helper_message_ids=self.helper_message_ids,
+                    original_deleted=self.original_deleted,
+                )
+                return delivery_mod.DeliveryResult(
+                    bool(delivered), delivered, len(chunks),
+                    "" if delivered else "helper delivery failed",
+                    message_ids=tuple(ids),
+                )
+        for chunk in chunks[1:]:
+            sent = await _send_helper_message(self.chat_id, chunk, None)
+            if sent is not None:
+                msg_id = _safe_int(getattr(sent, "id", 0))
+                msg_chat = _safe_int(getattr(sent, "chat_id", 0)) or self.chat_id
+                if msg_id > 0:
+                    ids.append(msg_id)
+                    self.helper_message_ids.append(msg_id)
+                    delivered += 1
+                    continue
+            fallback_id = await _send_self_fallback(event, client, self.chat_id, chunk)
+            if fallback_id > 0:
+                ids.append(fallback_id)
+                delivered += 1
+        await update_request(
+            self.request_id,
+            status=final_status,
+            helper_chat_id=self.helper_chat_id,
+            helper_message_ids=ids or self.helper_message_ids,
+            original_deleted=self.original_deleted,
+            closed=False,
+        )
+        return delivery_mod.DeliveryResult(
+            delivered == len(chunks), delivered, len(chunks),
+            "" if delivered == len(chunks) else "some chunks failed",
+            message_ids=tuple(ids),
+        )
+
+    async def deliver_success(
+        self,
+        *,
+        user_message: str,
+        response_text: str,
+        result: Any = None,
+        event: Any = None,
+        client: Any = None,
+    ) -> delivery_mod.DeliveryResult:
+        sources = extract_sources(result)
+        try:
+            chunks = delivery_mod.render_answer_chunks(
+                user_message, response_text, bool(self.record.get("show_question")),
+            )
+        except Exception as exc:  # noqa: BLE001 — response must still reach owner
+            logger.warning(
+                "[AI_INTERACTION] answer render fallback: %s", type(exc).__name__
+            )
+            chunks = [str(response_text)]
+        return await self._deliver_texts(
+            chunks, sources, final_status="completed", event=event, client=client,
+            fallback_text=str(response_text),
+        )
+
+    async def deliver_failure(
+        self,
+        *,
+        notice_text: str,
+        result: Any = None,
+        event: Any = None,
+        client: Any = None,
+    ) -> delivery_mod.DeliveryResult:
+        sources = extract_sources(result)
+        return await self._deliver_texts(
+            [str(notice_text)], sources, final_status="failed",
+            event=event, client=client, fallback_text=str(notice_text),
+        )
+
+    async def dismiss(self) -> bool:
+        record = await get_request(self.request_id)
+        if record is None:
+            return False
+        if record.get("closed"):
+            return True
+        ids = list(record.get("helper_message_ids") or [])
+        if not ids:
+            ids = [self.helper_message_id] if self.helper_message_id else []
+        deleted = await _delete_helper_messages(self.helper_chat_id, ids)
+        if not deleted:
+            return False
+        for msg_id in ids:
+            await _detach_helper_session(self.helper_chat_id, msg_id)
+        await update_request(self.request_id, closed=True, status="closed")
+        return True
+
+    async def finish_silent(self) -> None:
+        ids = list(self.helper_message_ids) or (
+            [self.helper_message_id] if self.helper_message_id else []
+        )
+        if ids:
+            await _delete_helper_messages(self.helper_chat_id, ids)
+            for msg_id in ids:
+                await _detach_helper_session(self.helper_chat_id, msg_id)
+        await update_request(
+            self.request_id, closed=True, status="completed",
+            original_deleted=self.original_deleted,
+        )
+
+
+async def begin_replace_request(
+    *,
+    owner_id: int,
+    chat_id: int,
+    message_id: int,
+    prompt: str,
+    display_prompt: str,
+    show_question: bool,
+    event: Any,
+    client: Any,
+) -> ReplaceRequestHandle | None:
+    """Register, send the Helper placeholder, then delete the original.
+
+    Returns ``None`` (without deleting the original) when registration or the
+    Helper placeholder fails, so the caller safely falls back to Edit mode.
+    """
+    record, error = await register_request(
+        owner_id=owner_id,
+        chat_id=chat_id,
+        message_id=message_id,
+        mode=chat_modes.MODE_REPLACE,
+        prompt=prompt,
+        display_prompt=display_prompt,
+        show_question=show_question,
+    )
+    if record is None:
+        logger.warning("[AI_INTERACTION] replace fallback: %s", error)
+        return None
+    handle = ReplaceRequestHandle(record)
+    sent = await _send_helper_message(
+        handle.chat_id, placeholder_text(prompt, "Working..."), None,
+    )
+    if sent is None:
+        await update_request(record["id"], status="failed")
+        return None
+    handle.helper_chat_id = _safe_int(getattr(sent, "chat_id", 0)) or handle.chat_id
+    handle.helper_message_id = _safe_int(getattr(sent, "id", 0))
+    handle.helper_message_ids = [handle.helper_message_id]
+    persisted = await update_request(
+        record["id"],
+        status="helper_sent",
+        helper_chat_id=handle.helper_chat_id,
+        helper_message_ids=handle.helper_message_ids,
+    )
+    if not persisted:
+        # Never delete the original when the helper handoff is not recorded.
+        await _delete_helper_messages(handle.helper_chat_id, handle.helper_message_ids)
+        await update_request(record["id"], status="failed")
+        return None
+    handle.original_deleted = await _delete_original(
+        client, event, handle.chat_id, handle.message_id,
+    )
+    await update_request(
+        record["id"],
+        status="running",
+        original_deleted=handle.original_deleted,
+        helper_chat_id=handle.helper_chat_id,
+        helper_message_ids=handle.helper_message_ids,
+    )
+    return handle
+
+
+async def send_hybrid_companion(
+    *,
+    owner_id: int,
+    chat_id: int,
+    message_id: int,
+    prompt: str,
+    display_prompt: str,
+    show_question: bool,
+    result: Any = None,
+) -> dict[str, Any] | None:
+    """Send the Helper companion controls after a normal Hybrid answer.
+
+    The original message and the normal answer that was already delivered are
+    untouched. Failure to send the companion never affects the answer.
+    """
+    if _helper_client() is None:
+        return None
+    record, error = await register_request(
+        owner_id=owner_id,
+        chat_id=chat_id,
+        message_id=message_id,
+        mode=chat_modes.MODE_HYBRID,
+        prompt=prompt,
+        display_prompt=display_prompt,
+        show_question=show_question,
+    )
+    if record is None:
+        logger.warning("[AI_INTERACTION] hybrid companion skipped: %s", error)
+        return None
+    sources = extract_sources(result)
+    effective = chat_modes.resolve_cached(chat_id)
+    body = companion_text(prompt, chat_modes.mode_label(effective["mode"]))
+    await update_request(
+        record["id"],
+        status="hybrid_ready",
+        sources=sources,
+        companion_text=body,
+        rendered_chunks=[body],
+    )
+    updated = await get_request(record["id"]) or record
+    rows = reply_answer_rows(updated)
+    sent = await _send_helper_message(chat_id, body, rows)
+    if sent is None:
+        await update_request(record["id"], status="failed")
+        return None
+    msg_chat = _safe_int(getattr(sent, "chat_id", 0)) or chat_id
+    msg_id = _safe_int(getattr(sent, "id", 0))
+    if msg_id <= 0:
+        await update_request(record["id"], status="failed")
+        return None
+    await _attach_helper_session(msg_chat, msg_id, record["id"], owner_id)
+    await update_request(
+        record["id"],
+        status="completed",
+        helper_chat_id=msg_chat,
+        helper_message_ids=[msg_id],
+    )
+    return {
+        "request_id": record["id"],
+        "chat_id": msg_chat,
+        "message_id": msg_id,
+    }
+
+
+async def edit_reply_view(
+    request_id: str, chat_id: int, message_id: int, view: str, page: int = 0,
+) -> bool:
+    """Render one validated Helper reply view in place (idempotent)."""
+    record = await get_request(request_id)
+    if record is None or record.get("closed"):
+        return False
+    if not _record_allowed(record, chat_id):
+        return False
+    await chat_modes.ensure_loaded()
+    if view == "modes":
+        text, rows = reply_mode_view(record)
+    elif view == "sources":
+        text, rows = reply_sources_view(record, page)
+    else:
+        text = reply_answer_text(record)
+        rows = reply_answer_rows(record)
+    return await _edit_helper_message(chat_id, message_id, text, rows)
+
+
+async def set_reply_mode(
+    request_id: str, chat_id: int, message_id: int, mode: str,
+) -> tuple[bool, str, str, list]:
+    """Set the current chat's override from a helper panel callback."""
+    record = await get_request(request_id)
+    if record is None or record.get("closed"):
+        return False, "This response is no longer available.", "", []
+    if not _record_allowed(record, chat_id):
+        return False, "This action does not belong to this chat.", "", []
+    await chat_modes.ensure_loaded()
+    ok, detail = await chat_modes.set_chat_mode(
+        chat_id, mode, title=chat_modes.chat_title(chat_id),
+    )
+    await chat_modes.ensure_loaded()
+    notice = (
+        f"{sym.OP_SAVE} {detail}" if ok
+        else f"{sym.STATE_FAILED} {detail}"
+    )
+    text, rows = reply_mode_view(record, notice=notice)
+    await _edit_helper_message(chat_id, message_id, text, rows)
+    return ok, detail, text, rows
+
+
+async def close_reply_request(
+    request_id: str, chat_id: int, message_id: int,
+) -> tuple[bool, str]:
+    """Dismiss one helper response; duplicate calls are safe no-ops."""
+    record = await get_request(request_id)
+    if record is None:
+        return False, "This response is no longer available."
+    if not _record_allowed(record, chat_id):
+        return False, "This action does not belong to this chat."
+    if record.get("closed"):
+        return True, "Already dismissed."
+    ids = list(record.get("helper_message_ids") or [])
+    if not ids and message_id:
+        ids = [message_id]
+    deleted = await _delete_helper_messages(
+        _safe_int(record.get("helper_chat_id")) or chat_id, ids,
+    )
+    if not deleted:
+        return False, "Could not dismiss the Helper message."
+    for msg_id in ids:
+        await _detach_helper_session(
+            _safe_int(record.get("helper_chat_id")) or chat_id, msg_id,
+        )
+    await update_request(request_id, closed=True, status="closed")
+    return True, "Dismissed."

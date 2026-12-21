@@ -268,6 +268,7 @@ class RuntimeSupervisor:
         self._wire_ai_tools()
         await self._apply_ai_config_at_boot()
         await self._restore_ai_fallback_settings()
+        await self._restore_ai_chat_modes()
         await self._restore_ai_model_candidates()
 
     async def _apply_ai_config_at_boot(self) -> None:
@@ -313,6 +314,28 @@ class RuntimeSupervisor:
             raise
         except Exception as exc:  # noqa: BLE001 — restore is never fatal
             logger.warning("AI fallback settings restore failed: %s", type(exc).__name__)
+
+    async def _restore_ai_chat_modes(self) -> None:
+        """Load the persisted per-chat AI interaction mode document at boot."""
+        try:
+            from backend.ai import chat_modes
+
+            await asyncio.wait_for(
+                chat_modes.load(), timeout=CANDIDATE_RESTORE_TIMEOUT_S,
+            )
+            snapshot = chat_modes.current()
+            logger.info(
+                "AI chat interaction modes restore at boot: default=%s chats=%d",
+                snapshot.get("default"), len(snapshot.get("chats") or {}),
+            )
+        except asyncio.TimeoutError:
+            logger.warning("AI chat interaction modes restore at boot: status=timeout")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — restore is never fatal
+            logger.warning(
+                "AI chat interaction modes restore failed: %s", type(exc).__name__
+            )
 
     async def _restore_ai_model_candidates(self) -> None:
         """Restore the last COMPLETE Test Modules feed before updates can run.

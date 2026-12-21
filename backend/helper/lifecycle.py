@@ -364,6 +364,32 @@ class PanelLifecycleManager:
                 if session and session.owner_id == owner_id:
                     await self._cleanup_locked(cid, mid, edit_message=False, event=None)
 
+    async def attach_external_session(
+        self,
+        chat_id: int,
+        msg_id: int,
+        *,
+        panel_type: str = "ai_reply",
+        extra: str = "",
+        owner_id: int = 0,
+    ) -> str:
+        """Track one Helper-Bot message through the existing callback router.
+
+        No timer is started and no lifecycle state is created: the session only
+        lets the existing callback router resolve the Helper message's exact
+        (chat_id, msg_id) coordinates. Cleanup still goes through this manager.
+        """
+        async with self._lock:
+            return self._sessions.create(
+                int(chat_id), int(msg_id), panel_type=panel_type,
+                extra=extra, owner_id=int(owner_id or 0),
+            )
+
+    async def detach_session(self, chat_id: int, msg_id: int) -> None:
+        """Release one externally tracked Helper-Bot message session."""
+        async with self._lock:
+            self._sessions.destroy(int(chat_id or 0), int(msg_id or 0))
+
     async def _destroy_all_for_chat_locked(self, chat_id: int) -> None:
         sessions = self._sessions.find_all_by_chat(chat_id)
         for session in sessions:
