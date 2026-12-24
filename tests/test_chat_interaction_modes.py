@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from backend.ai import chat_interaction, chat_modes
+from backend.ai import chat_interaction, chat_modes, content_language
 from backend.ai.engine.result import EngineResult
 from backend.bot.handlers import ai_chat_mode
 from backend.db import client as db_client
@@ -44,6 +44,13 @@ def _button_urls(rows) -> list[str]:
         str(getattr(button, "url", "") or "")
         for button in _flat_buttons(rows)
         if getattr(button, "url", "")
+    ]
+
+
+def _button_texts(rows) -> list[str]:
+    return [
+        str(getattr(button, "text", "") or "")
+        for button in _flat_buttons(rows)
     ]
 
 
@@ -195,6 +202,7 @@ def _state(monkeypatch):
     inline_engine.set_owner_id(OWNER)
     chat_modes.reset_for_tests()
     chat_interaction.reset_for_tests()
+    content_language.reset_for_tests()
     lifecycle_mod.get_lifecycle().sessions.clear_all()
     panels_mod.get_lifecycle().sessions.clear_all()
     try:
@@ -206,6 +214,7 @@ def _state(monkeypatch):
     inline_engine.set_owner_id(old_owner)
     chat_modes.reset_for_tests()
     chat_interaction.reset_for_tests()
+    content_language.reset_for_tests()
     lifecycle_mod.get_lifecycle().sessions.clear_all()
     panels_mod.get_lifecycle().sessions.clear_all()
 
@@ -484,24 +493,37 @@ async def test_replace_success_uses_helper_and_source_buttons(monkeypatch, _stat
         result=result, event=_Event(), client=client,
     )
     assert delivery.success is True
-    assert delivery.message_ids == (handle.helper_message_id,)
-    assert helper.edits, "placeholder must be edited in place"
-    last = helper.edits[-1]
-    assert last["message_id"] == handle.helper_message_id
-    assert "Final" in last["text"] and "answer" in last["text"]
-    # URL buttons come from the real result records only.
-    urls = _button_urls(last["buttons"])
+    assert len(helper.sent) == 2, "placeholder then final answer as a new Helper message"
+    placeholder_id = helper.sent[0]["id"]
+    final = helper.sent[-1]
+    assert final["id"] != placeholder_id
+    assert delivery.message_ids == (final["id"],)
+    assert handle.helper_message_id == final["id"]
+    assert "Final" in final["text"] and "answer" in final["text"]
+    assert helper.deleted == [(CHAT, [placeholder_id])]
+    # URL buttons come from the real result records only, plus the required actions.
+    urls = _button_urls(final["buttons"])
     assert urls == [
         "https://example.com/a",
         "https://example.org/b",
         "https://fetched.example/final",
     ]
+    labels = _button_texts(final["buttons"])
+    assert any("Sources" in label for label in labels)
+    assert any("Continue Search" in label for label in labels)
+    assert any("Answer Is Wrong" in label for label in labels)
+    datas = _button_data(final["buttons"])
+    assert f"action:ai_reply_sources:{handle.request_id}:0" in datas
+    assert f"action:ai_reply_continue:{handle.request_id}" in datas
+    assert f"action:ai_reply_wrong:{handle.request_id}" in datas
     record = await chat_interaction.get_request(handle.request_id)
     assert [s["url"] for s in record["sources"]] == urls
     assert record["status"] == "completed"
     assert record["prompt"] == PROMPT
+    assert record["helper_message_ids"] == [final["id"]]
+    assert record["final_message_id"] == final["id"]
     session = lifecycle_mod.get_lifecycle().sessions.get(
-        CHAT, handle.helper_message_id,
+        CHAT, final["id"],
     )
     assert session is not None
 
@@ -549,13 +571,18 @@ async def test_replace_begin_via_execute_ai_happy_path(monkeypatch, _state):
     assert event.edits == []
     assert event.replies == []
     assert helper.sent and "Request" in helper.sent[0]["text"]
-    assert helper.edits and "Hello from replacement" in helper.edits[-1]["text"]
+    assert len(helper.sent) == 2
+    placeholder_id = helper.sent[0]["id"]
+    final = helper.sent[-1]
+    assert "Hello from replacement" in final["text"]
+    assert helper.deleted == [(CHAT, [placeholder_id])]
     parsed = json.loads(store.docs[chat_interaction.DOCUMENT_KEY])
     record = list(parsed["requests"].values())[-1]
     assert record["status"] == "completed"
     assert record["prompt"] == PROMPT
     assert record["message_id"] == MSG
-    assert record["helper_message_ids"] == [helper.sent[0]["id"]]
+    assert record["helper_message_ids"] == [final["id"]]
+    assert record["final_message_id"] == final["id"]
 
 
 @pytest.mark.asyncio
@@ -674,7 +701,7 @@ async def test_snapshot_mode_is_used_even_if_changed_during_request(
     # helper delivered the answer even though chat mode is now Hybrid.
     assert client.deleted == [(CHAT, [MSG])]
     assert event.replies == []
-    assert helper.edits and "Snapshot answer" in helper.edits[-1]["text"]
+    assert helper.sent and "Snapshot answer" in helper.sent[-1]["text"]
     assert (await chat_modes.resolve_mode(CHAT))["mode"] == "hybrid"
 
 
@@ -705,6 +732,8 @@ async def test_helper_callbacks_are_chat_bound_validated_and_idempotent(
     handle, helper, _client = await _completed_replace(monkeypatch, _state)
     rid = handle.request_id
     helper_msg = handle.helper_message_id
+    placeholder_id = helper.sent[0]["id"]
+    deleted_before_callbacks = list(helper.deleted)
     callback_event = _Event(chat_id=CHAT, message_id=helper_msg)
     callback_event.message_id = helper_msg
 
@@ -747,14 +776,37 @@ async def test_helper_callbacks_are_chat_bound_validated_and_idempotent(
     await ai_chat_mode._ai_reply_sources_action(callback_event, f"{rid}:0", CHAT)
     assert "Stored source records: 3" in helper.edits[-1]["text"]
 
+    # Wrong message id in the same chat is rejected for every callback.
+    wrong_event = _Event(chat_id=CHAT, message_id=placeholder_id)
+    wrong_event.message_id = placeholder_id
+    edits_before_wrong = len(helper.edits)
+    assert await chat_interaction.continue_reply_search(rid, CHAT, placeholder_id) is False
+    assert await chat_interaction.mark_reply_wrong(rid, CHAT, placeholder_id) is False
+    assert await chat_interaction.edit_reply_view(rid, CHAT, placeholder_id, "modes") is False
+    assert (await chat_interaction.set_reply_mode(rid, CHAT, placeholder_id, "edit"))[0] is False
+    assert (await chat_interaction.close_reply_request(rid, CHAT, placeholder_id))[0] is False
+    await ai_chat_mode._ai_reply_continue_action(wrong_event, f"{rid}:", CHAT)
+    await ai_chat_mode._ai_reply_wrong_action(wrong_event, f"{rid}:", CHAT)
+    assert len(helper.edits) == edits_before_wrong
+    assert (await chat_modes.resolve_mode(CHAT))["mode"] == "hybrid"
+    assert helper.deleted == deleted_before_callbacks
+
+    # Continue Search and Answer Is Wrong edit only the exact final Helper message.
+    await ai_chat_mode._ai_reply_continue_action(callback_event, f"{rid}:", CHAT)
+    assert helper.edits[-1]["message_id"] == helper_msg
+    assert "Continue Search" in helper.edits[-1]["text"]
+    await ai_chat_mode._ai_reply_wrong_action(callback_event, f"{rid}:", CHAT)
+    assert helper.edits[-1]["message_id"] == helper_msg
+    assert "Answer Is Wrong" in helper.edits[-1]["text"]
+
     # Dismiss is chat-bound and idempotent.
     await ai_chat_mode._ai_reply_close_action(callback_event, f"{rid}:", OTHER_CHAT)
-    assert helper.deleted == []
+    assert helper.deleted == deleted_before_callbacks
     await ai_chat_mode._ai_reply_close_action(callback_event, f"{rid}:", CHAT)
-    assert helper.deleted == [(CHAT, [helper_msg])]
+    assert helper.deleted == deleted_before_callbacks + [(CHAT, [helper_msg])]
     assert lifecycle_mod.get_lifecycle().sessions.get(CHAT, helper_msg) is None
     await ai_chat_mode._ai_reply_close_action(callback_event, f"{rid}:", CHAT)
-    assert len(helper.deleted) == 1
+    assert len(helper.deleted) == len(deleted_before_callbacks) + 1
     assert (await chat_interaction.edit_reply_view(
         rid, CHAT, helper_msg, "answer",
     )) is False
@@ -799,7 +851,7 @@ async def test_record_owner_mismatch_is_rejected(monkeypatch, _state):
             handle.request_id, CHAT, handle.helper_message_id,
         )
         assert ok is False and "does not belong" in detail
-        assert helper.deleted == []
+        assert helper.deleted == [(CHAT, [helper.sent[0]["id"]])]
     finally:
         inline_engine.set_owner_id(OWNER)
 
@@ -951,7 +1003,7 @@ def test_registration_uses_existing_panel_and_action_registries(monkeypatch):
     assert set(registered["actions"]) == {
         "ai_chat_modes_current", "ai_chat_set_default", "ai_chat_set_mode",
         "ai_reply_view", "ai_reply_sources", "ai_reply_set_mode",
-        "ai_reply_close",
+        "ai_reply_close", "ai_reply_continue", "ai_reply_wrong",
     }
 
 
@@ -977,3 +1029,151 @@ async def test_render_answer_chunks_and_preserve_request_delivery():
     )
     assert result.success and result.message_ids == (1234,)
     assert replies and "Answer" in replies[0]
+
+
+@pytest.mark.asyncio
+async def test_content_language_persists_reloads_and_write_failure_is_visible(
+    monkeypatch, _state,
+):
+    from backend.ai import language as language_ai
+    from backend.ai.database.manager import get_repository_manager
+    from backend.bot.handlers import ai as ai_handler
+
+    monkeypatch.setattr(ai_handler, "_get_saved_config", AsyncMock(return_value={}))
+    monkeypatch.setattr(ai_handler, "_get_owner_id", AsyncMock(return_value=OWNER))
+    repo = get_repository_manager().preferences
+    repo.update(OWNER, {"language": "English"})
+
+    snapshot = await content_language.ensure_loaded(OWNER)
+    assert snapshot["readable"] is True
+    assert snapshot["language"] == ""
+    ok, detail = await content_language.set_language("fa", OWNER)
+    assert ok is True and detail == "Saved."
+    assert content_language.DOCUMENT_KEY in _state.docs
+    stored = json.loads(_state.docs[content_language.DOCUMENT_KEY])
+    assert stored["language"] == "fa"
+    assert language_ai.global_preference(OWNER) == "fa"
+
+    # Simulate a restart: the in-memory preferences snapshot starts at default,
+    # then startup restore reloads the document into it.
+    repo.update(OWNER, {"language": "English"})
+    content_language.reset_for_tests()
+    loaded = await content_language.load(OWNER)
+    assert loaded["readable"] is True and loaded["language"] == "fa"
+    assert language_ai.global_preference(OWNER) == "fa"
+
+    _title, body, buttons = await ai_handler._ai_settings_panel_handler(None, "")
+    assert "Persian" in body
+    assert "bot_settings" in body
+    assert "action:ai_content_language" in _button_data(buttons)
+
+    # The settings action persists the next language and mirrors it for AI tasks.
+    _title, body, _buttons = await ai_handler._ai_content_language_action(_Event(), "", CHAT)
+    assert "Arabic" in body
+    assert json.loads(_state.docs[content_language.DOCUMENT_KEY])["language"] == "ar"
+    assert language_ai.global_preference(OWNER) == "ar"
+
+    # A failed write is refused and stays visible; no memory-only fallback.
+    _state.write_ok = False
+    writes_before = len(_state.writes)
+    _title, body, _buttons = await ai_handler._ai_content_language_action(_Event(), "", CHAT)
+    assert "refused the write" in body and "nothing changed" in body
+    assert len(_state.writes) == writes_before
+    assert json.loads(_state.docs[content_language.DOCUMENT_KEY])["language"] == "ar"
+    assert language_ai.global_preference(OWNER) == "ar"
+
+    # An unreadable document is shown as unavailable and cannot be overwritten.
+    _state.readable = False
+    content_language.reset_for_tests()
+    _title, body, _buttons = await ai_handler._ai_settings_panel_handler(None, "")
+    assert "Unavailable" in body and "could not be read" in body
+    ok, detail = await content_language.set_language("fa", OWNER)
+    assert ok is False and "could not be read" in detail
+    assert language_ai.global_preference(OWNER) == "ar"
+
+
+@pytest.mark.asyncio
+async def test_startup_restores_interaction_mode_and_content_language(_state):
+    from backend.ai import language as language_ai
+    from backend.ai.database.manager import get_repository_manager
+    from backend.runtime.supervisor import RuntimeSupervisor
+
+    assert (await chat_modes.set_default("hybrid"))[0] is True
+    assert (await chat_modes.set_chat_mode(CHAT, "replace"))[0] is True
+    assert (await content_language.set_language("fa", OWNER))[0] is True
+
+    chat_modes.reset_for_tests()
+    content_language.reset_for_tests()
+    get_repository_manager().preferences.update(OWNER, {"language": "English"})
+    supervisor = RuntimeSupervisor.__new__(RuntimeSupervisor)
+    supervisor.owner_id = OWNER
+    await supervisor._restore_ai_chat_modes()
+    await supervisor._restore_ai_content_language()
+    assert (await chat_modes.resolve_mode(CHAT))["mode"] == "replace"
+    assert content_language.is_loaded() is True
+    assert content_language.current_code() == "fa"
+    assert language_ai.global_preference(OWNER) == "fa"
+
+
+@pytest.mark.asyncio
+async def test_configured_supabase_unavailable_fails_closed_without_memory_fallback(
+    monkeypatch, _state,
+):
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "service-role-key")
+    monkeypatch.setattr(db_client, "get_db", lambda: None)
+
+    async def real_state(key):
+        return await db_client._run_sync(db_client._bot_settings_get_state_sync, key)
+
+    async def real_write(key, value):
+        return await db_client._run_sync(
+            db_client._bot_settings_put_sync, key, value,
+        )
+
+    monkeypatch.setattr(db_client, "settings_document_state", real_state)
+    monkeypatch.setattr(db_client, "settings_document_write", real_write)
+    before_docs = dict(db_client._fallback.get("bot_settings") or {})
+    state = await db_client.settings_document_state("probe-document")
+    assert state == (None, False)
+    assert await db_client.settings_document_write("probe-document", "{}") is False
+    assert dict(db_client._fallback.get("bot_settings") or {}) == before_docs
+
+    # Both persistence surfaces refuse writes and report unreadability.
+    content_language.reset_for_tests()
+    snapshot = await content_language.ensure_loaded(OWNER)
+    assert snapshot["readable"] is False
+    ok, detail = await content_language.set_language("fa", OWNER)
+    assert ok is False and "could not be read" in detail
+    chat_modes.reset_for_tests()
+    assert (await chat_modes.set_default("replace"))[0] is False
+    assert (await chat_modes.set_chat_mode(CHAT, "replace"))[0] is False
+
+
+@pytest.mark.asyncio
+async def test_replace_delivery_keeps_placeholder_when_final_helper_send_fails(
+    monkeypatch, _state,
+):
+    helper = _HelperClient(_state.events)
+    client = _SelfClient(_state.events)
+    _install_helper(monkeypatch, helper)
+    handle = await chat_interaction.begin_replace_request(
+        owner_id=OWNER, chat_id=CHAT, message_id=MSG,
+        prompt=PROMPT, display_prompt=PROMPT, show_question=False,
+        event=_Event(), client=client,
+    )
+    assert handle is not None
+    placeholder_id = handle.helper_message_id
+    helper.fail_send = True
+    delivery = await handle.deliver_success(
+        user_message=PROMPT, response_text="Fallback edit",
+        result=_web_result("Fallback edit"), event=_Event(), client=client,
+    )
+    assert delivery.success is True
+    # The placeholder is edited only as a send-failure fallback and is not deleted.
+    assert helper.deleted == []
+    assert helper.edits and helper.edits[-1]["message_id"] == placeholder_id
+    assert "Fallback edit" in helper.edits[-1]["text"]
+    record = await chat_interaction.get_request(handle.request_id)
+    assert record["status"] == "completed"
+    assert record["final_message_id"] == placeholder_id

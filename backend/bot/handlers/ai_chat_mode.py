@@ -349,7 +349,35 @@ async def _ai_reply_close_action(event, extra: str, chat_id: int):
     if not request_id:
         return None
     msg_id = _callback_message_id(event)
+    if not msg_id:
+        return None
     await chat_interaction.close_reply_request(
+        request_id, int(chat_id or 0), msg_id,
+    )
+    return None
+
+
+async def _ai_reply_continue_action(event, extra: str, chat_id: int):
+    request_id, _rest = _parse_request_extra(extra, with_value=True)
+    if not request_id:
+        return None
+    msg_id = _callback_message_id(event)
+    if not msg_id:
+        return None
+    await chat_interaction.continue_reply_search(
+        request_id, int(chat_id or 0), msg_id,
+    )
+    return None
+
+
+async def _ai_reply_wrong_action(event, extra: str, chat_id: int):
+    request_id, _rest = _parse_request_extra(extra, with_value=True)
+    if not request_id:
+        return None
+    msg_id = _callback_message_id(event)
+    if not msg_id:
+        return None
+    await chat_interaction.mark_reply_wrong(
         request_id, int(chat_id or 0), msg_id,
     )
     return None
@@ -374,6 +402,8 @@ def register(client, owner_id: int) -> None:
         register_action("ai_reply_sources", _ai_reply_sources_action)
         register_action("ai_reply_set_mode", _ai_reply_set_mode_action)
         register_action("ai_reply_close", _ai_reply_close_action)
+        register_action("ai_reply_continue", _ai_reply_continue_action)
+        register_action("ai_reply_wrong", _ai_reply_wrong_action)
         logger.info("AI chat interaction mode panels registered OK")
     except Exception as exc:
         logger.error("AI chat interaction mode registration FAILED: %s", exc)

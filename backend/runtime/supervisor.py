@@ -269,6 +269,7 @@ class RuntimeSupervisor:
         await self._apply_ai_config_at_boot()
         await self._restore_ai_fallback_settings()
         await self._restore_ai_chat_modes()
+        await self._restore_ai_content_language()
         await self._restore_ai_model_candidates()
 
     async def _apply_ai_config_at_boot(self) -> None:
@@ -335,6 +336,28 @@ class RuntimeSupervisor:
         except Exception as exc:  # noqa: BLE001 — restore is never fatal
             logger.warning(
                 "AI chat interaction modes restore failed: %s", type(exc).__name__
+            )
+
+    async def _restore_ai_content_language(self) -> None:
+        """Load the persisted global content/summary language at boot."""
+        try:
+            from backend.ai import content_language
+
+            snapshot = await asyncio.wait_for(
+                content_language.load(self.owner_id),
+                timeout=CANDIDATE_RESTORE_TIMEOUT_S,
+            )
+            logger.info(
+                "AI content language restore at boot: readable=%s language=%s",
+                snapshot.get("readable"), snapshot.get("language") or "(default)",
+            )
+        except asyncio.TimeoutError:
+            logger.warning("AI content language restore at boot: status=timeout")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — restore is never fatal
+            logger.warning(
+                "AI content language restore failed: %s", type(exc).__name__
             )
 
     async def _restore_ai_model_candidates(self) -> None:

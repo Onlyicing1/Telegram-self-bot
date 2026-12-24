@@ -75,13 +75,26 @@ def _owner_id() -> int:
         return 0
 
 
-def _record_allowed(record: dict[str, Any], chat_id: int) -> bool:
+def _record_allowed(
+    record: dict[str, Any], chat_id: int, message_id: int = 0,
+) -> bool:
     if _safe_int(record.get("chat_id")) != _safe_int(chat_id):
         return False
     owner = _owner_id()
     record_owner = _safe_int(record.get("owner_id"))
     if owner and record_owner and owner != record_owner:
         return False
+    target = _safe_int(message_id)
+    if target <= 0:
+        return False
+    final_id = _safe_int(record.get("final_message_id"))
+    if final_id > 0:
+        if target != final_id:
+            return False
+    else:
+        helper_ids = [_safe_int(item) for item in (record.get("helper_message_ids") or [])]
+        if target not in helper_ids:
+            return False
     return True
 
 
@@ -235,6 +248,7 @@ def _sanitize_record(raw: Any) -> dict[str, Any] | None:
         "original_deleted": bool(raw.get("original_deleted", False)),
         "helper_chat_id": _safe_int(raw.get("helper_chat_id")),
         "helper_message_ids": helper_ids,
+        "final_message_id": _safe_int(raw.get("final_message_id")),
         "rendered_chunks": rendered_chunks,
         "response_text": _bounded_text(raw.get("response_text"), MAX_RESPONSE_CHARS),
         "companion_text": _bounded_text(raw.get("companion_text"), 4096),
@@ -425,6 +439,8 @@ def _apply_updates(record: dict[str, Any], fields: dict[str, Any]) -> None:
             if len(ids) >= MAX_HELPER_MESSAGES:
                 break
         record["helper_message_ids"] = ids
+    if "final_message_id" in fields:
+        record["final_message_id"] = _safe_int(fields["final_message_id"])
     if "rendered_chunks" in fields:
         chunks: list[str] = []
         total = 0
@@ -697,6 +713,18 @@ def reply_answer_rows(record: dict[str, Any]) -> list:
             sym.label(sym.ICON_WEB, f"All sources ({len(sources)})"),
             f"action:ai_reply_sources:{rid}:0",
         )
+    builder.add_row(
+        sym.label(sym.ICON_WEB, "Sources"),
+        f"action:ai_reply_sources:{rid}:0",
+    )
+    builder.add_row(
+        sym.label(sym.OP_SEARCH, "Continue Search"),
+        f"action:ai_reply_continue:{rid}",
+    )
+    builder.add_row(
+        sym.label(sym.STATE_WARNING, "Answer Is Wrong"),
+        f"action:ai_reply_wrong:{rid}",
+    )
     effective = chat_modes.resolve_cached(record.get("chat_id"))
     builder.add_row(
         f"{sym.OP_CHAT} Chat mode: {chat_modes.mode_label(effective['mode'])}",
@@ -707,6 +735,58 @@ def reply_answer_rows(record: dict[str, Any]) -> list:
         f"action:ai_reply_close:{rid}",
     )
     return builder.build()
+
+
+def reply_continue_view(record: dict[str, Any]) -> tuple[str, list]:
+    from backend.helper import InlinePanelBuilder
+
+    rid = str(record.get("id") or "")
+    prompt = _prompt_excerpt(record.get("prompt") or record.get("display_prompt") or "")
+    body = _styled_body(
+        "**Continue Search**\n\n"
+        f"**Previous request**\n{prompt}\n\n"
+        "Send the next search request as a new message. "
+        "The previous answer stays stored here."
+    )[0]
+    builder = InlinePanelBuilder()
+    builder.add_row(
+        sym.label(sym.OP_BACK, "Back to answer"),
+        f"action:ai_reply_view:{rid}:answer",
+    )
+    builder.add_row(
+        sym.label(sym.STATE_WARNING, "Answer Is Wrong"),
+        f"action:ai_reply_wrong:{rid}",
+    )
+    builder.add_row(
+        sym.label(sym.OP_CLOSE, "Dismiss"),
+        f"action:ai_reply_close:{rid}",
+    )
+    return body, builder.build()
+
+
+def reply_wrong_view(record: dict[str, Any]) -> tuple[str, list]:
+    from backend.helper import InlinePanelBuilder
+
+    rid = str(record.get("id") or "")
+    body = _styled_body(
+        "**Answer Is Wrong**\n\n"
+        "Send a new message with the correction or the part that is wrong. "
+        "This answer stays stored here."
+    )[0]
+    builder = InlinePanelBuilder()
+    builder.add_row(
+        sym.label(sym.OP_BACK, "Back to answer"),
+        f"action:ai_reply_view:{rid}:answer",
+    )
+    builder.add_row(
+        sym.label(sym.OP_SEARCH, "Continue Search"),
+        f"action:ai_reply_continue:{rid}",
+    )
+    builder.add_row(
+        sym.label(sym.OP_CLOSE, "Dismiss"),
+        f"action:ai_reply_close:{rid}",
+    )
+    return body, builder.build()
 
 
 def reply_mode_view(record: dict[str, Any], notice: str = "") -> tuple[str, list]:
@@ -831,7 +911,10 @@ class ReplaceRequestHandle:
         self.prompt = str(record.get("prompt") or "")
         self.helper_chat_id = _safe_int(record.get("helper_chat_id")) or self.chat_id
         self.helper_message_id = 0
+        self.final_message_id = _safe_int(record.get("final_message_id"))
         self.helper_message_ids: list[int] = []
+        self.placeholder_chat_id = self.helper_chat_id
+        self.placeholder_message_id = 0
         self.original_deleted = False
 
     async def status(self, status: str) -> None:
@@ -866,59 +949,110 @@ class ReplaceRequestHandle:
             response_text="\n\n".join(chunks),
         )
         rows = reply_answer_rows(record_for_buttons)
-        await _attach_helper_session(
-            self.helper_chat_id, self.helper_message_id, self.request_id, self.owner_id,
-        )
         delivered = 0
         ids: list[int] = []
         first_text = chunks[0]
-        edited = await _edit_helper_message(
-            self.helper_chat_id, self.helper_message_id, first_text, rows,
-        )
-        if edited:
-            delivered = 1
-            ids.append(self.helper_message_id)
-        else:
-            old_chat, old_id = self.helper_chat_id, self.helper_message_id
+        old_chat, old_id = self.helper_chat_id, self.helper_message_id
+        if final_status == "completed":
+            # The final answer is a NEW Helper message with its controls.
             sent = await _send_helper_message(self.chat_id, first_text, rows)
-            if sent is not None:
-                msg_id = _safe_int(getattr(sent, "id", 0))
-                msg_chat = _safe_int(getattr(sent, "chat_id", 0)) or self.chat_id
-                if msg_id > 0:
-                    self.helper_chat_id = msg_chat
-                    self.helper_message_id = msg_id
-                    self.helper_message_ids = [msg_id]
+            sent_id = _safe_int(getattr(sent, "id", 0)) if sent is not None else 0
+            sent_chat = (
+                (_safe_int(getattr(sent, "chat_id", 0)) or self.chat_id)
+                if sent is not None else self.chat_id
+            )
+            if sent_id > 0:
+                self.helper_chat_id = sent_chat
+                self.helper_message_id = sent_id
+                self.final_message_id = sent_id
+                self.helper_message_ids = [sent_id]
+                await _attach_helper_session(
+                    sent_chat, sent_id, self.request_id, self.owner_id,
+                )
+                delivered = 1
+                ids.append(sent_id)
+                # Record the exact final message id before removing the prompt placeholder.
+                persisted = await update_request(
+                    self.request_id,
+                    helper_chat_id=sent_chat,
+                    helper_message_ids=[sent_id],
+                    final_message_id=sent_id,
+                )
+                if persisted and old_id and old_id != sent_id:
+                    deleted = await _delete_helper_messages(old_chat, [old_id])
+                    if deleted:
+                        await _detach_helper_session(old_chat, old_id)
+                    else:
+                        logger.warning(
+                            "[AI_INTERACTION] placeholder delete failed request=%s msg=%s",
+                            self.request_id, old_id,
+                        )
+                elif not persisted:
+                    logger.warning(
+                        "[AI_INTERACTION] final message id persist failed; placeholder kept request=%s",
+                        self.request_id,
+                    )
+            elif old_id:
+                # Fallback: edit the placeholder if a new Helper send is unavailable.
+                edited = await _edit_helper_message(old_chat, old_id, first_text, rows)
+                if edited:
+                    self.helper_chat_id = old_chat
+                    self.helper_message_id = old_id
+                    self.final_message_id = old_id
+                    self.helper_message_ids = [old_id]
                     await _attach_helper_session(
-                        msg_chat, msg_id, self.request_id, self.owner_id,
+                        old_chat, old_id, self.request_id, self.owner_id,
                     )
                     delivered = 1
-                    ids.append(msg_id)
-                    # The replacement Helper message is delivered; remove the
-                    # stale placeholder only after that succeeded.
-                    if old_id and old_id != msg_id:
-                        await _delete_helper_messages(old_chat, [old_id])
-                        await _detach_helper_session(old_chat, old_id)
-            if delivered == 0:
-                # Last resort: the owner's account sends the answer so it is
-                # never lost. The prompt remains in the registry and (if it
-                # still exists) the Helper placeholder.
-                fallback_id = await _send_self_fallback(
-                    event, client, self.chat_id, first_text,
+                    ids.append(old_id)
+        else:
+            await _attach_helper_session(
+                old_chat, old_id, self.request_id, self.owner_id,
+            )
+            edited = await _edit_helper_message(old_chat, old_id, first_text, rows)
+            if edited:
+                self.final_message_id = old_id
+                delivered = 1
+                ids.append(old_id)
+            else:
+                sent = await _send_helper_message(self.chat_id, first_text, rows)
+                sent_id = _safe_int(getattr(sent, "id", 0)) if sent is not None else 0
+                sent_chat = (
+                    (_safe_int(getattr(sent, "chat_id", 0)) or self.chat_id)
+                    if sent is not None else self.chat_id
                 )
-                if fallback_id > 0:
-                    ids.append(fallback_id)
+                if sent_id > 0:
+                    self.helper_chat_id = sent_chat
+                    self.helper_message_id = sent_id
+                    self.final_message_id = sent_id
+                    self.helper_message_ids = [sent_id]
+                    await _attach_helper_session(
+                        sent_chat, sent_id, self.request_id, self.owner_id,
+                    )
                     delivered = 1
-                await update_request(
-                    self.request_id,
-                    status="failed",
-                    helper_message_ids=self.helper_message_ids,
-                    original_deleted=self.original_deleted,
-                )
-                return delivery_mod.DeliveryResult(
-                    bool(delivered), delivered, len(chunks),
-                    "" if delivered else "helper delivery failed",
-                    message_ids=tuple(ids),
-                )
+                    ids.append(sent_id)
+        if delivered == 0:
+            # Last resort: the owner's account sends the answer so it is
+            # never lost. The prompt remains in the registry and (if it
+            # still exists) the Helper placeholder.
+            fallback_id = await _send_self_fallback(
+                event, client, self.chat_id, first_text,
+            )
+            if fallback_id > 0:
+                ids.append(fallback_id)
+                delivered = 1
+            await update_request(
+                self.request_id,
+                status="failed",
+                helper_message_ids=self.helper_message_ids,
+                final_message_id=self.final_message_id,
+                original_deleted=self.original_deleted,
+            )
+            return delivery_mod.DeliveryResult(
+                bool(delivered), delivered, len(chunks),
+                "" if delivered else "helper delivery failed",
+                message_ids=tuple(ids),
+            )
         for chunk in chunks[1:]:
             sent = await _send_helper_message(self.chat_id, chunk, None)
             if sent is not None:
@@ -937,7 +1071,8 @@ class ReplaceRequestHandle:
             self.request_id,
             status=final_status,
             helper_chat_id=self.helper_chat_id,
-            helper_message_ids=ids or self.helper_message_ids,
+            helper_message_ids=self.helper_message_ids or ids,
+            final_message_id=self.final_message_id,
             original_deleted=self.original_deleted,
             closed=False,
         )
@@ -1054,6 +1189,8 @@ async def begin_replace_request(
     handle.helper_chat_id = _safe_int(getattr(sent, "chat_id", 0)) or handle.chat_id
     handle.helper_message_id = _safe_int(getattr(sent, "id", 0))
     handle.helper_message_ids = [handle.helper_message_id]
+    handle.placeholder_chat_id = handle.helper_chat_id
+    handle.placeholder_message_id = handle.helper_message_id
     persisted = await update_request(
         record["id"],
         status="helper_sent",
@@ -1134,6 +1271,7 @@ async def send_hybrid_companion(
         status="completed",
         helper_chat_id=msg_chat,
         helper_message_ids=[msg_id],
+        final_message_id=msg_id,
     )
     return {
         "request_id": record["id"],
@@ -1149,7 +1287,7 @@ async def edit_reply_view(
     record = await get_request(request_id)
     if record is None or record.get("closed"):
         return False
-    if not _record_allowed(record, chat_id):
+    if not _record_allowed(record, chat_id, message_id):
         return False
     await chat_modes.ensure_loaded()
     if view == "modes":
@@ -1169,7 +1307,7 @@ async def set_reply_mode(
     record = await get_request(request_id)
     if record is None or record.get("closed"):
         return False, "This response is no longer available.", "", []
-    if not _record_allowed(record, chat_id):
+    if not _record_allowed(record, chat_id, message_id):
         return False, "This action does not belong to this chat.", "", []
     await chat_modes.ensure_loaded()
     ok, detail = await chat_modes.set_chat_mode(
@@ -1192,7 +1330,7 @@ async def close_reply_request(
     record = await get_request(request_id)
     if record is None:
         return False, "This response is no longer available."
-    if not _record_allowed(record, chat_id):
+    if not _record_allowed(record, chat_id, message_id):
         return False, "This action does not belong to this chat."
     if record.get("closed"):
         return True, "Already dismissed."
@@ -1210,3 +1348,31 @@ async def close_reply_request(
         )
     await update_request(request_id, closed=True, status="closed")
     return True, "Dismissed."
+
+
+async def continue_reply_search(
+    request_id: str, chat_id: int, message_id: int,
+) -> bool:
+    """Show the Continue Search prompt on the exact final Helper message."""
+    record = await get_request(request_id)
+    if record is None or record.get("closed"):
+        return False
+    if not _record_allowed(record, chat_id, message_id):
+        return False
+    await chat_modes.ensure_loaded()
+    text, rows = reply_continue_view(record)
+    return await _edit_helper_message(chat_id, message_id, text, rows)
+
+
+async def mark_reply_wrong(
+    request_id: str, chat_id: int, message_id: int,
+) -> bool:
+    """Show the Answer Is Wrong prompt on the exact final Helper message."""
+    record = await get_request(request_id)
+    if record is None or record.get("closed"):
+        return False
+    if not _record_allowed(record, chat_id, message_id):
+        return False
+    await chat_modes.ensure_loaded()
+    text, rows = reply_wrong_view(record)
+    return await _edit_helper_message(chat_id, message_id, text, rows)
