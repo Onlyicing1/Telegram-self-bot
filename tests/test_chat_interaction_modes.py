@@ -8,10 +8,13 @@ chat-bound idempotent callbacks through the existing registries.
 from __future__ import annotations
 
 import json
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from telethon import utils as tl_utils
+from telethon.tl import types as tl_types
 
 from backend.ai import chat_interaction, chat_modes, content_language
 from backend.ai.engine.result import EngineResult
@@ -99,37 +102,71 @@ class _HelperClient:
         self.sent: list[dict] = []
         self.edits: list[dict] = []
         self.deleted: list[tuple[int, list[int]]] = []
+        self.deleted_peers: list[tuple[object, list[int]]] = []
         self.fail_send = False
         self.fail_edit = False
         self.fail_delete = False
+        self.send_exception: BaseException | None = None
+        self.edit_exception: BaseException | None = None
+        self.delete_exception: BaseException | None = None
         self.events = events if events is not None else []
 
-    async def send_message(self, chat_id, text, buttons=None):
+    @staticmethod
+    def _resolve_peer(peer):
+        """Mimic Telethon: a raw supergroup id fails without an entity cache."""
+        if isinstance(peer, tl_types.InputPeerChannel):
+            marked = tl_utils.get_peer_id(tl_types.PeerChannel(peer.channel_id))
+            return marked, peer
+        if isinstance(peer, tl_types.InputPeerChat):
+            return -peer.chat_id, peer
+        if isinstance(peer, tl_types.InputPeerUser):
+            return peer.user_id, peer
+        if isinstance(peer, int) and not isinstance(peer, bool):
+            real_id, peer_type = tl_utils.resolve_id(peer)
+            if peer_type is tl_types.PeerChannel:
+                raise ValueError(
+                    "Could not find the input entity for "
+                    f"PeerChannel(channel_id={real_id})"
+                )
+            return peer, peer
+        return peer, peer
+
+    async def send_message(self, peer, text, buttons=None):
+        if self.send_exception is not None:
+            raise self.send_exception
         if self.fail_send:
             raise RuntimeError("helper send failed")
+        chat_id, peer = self._resolve_peer(peer)
         self.events.append("helper_send")
         self._next_id += 1
         item = {
-            "id": self._next_id, "chat_id": chat_id, "text": text,
-            "buttons": buttons,
+            "id": self._next_id, "chat_id": chat_id, "peer": peer,
+            "text": text, "buttons": buttons,
         }
         self.sent.append(item)
         return SimpleNamespace(id=item["id"], chat_id=chat_id)
 
-    async def edit_message(self, chat_id, msg_id, text, buttons=None):
+    async def edit_message(self, peer, msg_id, text, buttons=None):
+        if self.edit_exception is not None:
+            raise self.edit_exception
         if self.fail_edit:
             raise RuntimeError("helper edit failed")
+        chat_id, peer = self._resolve_peer(peer)
         self.events.append("helper_edit")
         self.edits.append({
-            "chat_id": chat_id, "message_id": msg_id, "text": text,
-            "buttons": buttons,
+            "chat_id": chat_id, "peer": peer, "message_id": msg_id,
+            "text": text, "buttons": buttons,
         })
 
-    async def delete_messages(self, chat_id, ids):
+    async def delete_messages(self, peer, ids):
+        if self.delete_exception is not None:
+            raise self.delete_exception
         if self.fail_delete:
             raise RuntimeError("helper delete failed")
+        chat_id, peer = self._resolve_peer(peer)
         self.events.append("helper_delete")
         self.deleted.append((chat_id, list(ids)))
+        self.deleted_peers.append((peer, list(ids)))
 
 
 class _SelfClient:
@@ -1148,6 +1185,178 @@ async def test_configured_supabase_unavailable_fails_closed_without_memory_fallb
     chat_modes.reset_for_tests()
     assert (await chat_modes.set_default("replace"))[0] is False
     assert (await chat_modes.set_chat_mode(CHAT, "replace"))[0] is False
+
+
+@pytest.mark.asyncio
+async def test_live_supergroup_replace_uses_bot_zero_hash_peer_end_to_end(
+    monkeypatch, _state,
+):
+    live_chat = -1003519098524
+    helper = _HelperClient(_state.events)
+    client = _SelfClient(_state.events)
+    _install_helper(monkeypatch, helper)
+    event = _Event(chat_id=live_chat, message_id=MSG)
+    handle = await chat_interaction.begin_replace_request(
+        owner_id=OWNER, chat_id=live_chat, message_id=MSG,
+        prompt=PROMPT, display_prompt=PROMPT, show_question=False,
+        event=event, client=client,
+    )
+    assert handle is not None
+    placeholder = helper.sent[0]
+    assert isinstance(placeholder["peer"], tl_types.InputPeerChannel)
+    assert placeholder["peer"].channel_id == 3519098524
+    assert placeholder["peer"].access_hash == 0
+    assert placeholder["chat_id"] == live_chat
+    assert client.deleted == [(live_chat, [MSG])]
+
+    delivery = await handle.deliver_success(
+        user_message=PROMPT, response_text="Live supergroup answer",
+        result=_web_result("Live supergroup answer"), event=event, client=client,
+    )
+    assert delivery.success is True
+    assert len(helper.sent) == 2
+    final = helper.sent[-1]
+    assert final["id"] != placeholder["id"]
+    assert isinstance(final["peer"], tl_types.InputPeerChannel)
+    assert final["peer"].channel_id == 3519098524
+    assert final["peer"].access_hash == 0
+    labels = _button_texts(final["buttons"])
+    assert any("Sources" in label for label in labels)
+    assert any("Continue Search" in label for label in labels)
+    assert any("Answer Is Wrong" in label for label in labels)
+    assert helper.deleted == [(live_chat, [placeholder["id"]])]
+    assert helper.deleted_peers[0][0] == final["peer"]
+
+    callback = _Event(chat_id=live_chat, message_id=final["id"])
+    callback.message_id = final["id"]
+    await ai_chat_mode._ai_reply_continue_action(
+        callback, f"{handle.request_id}:", live_chat,
+    )
+    assert helper.edits[-1]["message_id"] == final["id"]
+    assert "Continue Search" in helper.edits[-1]["text"]
+    assert isinstance(helper.edits[-1]["peer"], tl_types.InputPeerChannel)
+    assert helper.edits[-1]["peer"].access_hash == 0
+    await ai_chat_mode._ai_reply_wrong_action(
+        callback, f"{handle.request_id}:", live_chat,
+    )
+    assert helper.edits[-1]["message_id"] == final["id"]
+    assert "Answer Is Wrong" in helper.edits[-1]["text"]
+
+    edits_before = len(helper.edits)
+    assert await chat_interaction.continue_reply_search(
+        handle.request_id, OTHER_CHAT, final["id"],
+    ) is False
+    assert await chat_interaction.continue_reply_search(
+        handle.request_id, live_chat, placeholder["id"],
+    ) is False
+    assert len(helper.edits) == edits_before
+    record = await chat_interaction.get_request(handle.request_id)
+    assert record["final_message_id"] == final["id"]
+    assert record["original_deleted"] is True
+
+
+@pytest.mark.asyncio
+async def test_helper_failure_logs_safe_request_stage_type_and_trace(
+    monkeypatch, _state, caplog,
+):
+    secret = "SESSION_STRING_SECRET_VALUE_NEVER_LOG"
+    helper = _HelperClient(_state.events)
+    helper.send_exception = ValueError(
+        f"{secret} {PROMPT} could not find the input entity for PeerChannel"
+    )
+    client = _SelfClient(_state.events)
+    _install_helper(monkeypatch, helper)
+    caplog.set_level(logging.WARNING, logger="backend.ai.chat_interaction")
+
+    handle = await chat_interaction.begin_replace_request(
+        owner_id=OWNER, chat_id=CHAT, message_id=MSG,
+        prompt=PROMPT, display_prompt=PROMPT, show_question=False,
+        event=_Event(), client=client,
+    )
+    assert handle is None
+    assert helper.sent == []
+    assert client.deleted == []
+    parsed = json.loads(_state.docs[chat_interaction.DOCUMENT_KEY])
+    record = list(parsed["requests"].values())[0]
+    rid = record["id"]
+    log_text = "\n".join(item.getMessage() for item in caplog.records)
+    assert (
+        f"[AI_INTERACTION] request={rid} stage=placeholder_send "
+        "failed exc=ValueError trace=" in log_text
+    )
+    assert "chat_interaction.py:" in log_text
+    assert "_send_helper_message" in log_text
+    assert "peer_kind=channel_zero_hash" in log_text
+    assert secret not in log_text
+    assert PROMPT.split("\n")[0] not in log_text
+    assert "could not find the input entity" not in log_text
+
+
+@pytest.mark.asyncio
+async def test_final_helper_send_failure_logs_stage_and_keeps_placeholder(
+    monkeypatch, _state, caplog,
+):
+    helper = _HelperClient(_state.events)
+    client = _SelfClient(_state.events)
+    _install_helper(monkeypatch, helper)
+    handle = await chat_interaction.begin_replace_request(
+        owner_id=OWNER, chat_id=CHAT, message_id=MSG,
+        prompt=PROMPT, display_prompt=PROMPT, show_question=False,
+        event=_Event(), client=client,
+    )
+    assert handle is not None
+    placeholder_id = handle.helper_message_id
+    secret = "FINAL_SEND_SECRET_NEVER_LOG"
+    helper.send_exception = ValueError(f"{secret} {PROMPT}")
+    caplog.clear()
+    caplog.set_level(logging.WARNING, logger="backend.ai.chat_interaction")
+
+    delivery = await handle.deliver_success(
+        user_message=PROMPT, response_text="Fallback edit answer",
+        result=_web_result("Fallback edit answer"), event=_Event(), client=client,
+    )
+    assert delivery.success is True
+    log_text = "\n".join(item.getMessage() for item in caplog.records)
+    assert (
+        f"[AI_INTERACTION] request={handle.request_id} stage=final_helper_send "
+        "failed exc=ValueError trace=" in log_text
+    )
+    assert "peer_kind=channel_zero_hash" in log_text
+    assert secret not in log_text
+    assert PROMPT.split("\n")[0] not in log_text
+    assert helper.deleted == []
+    record = await chat_interaction.get_request(handle.request_id)
+    assert record["final_message_id"] == placeholder_id
+
+
+@pytest.mark.asyncio
+async def test_peer_resolution_failure_logs_stage_without_message_content(
+    monkeypatch, _state, caplog,
+):
+    helper = _HelperClient(_state.events)
+    _install_helper(monkeypatch, helper)
+    secret = "PEER_RESOLVE_SECRET_NEVER_LOG"
+    body_marker = "MESSAGE_CONTENT_MARKER_NEVER_LOG"
+
+    def fail_peer(_chat_id):
+        raise ValueError(f"{secret} {body_marker}")
+
+    monkeypatch.setattr(chat_interaction, "_helper_peer", fail_peer)
+    caplog.set_level(logging.WARNING, logger="backend.ai.chat_interaction")
+    sent = await chat_interaction._send_helper_message(
+        CHAT, body_marker, None,
+        request_id="abcdef1234", stage="placeholder_send",
+    )
+    assert sent is None
+    log_text = "\n".join(item.getMessage() for item in caplog.records)
+    assert (
+        "[AI_INTERACTION] request=abcdef1234 stage=helper_peer_resolve "
+        "failed exc=ValueError trace=" in log_text
+    )
+    assert "chat_interaction.py:" in log_text
+    assert "fail_peer" in log_text
+    assert secret not in log_text
+    assert body_marker not in log_text
 
 
 @pytest.mark.asyncio

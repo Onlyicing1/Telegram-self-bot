@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import secrets
 from copy import deepcopy
@@ -29,6 +30,44 @@ from backend.db import client as db_client
 from backend.helper import symbols as sym
 
 logger = logging.getLogger(__name__)
+
+_MAX_TRACE_FRAMES = 12
+
+
+def _sanitized_traceback(exc: BaseException) -> str:
+    """Frames and exception types only: never messages, locals or secrets."""
+    chain: list[str] = []
+    frames: list[str] = []
+    current: BaseException | None = exc
+    while current is not None and len(chain) < 4:
+        chain.append(type(current).__name__)
+        tb = current.__traceback__
+        while tb is not None and len(frames) < _MAX_TRACE_FRAMES:
+            code = tb.tb_frame.f_code
+            filename = os.path.basename(str(code.co_filename or "?"))
+            frames.append(f"{filename}:{tb.tb_lineno}:{code.co_name}")
+            tb = tb.tb_next
+        next_exc = current.__cause__ if current.__cause__ is not None else current.__context__
+        if next_exc is current:
+            break
+        current = next_exc
+    trace = " <- ".join(frames) or "no_frames"
+    return f"{','.join(chain)}@{trace}"
+
+
+def _log_stage_failure(
+    request_id: str, stage: str, exc: BaseException, **fields: Any,
+) -> None:
+    extra = " ".join(
+        f"{key}={value}" for key, value in fields.items()
+        if value not in (None, "")
+    )
+    logger.warning(
+        "[AI_INTERACTION] request=%s stage=%s failed exc=%s trace=%s%s",
+        request_id or "-", stage, type(exc).__name__,
+        _sanitized_traceback(exc), (" " + extra) if extra else "",
+    )
+
 
 DOCUMENT_KEY = "ai_chat_interaction_requests:v1"
 SCHEMA_VERSION = 1
@@ -317,7 +356,7 @@ async def _load_locked() -> None:
     try:
         raw, readable = await db_client.settings_document_state(DOCUMENT_KEY)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[AI_INTERACTION] registry read failed: %s", type(exc).__name__)
+        _log_stage_failure("-", "registry_load", exc)
         raw, readable = None, False
     _cache = _parse(raw) if readable else _empty_cache()
     _readable = bool(readable)
@@ -511,6 +550,30 @@ async def _rpc(coro, label: str, timeout: float = HELPER_RPC_TIMEOUT_S) -> Any:
     return await rpc_await(coro, timeout=timeout, label=label)
 
 
+def _helper_peer(chat_id: int) -> tuple[Any, str]:
+    """Peer a Helper Bot can address from a marked Telegram chat id.
+
+    A bot's StringSession persists no entities, so passing a supergroup's
+    ``-100...`` id to Telethon calls ``get_input_entity`` and raises
+    ``ValueError`` for PeerChannel. Telegram's peer contract lets bots use
+    a zero access hash for a channel/supergroup, so pass an explicit input
+    peer instead of letting Telethon guess.
+    """
+    from telethon import utils as tl_utils
+    from telethon.tl import types as tl_types
+
+    raw = int(chat_id)
+    if not raw:
+        return raw, "plain"
+    real_id, peer_type = tl_utils.resolve_id(raw)
+    if peer_type is tl_types.PeerChannel:
+        return (
+            tl_types.InputPeerChannel(channel_id=real_id, access_hash=0),
+            "channel_zero_hash",
+        )
+    return raw, "plain"
+
+
 def _built_buttons(raw_rows: list) -> list | None:
     if not raw_rows:
         return None
@@ -527,36 +590,57 @@ def _styled_body(body: str, raw_rows: list | None = None) -> tuple[str, list | N
 
 async def _send_helper_message(
     chat_id: int, text: str, raw_rows: list | None = None,
+    *, request_id: str = "", stage: str = "helper_send",
 ) -> Any | None:
     helper = _helper_client()
     if helper is None:
+        logger.warning(
+            "[AI_INTERACTION] request=%s stage=%s failed exc=HelperUnavailable",
+            request_id or "-", stage,
+        )
+        return None
+    try:
+        peer, peer_kind = _helper_peer(chat_id)
+    except Exception as exc:  # noqa: BLE001 — peer resolution is a handoff stage
+        _log_stage_failure(request_id, "helper_peer_resolve", exc, chat_id=chat_id)
         return None
     try:
         sent = await _rpc(
-            helper.send_message(chat_id, text, buttons=_built_buttons(raw_rows or [])),
+            helper.send_message(peer, text, buttons=_built_buttons(raw_rows or [])),
             label="ai_interaction.helper_send",
         )
         if _safe_int(getattr(sent, "id", 0)) <= 0:
-            logger.warning("[AI_INTERACTION] helper send returned no message id")
+            logger.warning(
+                "[AI_INTERACTION] request=%s stage=%s failed exc=NoMessageId",
+                request_id or "-", stage,
+            )
             return None
         return sent
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 — helper transport failure is reported
-        logger.warning("[AI_INTERACTION] helper send failed: %s", type(exc).__name__)
+        _log_stage_failure(
+            request_id, stage, exc, chat_id=chat_id, peer_kind=peer_kind,
+        )
         return None
 
 
 async def _edit_helper_message(
     chat_id: int, message_id: int, text: str, raw_rows: list | None = None,
+    *, request_id: str = "", stage: str = "helper_edit",
 ) -> bool:
     helper = _helper_client()
     if helper is None or not chat_id or not message_id:
         return False
     try:
+        peer, peer_kind = _helper_peer(chat_id)
+    except Exception as exc:  # noqa: BLE001
+        _log_stage_failure(request_id, "helper_peer_resolve", exc, chat_id=chat_id)
+        return False
+    try:
         await _rpc(
             helper.edit_message(
-                chat_id, message_id, text, buttons=_built_buttons(raw_rows or []),
+                peer, message_id, text, buttons=_built_buttons(raw_rows or []),
             ),
             label="ai_interaction.helper_edit",
         )
@@ -566,14 +650,17 @@ async def _edit_helper_message(
     except Exception as exc:  # noqa: BLE001
         if "not modified" in str(exc).lower():
             return True
-        logger.warning(
-            "[AI_INTERACTION] helper edit failed chat=%s msg=%s: %s",
-            chat_id, message_id, type(exc).__name__,
+        _log_stage_failure(
+            request_id, stage, exc, chat_id=chat_id, msg_id=message_id,
+            peer_kind=peer_kind,
         )
         return False
 
 
-async def _delete_helper_messages(chat_id: int, message_ids: list[int]) -> bool:
+async def _delete_helper_messages(
+    chat_id: int, message_ids: list[int],
+    *, request_id: str = "", stage: str = "helper_delete",
+) -> bool:
     helper = _helper_client()
     if helper is None:
         return False
@@ -581,20 +668,29 @@ async def _delete_helper_messages(chat_id: int, message_ids: list[int]) -> bool:
     if not ids:
         return True
     try:
+        peer, peer_kind = _helper_peer(chat_id)
+    except Exception as exc:  # noqa: BLE001
+        _log_stage_failure(request_id, "helper_peer_resolve", exc, chat_id=chat_id)
+        return False
+    try:
         await _rpc(
-            helper.delete_messages(chat_id, ids),
+            helper.delete_messages(peer, ids),
             label="ai_interaction.helper_delete",
         )
         return True
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[AI_INTERACTION] helper delete failed: %s", type(exc).__name__)
+        _log_stage_failure(
+            request_id, stage, exc, chat_id=chat_id, count=len(ids),
+            peer_kind=peer_kind,
+        )
         return False
 
 
 async def _delete_original(
     client: Any, event: Any, chat_id: int, message_id: int,
+    *, request_id: str = "",
 ) -> bool:
     if not chat_id or not message_id:
         return False
@@ -609,9 +705,9 @@ async def _delete_original(
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "[AI_INTERACTION] original delete failed chat=%s msg=%s: %s",
-                chat_id, message_id, type(exc).__name__,
+            _log_stage_failure(
+                request_id, "original_delete", exc,
+                chat_id=chat_id, msg_id=message_id,
             )
     if event is not None and hasattr(event, "delete"):
         try:
@@ -619,13 +715,17 @@ async def _delete_original(
             return True
         except asyncio.CancelledError:
             raise
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            _log_stage_failure(
+                request_id, "original_delete_event", exc,
+                chat_id=chat_id, msg_id=message_id,
+            )
     return False
 
 
 async def _send_self_fallback(
     event: Any, client: Any, chat_id: int, text: str,
+    *, request_id: str = "",
 ) -> int:
     target = client if client is not None else getattr(event, "client", None)
     if target is not None and hasattr(target, "send_message"):
@@ -638,8 +738,8 @@ async def _send_self_fallback(
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "[AI_INTERACTION] self fallback send failed: %s", type(exc).__name__
+            _log_stage_failure(
+                request_id, "self_fallback_send", exc, chat_id=chat_id,
             )
     return 0
 
@@ -888,7 +988,7 @@ async def _attach_helper_session(
             extra=request_id, owner_id=owner_id,
         )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[AI_INTERACTION] session attach failed: %s", type(exc).__name__)
+        _log_stage_failure(request_id, "session_attach", exc, chat_id=chat_id, msg_id=message_id)
 
 
 async def _detach_helper_session(chat_id: int, message_id: int) -> None:
@@ -923,6 +1023,7 @@ class ReplaceRequestHandle:
         text = placeholder_text(self.prompt, status or "Working...")
         await _edit_helper_message(
             self.helper_chat_id, self.helper_message_id, text, None,
+            request_id=self.request_id, stage="status_edit",
         )
 
     async def _deliver_texts(
@@ -955,7 +1056,10 @@ class ReplaceRequestHandle:
         old_chat, old_id = self.helper_chat_id, self.helper_message_id
         if final_status == "completed":
             # The final answer is a NEW Helper message with its controls.
-            sent = await _send_helper_message(self.chat_id, first_text, rows)
+            sent = await _send_helper_message(
+                self.chat_id, first_text, rows,
+                request_id=self.request_id, stage="final_helper_send",
+            )
             sent_id = _safe_int(getattr(sent, "id", 0)) if sent is not None else 0
             sent_chat = (
                 (_safe_int(getattr(sent, "chat_id", 0)) or self.chat_id)
@@ -979,22 +1083,30 @@ class ReplaceRequestHandle:
                     final_message_id=sent_id,
                 )
                 if persisted and old_id and old_id != sent_id:
-                    deleted = await _delete_helper_messages(old_chat, [old_id])
+                    deleted = await _delete_helper_messages(
+                        old_chat, [old_id],
+                        request_id=self.request_id, stage="placeholder_delete",
+                    )
                     if deleted:
                         await _detach_helper_session(old_chat, old_id)
                     else:
                         logger.warning(
-                            "[AI_INTERACTION] placeholder delete failed request=%s msg=%s",
+                            "[AI_INTERACTION] request=%s stage=placeholder_delete "
+                            "failed exc=DeleteRefused msg=%s",
                             self.request_id, old_id,
                         )
                 elif not persisted:
                     logger.warning(
-                        "[AI_INTERACTION] final message id persist failed; placeholder kept request=%s",
-                        self.request_id,
+                        "[AI_INTERACTION] request=%s stage=final_id_persist "
+                        "failed exc=WriteRefused; placeholder kept msg=%s",
+                        self.request_id, old_id,
                     )
             elif old_id:
                 # Fallback: edit the placeholder if a new Helper send is unavailable.
-                edited = await _edit_helper_message(old_chat, old_id, first_text, rows)
+                edited = await _edit_helper_message(
+                    old_chat, old_id, first_text, rows,
+                    request_id=self.request_id, stage="final_helper_edit",
+                )
                 if edited:
                     self.helper_chat_id = old_chat
                     self.helper_message_id = old_id
@@ -1009,13 +1121,19 @@ class ReplaceRequestHandle:
             await _attach_helper_session(
                 old_chat, old_id, self.request_id, self.owner_id,
             )
-            edited = await _edit_helper_message(old_chat, old_id, first_text, rows)
+            edited = await _edit_helper_message(
+                old_chat, old_id, first_text, rows,
+                request_id=self.request_id, stage="failure_helper_edit",
+            )
             if edited:
                 self.final_message_id = old_id
                 delivered = 1
                 ids.append(old_id)
             else:
-                sent = await _send_helper_message(self.chat_id, first_text, rows)
+                sent = await _send_helper_message(
+                    self.chat_id, first_text, rows,
+                    request_id=self.request_id, stage="failure_helper_send",
+                )
                 sent_id = _safe_int(getattr(sent, "id", 0)) if sent is not None else 0
                 sent_chat = (
                     (_safe_int(getattr(sent, "chat_id", 0)) or self.chat_id)
@@ -1037,6 +1155,7 @@ class ReplaceRequestHandle:
             # still exists) the Helper placeholder.
             fallback_id = await _send_self_fallback(
                 event, client, self.chat_id, first_text,
+                request_id=self.request_id,
             )
             if fallback_id > 0:
                 ids.append(fallback_id)
@@ -1054,7 +1173,10 @@ class ReplaceRequestHandle:
                 message_ids=tuple(ids),
             )
         for chunk in chunks[1:]:
-            sent = await _send_helper_message(self.chat_id, chunk, None)
+            sent = await _send_helper_message(
+                self.chat_id, chunk, None,
+                request_id=self.request_id, stage="extra_helper_send",
+            )
             if sent is not None:
                 msg_id = _safe_int(getattr(sent, "id", 0))
                 msg_chat = _safe_int(getattr(sent, "chat_id", 0)) or self.chat_id
@@ -1063,7 +1185,9 @@ class ReplaceRequestHandle:
                     self.helper_message_ids.append(msg_id)
                     delivered += 1
                     continue
-            fallback_id = await _send_self_fallback(event, client, self.chat_id, chunk)
+            fallback_id = await _send_self_fallback(
+                event, client, self.chat_id, chunk, request_id=self.request_id,
+            )
             if fallback_id > 0:
                 ids.append(fallback_id)
                 delivered += 1
@@ -1129,7 +1253,10 @@ class ReplaceRequestHandle:
         ids = list(record.get("helper_message_ids") or [])
         if not ids:
             ids = [self.helper_message_id] if self.helper_message_id else []
-        deleted = await _delete_helper_messages(self.helper_chat_id, ids)
+        deleted = await _delete_helper_messages(
+            self.helper_chat_id, ids,
+            request_id=self.request_id, stage="dismiss_delete",
+        )
         if not deleted:
             return False
         for msg_id in ids:
@@ -1142,7 +1269,10 @@ class ReplaceRequestHandle:
             [self.helper_message_id] if self.helper_message_id else []
         )
         if ids:
-            await _delete_helper_messages(self.helper_chat_id, ids)
+            await _delete_helper_messages(
+                self.helper_chat_id, ids,
+                request_id=self.request_id, stage="silent_delete",
+            )
             for msg_id in ids:
                 await _detach_helper_session(self.helper_chat_id, msg_id)
         await update_request(
@@ -1177,11 +1307,15 @@ async def begin_replace_request(
         show_question=show_question,
     )
     if record is None:
-        logger.warning("[AI_INTERACTION] replace fallback: %s", error)
+        logger.warning(
+            "[AI_INTERACTION] request=- stage=replace_register "
+            "failed exc=RegistrationRefused reason=%s", error,
+        )
         return None
     handle = ReplaceRequestHandle(record)
     sent = await _send_helper_message(
         handle.chat_id, placeholder_text(prompt, "Working..."), None,
+        request_id=record["id"], stage="placeholder_send",
     )
     if sent is None:
         await update_request(record["id"], status="failed")
@@ -1199,11 +1333,20 @@ async def begin_replace_request(
     )
     if not persisted:
         # Never delete the original when the helper handoff is not recorded.
-        await _delete_helper_messages(handle.helper_chat_id, handle.helper_message_ids)
+        logger.warning(
+            "[AI_INTERACTION] request=%s stage=handoff_persist "
+            "failed exc=WriteRefused; original kept",
+            record["id"],
+        )
+        await _delete_helper_messages(
+            handle.helper_chat_id, handle.helper_message_ids,
+            request_id=record["id"], stage="handoff_cleanup",
+        )
         await update_request(record["id"], status="failed")
         return None
     handle.original_deleted = await _delete_original(
         client, event, handle.chat_id, handle.message_id,
+        request_id=handle.request_id,
     )
     await update_request(
         record["id"],
@@ -1256,7 +1399,10 @@ async def send_hybrid_companion(
     )
     updated = await get_request(record["id"]) or record
     rows = reply_answer_rows(updated)
-    sent = await _send_helper_message(chat_id, body, rows)
+    sent = await _send_helper_message(
+        chat_id, body, rows,
+        request_id=record["id"], stage="hybrid_companion_send",
+    )
     if sent is None:
         await update_request(record["id"], status="failed")
         return None
@@ -1297,7 +1443,10 @@ async def edit_reply_view(
     else:
         text = reply_answer_text(record)
         rows = reply_answer_rows(record)
-    return await _edit_helper_message(chat_id, message_id, text, rows)
+    return await _edit_helper_message(
+        chat_id, message_id, text, rows,
+        request_id=request_id, stage="callback_view_edit",
+    )
 
 
 async def set_reply_mode(
@@ -1319,7 +1468,10 @@ async def set_reply_mode(
         else f"{sym.STATE_FAILED} {detail}"
     )
     text, rows = reply_mode_view(record, notice=notice)
-    await _edit_helper_message(chat_id, message_id, text, rows)
+    await _edit_helper_message(
+        chat_id, message_id, text, rows,
+        request_id=request_id, stage="callback_mode_edit",
+    )
     return ok, detail, text, rows
 
 
@@ -1339,6 +1491,7 @@ async def close_reply_request(
         ids = [message_id]
     deleted = await _delete_helper_messages(
         _safe_int(record.get("helper_chat_id")) or chat_id, ids,
+        request_id=request_id, stage="callback_dismiss_delete",
     )
     if not deleted:
         return False, "Could not dismiss the Helper message."
@@ -1361,7 +1514,10 @@ async def continue_reply_search(
         return False
     await chat_modes.ensure_loaded()
     text, rows = reply_continue_view(record)
-    return await _edit_helper_message(chat_id, message_id, text, rows)
+    return await _edit_helper_message(
+        chat_id, message_id, text, rows,
+        request_id=request_id, stage="callback_continue_edit",
+    )
 
 
 async def mark_reply_wrong(
@@ -1375,4 +1531,7 @@ async def mark_reply_wrong(
         return False
     await chat_modes.ensure_loaded()
     text, rows = reply_wrong_view(record)
-    return await _edit_helper_message(chat_id, message_id, text, rows)
+    return await _edit_helper_message(
+        chat_id, message_id, text, rows,
+        request_id=request_id, stage="callback_wrong_edit",
+    )

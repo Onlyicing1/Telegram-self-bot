@@ -1,3 +1,127 @@
+# Implementation Report — Live Helper Replace Failure Fix (2026-12-24)
+
+**Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)
+
+**Baseline:** `origin/main` `2cefe45b8b6ebcd38f26e8aa266120f5618ac8d6`
+
+**Status:** root cause fixed locally, tested, and documented. No database
+schema, Supabase write, RLS, migration history, production data, secret,
+Render change, deployment, or manual restart was made. Live Telegram
+verification was not performed.
+
+## 1. Live failure and exact root cause
+
+Live Render evidence:
+
+- `AI_CHAT_MODE chat=-1003519098524 override=replace`
+- `[AI_INTERACTION] helper send failed: ValueError`
+- `AI_RESPONSE_SEND_START/END` then delivered through Self-Bot; neither the
+  original prompt deletion nor a new Helper final message with buttons occurred.
+
+Trace of the current code:
+
+- `_execute_ai` resolved the chat snapshot as `replace` and called
+  `chat_interaction.begin_replace_request` before starting the AI request.
+- `begin_replace_request` registered the prompt record, then called
+  `_send_helper_message(chat_id=-1003519098524, ...)` for the Helper placeholder.
+- `_send_helper_message` passed the raw marked supergroup id to
+  `helper.send_message(chat_id, ...)`. The Helper Bot is a bot account using a
+  Telethon `StringSession`, which persists no entities. Telethon's
+  `get_input_entity` therefore tried `channels.GetChannels` for a PeerChannel
+  without a local access hash, got no usable channel, and raised
+  `ValueError` (`Could not find the input entity for PeerChannel`).
+- `_send_helper_message` caught that `ValueError`, logged only its type, and
+  returned `None`; `begin_replace_request` marked the record failed and
+  returned `None`. `_execute_ai` then fell back to Edit mode, so the AI
+  request still succeeded and Self-Bot edited the original prompt in place.
+- The failure was in Helper peer resolution during placeholder send, not in
+  Supabase or another connection. The same raw-id peer problem also affected
+  Helper `edit_message` and `delete_messages` for supergroups.
+
+## 2. Fix
+
+- `backend/ai/chat_interaction.py::_helper_peer` converts marked channel /
+  supergroup ids (`-100...`) to an explicit `InputPeerChannel(channel_id,
+  access_hash=0)` and passes that peer to every Helper `send_message`,
+  `edit_message`, and `delete_messages` call. Telegram's peer contract uses
+  the zero access hash for bots without a locally cached access hash; access
+  hashes from the Self-Bot session are account-bound and are not reused for
+  the Helper Bot. Basic groups and private-chat user ids keep their existing
+  Telethon resolution path.
+- Added `_sanitized_traceback` and `_log_stage_failure`: failure logs now carry
+  the request id, handoff stage, exception type, exception-type chain, and a
+  bounded frame-only traceback (`file.py:line:function`). They never log
+  exception messages, credentials, session strings, or message contents.
+  Stages cover registry load, registration, peer resolution, placeholder
+  send, handoff persist/cleanup, original delete, final Helper send/edit,
+  final-id persist, placeholder delete, status edits, extra chunks, fallback
+  send/edit, session attach, hybrid companion, and callback view edits/dismiss.
+- Replace ordering, ownership and fallback safety are unchanged: register →
+  send Helper placeholder → persist handoff → delete original prompt only
+  after a successful handoff; on success the final answer is a NEW Helper
+  message with `Sources`, `Continue Search`, and `Answer Is Wrong` bound to
+  that exact `final_message_id`; the placeholder is deleted only after the
+  final send and final-id persistence. Helper failure keeps the original and
+  preserves the Edit/self fallback.
+- Settings persistence was not changed: interaction mode still uses
+  `ai_chat_interaction_mode:v1` and content language uses
+  `ai_content_language:v1` through the existing `bot_settings` document
+  helpers. No schema, RLS, migration history, or production data was touched.
+
+## 3. Files changed
+
+- `backend/ai/chat_interaction.py` (peer resolution for Helper RPCs; safe
+  request/stage/trace logging across handoff stages)
+- `tests/test_chat_interaction_modes.py` (Telethon-like fake peer failure;
+  4 new regression tests)
+- `IMPLEMENTATION_REPORT.md` (this section)
+
+## 4. Tests and exact results
+
+- Telethon check: `TelegramClient(StringSession(), ...).get_input_entity(
+  InputPeerChannel(3519098524, access_hash=0))` returns the input peer without
+  a network call; the raw marked id fails without an entity cache.
+- Focused suites `tests/test_chat_interaction_modes.py` and
+  `tests/test_language_contract.py`: **70 passed** (exit 0). Includes the new
+  regression tests:
+  - live supergroup `-1003519098524` Replace end to end through a fake that
+    raises Telethon's `ValueError` for raw channel ids; placeholder and final
+    Helper sends, edits and deletes all use `InputPeerChannel(3519098524, 0)`;
+    original prompt deleted; final Helper message differs from the placeholder
+    and carries Sources / Continue Search / Answer Is Wrong; exact chat and
+    message callback validation still rejects wrong chat and the old
+    placeholder id.
+  - helper failure log contains request id, `stage=placeholder_send`,
+    `exc=ValueError`, `peer_kind=channel_zero_hash`, and sanitized frames, and
+    contains neither the injected secret nor the prompt text/exception text.
+  - final Helper send failure logs `stage=final_helper_send` with the same
+    request id and keeps the placeholder and registry prompt.
+  - peer-resolution failure logs `stage=helper_peer_resolve` without logging
+    the exception message or message body.
+- Settings persistence verified separately by the existing focused tests in
+  the same suites (chat mode document reload/override/inherit/fail-closed,
+  content language reload/settings action/write failure, startup restore, and
+  configured-Supabase fail-closed). **No Supabase schema/RLS/migration/data
+  change was made.**
+
+## 5. Remaining live checks (not performed here)
+
+- Deploy and send a real AI request in chat `-1003519098524` with Replace
+  enabled. Verify the Helper Bot can resolve/send in that supergroup with its
+  zero-hash peer: the Helper Bot must be a member with send permission (and
+  the owner's account must have delete permission for the original prompt).
+  If membership or permission is missing, the new log will show the actual
+  Telegram RPC exception type/trace and the safe Edit fallback remains.
+- Confirm the live Helper message shows `Sources`, `Continue Search`, and
+  `Answer Is Wrong` on that exact message, that the original prompt is deleted
+  only after the Helper placeholder exists, and that callbacks still reject
+  wrong chat/message/owner.
+- Confirm the saved interaction mode and content language survive a real
+  restart and that automatic summary language remains as stored.
+- No deployment or live Telegram/Supabase check was run from this workspace.
+
+---
+
 # Implementation Report — Per-Chat AI Interaction Modes (2026-12-20)
 
 **Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)
