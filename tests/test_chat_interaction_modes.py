@@ -114,13 +114,16 @@ class _HelperClient:
         self._next_id = 5000
         self.sent: list[dict] = []
         self.edits: list[dict] = []
+        self.inline_edits: list[dict] = []
         self.deleted: list[tuple[int, list[int]]] = []
         self.deleted_peers: list[tuple[object, list[int]]] = []
         self.fail_send = False
         self.fail_edit = False
+        self.fail_inline_edit = False
         self.fail_delete = False
         self.send_exception: BaseException | None = None
         self.edit_exception: BaseException | None = None
+        self.inline_edit_exception: BaseException | None = None
         self.delete_exception: BaseException | None = None
         self.events = events if events is not None else []
 
@@ -159,7 +162,23 @@ class _HelperClient:
         self.sent.append(item)
         return SimpleNamespace(id=item["id"], chat_id=chat_id)
 
-    async def edit_message(self, peer, msg_id, text, buttons=None):
+    async def edit_message(self, peer, msg_id=None, text=None, buttons=None):
+        if isinstance(
+            peer,
+            (tl_types.InputBotInlineMessageID, tl_types.InputBotInlineMessageID64),
+        ):
+            if self.inline_edit_exception is not None:
+                raise self.inline_edit_exception
+            if self.fail_inline_edit:
+                raise RuntimeError("helper inline edit failed")
+            body = text if text is not None else msg_id
+            self.events.append("helper_inline_edit")
+            self.inline_edits.append({
+                "inline_id": peer,
+                "message_id": inline_engine.inline_message_message_id(peer),
+                "text": body, "buttons": buttons,
+            })
+            return True
         if self.edit_exception is not None:
             raise self.edit_exception
         if self.fail_edit:
@@ -212,9 +231,11 @@ class _SelfClient:
 
 
 class _Event:
-    def __init__(self, chat_id=CHAT, message_id=MSG, events=None):
+    def __init__(self, chat_id=CHAT, message_id=MSG, events=None, inline_id=None):
         self.chat_id = chat_id
         self.message = SimpleNamespace(id=message_id)
+        if inline_id is not None:
+            self.query = SimpleNamespace(msg_id=inline_id)
         self.chat = SimpleNamespace(title="Test Chat", username="")
         self.edits: list = []
         self.edit_calls: list[dict] = []
@@ -256,7 +277,13 @@ class _Engine:
         return self._result
 
 
-def _install_inline_trigger(monkeypatch):
+def _inline_id_for(msg_id: int, *, dc_id: int = 2, owner: int = CHAT, access_hash: int = 987654321):
+    return tl_types.InputBotInlineMessageID64(
+        dc_id=dc_id, owner_id=owner, id=msg_id, access_hash=access_hash,
+    )
+
+
+def _install_inline_trigger(monkeypatch, *, deliver=True, inline_id_factory=None):
     async def fake_trigger(self_client, chat_id, query):
         panel_id, _sep, extra = str(query).partition(":")
         if panel_id != "ai_replace":
@@ -275,6 +302,17 @@ def _install_inline_trigger(monkeypatch):
         }
         self_client.inline_sent.append(entry)
         self_client.events.append("inline_panel_send")
+        if deliver:
+            inline_obj = (
+                inline_id_factory(msg_id) if inline_id_factory is not None
+                else _inline_id_for(msg_id)
+            )
+            if inline_obj is not None:
+                inline_engine.handle_bot_inline_send(
+                    tl_types.UpdateBotInlineSend(
+                        user_id=OWNER, query=query, id="0", msg_id=inline_obj,
+                    )
+                )
         return True, chat_id, msg_id, ""
 
     monkeypatch.setattr(inline_engine, "trigger", fake_trigger)
@@ -291,6 +329,7 @@ def _state(monkeypatch):
     chat_interaction.reset_for_tests()
     content_language.reset_for_tests()
     chat_interaction._last_self_client = None
+    monkeypatch.setattr(chat_interaction, "INLINE_ID_WAIT_S", 0.1)
     lifecycle_mod.get_lifecycle().sessions.clear_all()
     panels_mod.get_lifecycle().sessions.clear_all()
     ai_chat_mode.register(None, OWNER)
@@ -595,11 +634,14 @@ async def test_replace_success_uses_inline_panel_and_native_buttons(monkeypatch,
     assert panel_id != MSG
     assert delivery.message_ids == (panel_id,)
     assert handle.helper_message_id == panel_id
-    final = client.edits[-1]
-    assert final["chat_id"] == CHAT
+    assert client.edits == [], "the self client must not edit the inline message"
+    assert client.sent == [], "Replace must not send a separate final message"
+    final = helper.inline_edits[-1]
     assert final["message_id"] == panel_id
+    assert final["inline_id"].id == panel_id
     assert "Final" in final["text"] and "answer" in final["text"]
     assert final["buttons"] is None, "text edit preserves the inline keyboard"
+    assert all(edit["message_id"] == panel_id for edit in helper.inline_edits)
     assert client.deleted == [(CHAT, [MSG])]
     labels = _button_texts(panel["buttons"])
     assert any("Sources" in label for label in labels)
@@ -621,14 +663,16 @@ async def test_replace_success_uses_inline_panel_and_native_buttons(monkeypatch,
     assert record["helper_chat_id"] == CHAT
     assert record["helper_message_ids"] == [panel_id]
     assert record["final_message_id"] == panel_id
-    assert all(edit["message_id"] != MSG for edit in client.edits)
+    assert record["inline_message_id"]
+    inline_obj = inline_engine.unpack_inline_message_id(record["inline_message_id"])
+    assert inline_engine.inline_message_message_id(inline_obj) == panel_id
     session = lifecycle_mod.get_lifecycle().sessions.get(CHAT, panel_id)
     assert session is not None
 
 
 @pytest.mark.asyncio
-async def test_replace_final_edit_failure_uses_self_fallback_and_keeps_prompt(
-    monkeypatch, _state,
+async def test_replace_final_edit_failure_keeps_answer_without_new_message(
+    monkeypatch, _state, caplog,
 ):
     helper = _HelperClient(_state.events)
     client = _SelfClient(_state.events)
@@ -640,24 +684,27 @@ async def test_replace_final_edit_failure_uses_self_fallback_and_keeps_prompt(
     )
     panel_id = handle.helper_message_id
 
-    async def fail_edit(*_args, **_kwargs):
-        raise RuntimeError("self edit failed")
-
-    monkeypatch.setattr(client, "edit_message", fail_edit)
+    helper.fail_inline_edit = True
+    caplog.clear()
+    caplog.set_level(logging.WARNING, logger="backend.ai.chat_interaction")
     delivery = await handle.deliver_success(
         user_message=PROMPT, response_text="Must not be lost",
         result=_web_result("Must not be lost"), event=_Event(), client=client,
     )
-    assert delivery.success is True
-    assert len(client.sent) == 1
-    assert "Must not be lost" in client.sent[0]["text"]
-    assert client.sent[0]["chat_id"] == CHAT
-    assert delivery.message_ids == (client.sent[0]["id"],)
+    assert delivery.success is False
+    assert client.sent == [], "no separate final message on edit failure"
+    assert helper.sent == []
+    assert helper.edits == []
+    assert client.edits == []
     record = await chat_interaction.get_request(handle.request_id)
     assert record["prompt"] == PROMPT
     assert record["status"] == "failed"
     assert record["helper_message_ids"] == [panel_id]
-    assert helper.sent == []
+    assert "Must not be lost" in record["response_text"]
+    assert "".join(record["rendered_chunks"]) == record["rendered_chunks"][0]
+    assert "Must not be lost" in record["rendered_chunks"][0]
+    log_text = "\n".join(item.getMessage() for item in caplog.records)
+    assert f"request={handle.request_id} stage=final_panel_edit failed" in log_text
 
 
 @pytest.mark.asyncio
@@ -678,7 +725,8 @@ async def test_replace_begin_via_execute_ai_happy_path(monkeypatch, _state):
     assert "Working" in panel["text"] or "┘─" in panel["text"]
     panel_id = panel["id"]
     assert panel_id != MSG
-    final = client.edits[-1]
+    assert client.edits == []
+    final = helper.inline_edits[-1]
     assert final["message_id"] == panel_id
     assert "Hello from replacement" in final["text"]
     labels = _button_texts(panel["buttons"])
@@ -709,8 +757,10 @@ async def test_replace_failure_path_edits_inline_panel_not_original(monkeypatch,
     assert client.deleted == [(CHAT, [MSG])]
     assert event.edits == []
     assert client.inline_sent
-    assert client.edits and client.edits[-1]["message_id"] == client.inline_sent[0]["id"]
-    assert "provider exploded" in client.edits[-1]["text"]
+    assert helper.inline_edits
+    assert helper.inline_edits[-1]["message_id"] == client.inline_sent[0]["id"]
+    assert "provider exploded" in helper.inline_edits[-1]["text"]
+    assert client.edits == []
 
 
 # ── hybrid and edit behavior ────────────────────────────────────────────────
@@ -816,8 +866,10 @@ async def test_snapshot_mode_is_used_even_if_changed_during_request(
     assert client.deleted == [(CHAT, [MSG])]
     assert event.replies == []
     assert len(client.inline_sent) == 1
-    assert client.edits and client.edits[-1]["message_id"] == client.inline_sent[0]["id"]
-    assert "Snapshot answer" in client.edits[-1]["text"]
+    assert helper.inline_edits
+    assert helper.inline_edits[-1]["message_id"] == client.inline_sent[0]["id"]
+    assert "Snapshot answer" in helper.inline_edits[-1]["text"]
+    assert client.edits == []
     assert helper.sent == []
     assert (await chat_modes.resolve_mode(CHAT))["mode"] == "hybrid"
 
@@ -962,12 +1014,13 @@ async def test_sources_survive_reload_and_keep_real_urls(monkeypatch, _state):
         "https://example.org/b",
         "https://fetched.example/final",
     ]
-    # Reloaded inline Replace record edits through the self client (its owner).
+    # Reloaded inline Replace record edits through the Helper Bot's inline id.
     assert await chat_interaction.edit_reply_view(
         rid, CHAT, handle.helper_message_id, "answer",
     ) is True
-    assert client.edits[-1]["message_id"] == handle.helper_message_id
+    assert helper.inline_edits[-1]["message_id"] == handle.helper_message_id
     assert helper.edits == []
+    assert client.edits == []
 
 
 @pytest.mark.asyncio
@@ -1318,9 +1371,10 @@ async def test_live_supergroup_replace_uses_inline_panel_end_to_end(
     )
     assert (
         f"[AI_INTERACTION] request={handle.request_id} stage=helper_handoff ok "
-        f"chat={live_chat} helper_msg={placeholder_id} user_msg={MSG}"
+        f"chat={live_chat} helper_msg={placeholder_id}"
         in log_text
     )
+    assert f"user_msg={MSG}" in log_text
     session = lifecycle_mod.get_lifecycle().sessions.get(live_chat, placeholder_id)
     assert session is not None
     assert lifecycle_mod.get_lifecycle().sessions.get(live_chat, MSG) is None
@@ -1331,15 +1385,18 @@ async def test_live_supergroup_replace_uses_inline_panel_end_to_end(
     )
     assert delivery.success is True
     assert len(client.inline_sent) == 1
-    final = client.edits[-1]
-    assert final["chat_id"] == live_chat
+    final = helper.inline_edits[-1]
     assert final["message_id"] == placeholder_id
+    assert final["inline_id"].id == placeholder_id
+    assert "Live supergroup answer" in final["text"]
+    assert client.edits == []
+    assert client.sent == []
     labels = _button_texts(panel["buttons"])
     assert any("Sources" in label for label in labels)
     assert any("Continue Search" in label for label in labels)
     assert any("Answer Is Wrong" in label for label in labels)
     assert helper.deleted == []
-    assert all(edit["message_id"] != MSG for edit in client.edits)
+    assert all(edit["message_id"] == placeholder_id for edit in helper.inline_edits)
 
     callback = _Event(chat_id=live_chat, message_id=placeholder_id)
     callback.message_id = placeholder_id
@@ -1404,7 +1461,7 @@ async def test_inline_failure_logs_safe_request_stage_type_and_trace(
 
 
 @pytest.mark.asyncio
-async def test_final_panel_edit_failure_logs_stage_and_uses_self_fallback(
+async def test_final_panel_edit_failure_logs_stage_type_and_trace(
     monkeypatch, _state, caplog,
 ):
     helper = _HelperClient(_state.events)
@@ -1419,10 +1476,7 @@ async def test_final_panel_edit_failure_logs_stage_and_uses_self_fallback(
     placeholder_id = handle.helper_message_id
     secret = "FINAL_EDIT_SECRET_NEVER_LOG"
 
-    async def fail_edit(*_args, **_kwargs):
-        raise ValueError(f"{secret} {PROMPT}")
-
-    monkeypatch.setattr(client, "edit_message", fail_edit)
+    helper.inline_edit_exception = ValueError(f"{secret} {PROMPT}")
     caplog.clear()
     caplog.set_level(logging.WARNING, logger="backend.ai.chat_interaction")
 
@@ -1430,7 +1484,7 @@ async def test_final_panel_edit_failure_logs_stage_and_uses_self_fallback(
         user_message=PROMPT, response_text="Top up answer",
         result=_web_result("Top up answer"), event=_Event(), client=client,
     )
-    assert delivery.success is True
+    assert delivery.success is False
     log_text = "\n".join(item.getMessage() for item in caplog.records)
     assert (
         f"[AI_INTERACTION] request={handle.request_id} stage=final_panel_edit "
@@ -1440,17 +1494,20 @@ async def test_final_panel_edit_failure_logs_stage_and_uses_self_fallback(
     assert PROMPT.split("\n")[0] not in log_text
     assert len(client.inline_sent) == 1
     assert helper.sent == []
-    assert client.sent and "Top up answer" in client.sent[0]["text"]
-    assert client.sent[0]["chat_id"] == CHAT
+    assert client.sent == []
+    assert client.edits == []
     record = await chat_interaction.get_request(handle.request_id)
     assert record["status"] == "failed"
     assert record["helper_message_ids"] == [placeholder_id]
+    assert "Top up answer" in record["response_text"]
 
 
 @pytest.mark.asyncio
-async def test_final_panel_edit_and_fallback_send_failure_logs_both_stages(
+async def test_final_panel_edit_rpc_error_logs_code_and_recovery_callback_preserves_answer(
     monkeypatch, _state, caplog,
 ):
+    from telethon.errors.rpcerrorlist import InlineBotRequiredError
+
     helper = _HelperClient(_state.events)
     client = _SelfClient(_state.events)
     _install_helper(monkeypatch, helper)
@@ -1461,37 +1518,42 @@ async def test_final_panel_edit_and_fallback_send_failure_logs_both_stages(
     )
     assert handle is not None
     placeholder_id = handle.helper_message_id
-    secret = "FINAL_SEND_SECRET_NEVER_LOG"
-
-    async def fail_call(*_args, **_kwargs):
-        raise ValueError(f"{secret} {PROMPT}")
-
-    monkeypatch.setattr(client, "edit_message", fail_call)
-    monkeypatch.setattr(client, "send_message", fail_call)
+    helper.inline_edit_exception = InlineBotRequiredError(request=None)
     caplog.clear()
     caplog.set_level(logging.WARNING, logger="backend.ai.chat_interaction")
 
     delivery = await handle.deliver_success(
-        user_message=PROMPT, response_text="Fallback answer",
-        result=_web_result("Fallback answer"), event=_Event(), client=client,
+        user_message=PROMPT, response_text="Recovered answer",
+        result=_web_result("Recovered answer"), event=_Event(), client=client,
     )
     assert delivery.success is False
     log_text = "\n".join(item.getMessage() for item in caplog.records)
     assert (
         f"[AI_INTERACTION] request={handle.request_id} stage=final_panel_edit "
-        "failed exc=ValueError trace=" in log_text
+        "failed exc=InlineBotRequiredError trace=" in log_text
     )
-    assert (
-        f"[AI_INTERACTION] request={handle.request_id} stage=self_fallback_send "
-        "failed exc=ValueError trace=" in log_text
-    )
-    assert secret not in log_text
-    assert PROMPT.split("\n")[0] not in log_text
-    assert helper.deleted == []
+    assert "rpc_code=403" in log_text
+    assert "rpc_error=FORBIDDEN" in log_text
+    assert client.sent == [], "edit failure must not send a separate final message"
+    assert helper.sent == []
     record = await chat_interaction.get_request(handle.request_id)
     assert record["status"] == "failed"
     assert record["helper_message_ids"] == [placeholder_id]
     assert record["final_message_id"] == 0
+    assert "Recovered answer" in record["response_text"]
+    assert "Recovered answer" in record["rendered_chunks"][0]
+    # The stored answer is still reachable through a Helper inline callback on
+    # the exact Working message; that path uses the callback's inline id.
+    callback = _Event(
+        chat_id=CHAT, message_id=placeholder_id,
+        inline_id=_inline_id_for(placeholder_id),
+    )
+    callback.message_id = placeholder_id
+    await ai_chat_mode._ai_reply_view_action(
+        callback, f"{handle.request_id}:answer", CHAT,
+    )
+    assert "Recovered answer" in callback.edits[-1]
+    assert record["helper_message_ids"] == [placeholder_id]
 
 
 @pytest.mark.asyncio
@@ -1525,33 +1587,38 @@ async def test_peer_resolution_failure_logs_stage_without_message_content(
 
 
 @pytest.mark.asyncio
-async def test_replace_delivery_keeps_inline_panel_when_final_self_edit_fails(
+async def test_self_client_is_never_used_to_edit_replace_inline_message(
     monkeypatch, _state,
 ):
+    helper = _HelperClient(_state.events)
     client = _SelfClient(_state.events)
+    _install_helper(monkeypatch, helper)
     handle = await chat_interaction.begin_replace_request(
         owner_id=OWNER, chat_id=CHAT, message_id=MSG,
         prompt=PROMPT, display_prompt=PROMPT, show_question=False,
         event=_Event(), client=client,
     )
     assert handle is not None
-    placeholder_id = handle.helper_message_id
+    self_edit_calls: list = []
 
-    async def fail_edit(*_args, **_kwargs):
-        raise RuntimeError("edit refused")
+    async def spy_edit(*args, **kwargs):
+        self_edit_calls.append((args, kwargs))
+        raise AssertionError("self client must not edit a via-bot inline message")
 
-    monkeypatch.setattr(client, "edit_message", fail_edit)
+    monkeypatch.setattr(client, "edit_message", spy_edit)
+    helper.fail_inline_edit = True
     delivery = await handle.deliver_success(
-        user_message=PROMPT, response_text="Fallback edit",
-        result=_web_result("Fallback edit"), event=_Event(), client=client,
+        user_message=PROMPT, response_text="No self edit",
+        result=_web_result("No self edit"), event=_Event(), client=client,
     )
-    assert delivery.success is True
+    assert delivery.success is False
+    assert self_edit_calls == []
+    assert client.sent == []
     assert len(client.inline_sent) == 1
     assert client.deleted == [(CHAT, [MSG])]
-    assert client.sent and "Fallback edit" in client.sent[0]["text"]
     record = await chat_interaction.get_request(handle.request_id)
     assert record["status"] == "failed"
-    assert record["helper_message_ids"] == [placeholder_id]
+    assert record["response_text"] and "No self edit" in record["response_text"]
 
 
 @pytest.mark.asyncio
@@ -1589,9 +1656,10 @@ async def test_inline_handoff_binds_session_and_edits_only_inline_message(
         result=_web_result("Owned answer"), event=_Event(), client=client,
     )
     assert helper.sent == []
-    assert client.edits
-    assert all(edit["message_id"] == inline_id for edit in client.edits)
-    assert all(edit["message_id"] != MSG for edit in client.edits)
+    assert client.edits == []
+    assert helper.inline_edits
+    assert all(edit["message_id"] == inline_id for edit in helper.inline_edits)
+    assert all(edit["message_id"] != MSG for edit in helper.inline_edits)
     assert helper.deleted == []
 
 
@@ -1651,7 +1719,7 @@ async def test_replace_renders_exact_rtl_connector_layout_and_buttons(
         result=_web_result(answer), event=_Event(), client=client,
     )
     assert delivery.success is True
-    final_text = client.edits[-1]["text"]
+    final_text = helper.inline_edits[-1]["text"]
     visible = strip_ai_provenance_marker(final_text)
     assert visible.startswith(
         "\u200c\u200f│ سؤال من\u2069\n"
@@ -1680,7 +1748,9 @@ async def test_replace_multiline_persian_answer_keeps_lines_lists_and_rtl_marks(
 
     question = "سؤال چندخطی\nخط دوم"
     answer = "پاراگراف اول\n\n- مورد یک\n- مورد دو\nخط آخر"
+    helper = _HelperClient(_state.events)
     client = _SelfClient(_state.events)
+    _install_helper(monkeypatch, helper)
     handle = await chat_interaction.begin_replace_request(
         owner_id=OWNER, chat_id=CHAT, message_id=MSG,
         prompt=question, display_prompt=question, show_question=False,
@@ -1692,7 +1762,7 @@ async def test_replace_multiline_persian_answer_keeps_lines_lists_and_rtl_marks(
         result=_web_result(answer), event=_Event(), client=client,
     )
     assert delivery.success is True
-    visible = strip_ai_provenance_marker(client.edits[-1]["text"])
+    visible = strip_ai_provenance_marker(helper.inline_edits[-1]["text"])
     lines = visible.split("\n")
     assert lines[0] == "\u200c\u200f│ سؤال چندخطی\u2069"
     assert lines[1] == "\u200c\u200f│ خط دوم\u2069"
@@ -1752,10 +1822,11 @@ async def test_replace_edits_working_inline_message_in_place_only(monkeypatch, _
     assert client.sent == [], "Replace must not send a separate final message"
     assert helper.sent == [], "Replace must not send a Helper channel message"
     assert event.edits == [] and event.replies == []
-    assert client.edits, "final answer must edit the Working message"
-    assert all(edit["message_id"] == panel_id for edit in client.edits)
-    assert all(edit["buttons"] is None for edit in client.edits)
-    assert "In-place final answer" in client.edits[-1]["text"]
+    assert client.edits == [], "the self client must not perform the edit"
+    assert helper.inline_edits, "final answer must edit the Working message"
+    assert all(edit["message_id"] == panel_id for edit in helper.inline_edits)
+    assert all(edit["buttons"] is None for edit in helper.inline_edits)
+    assert "In-place final answer" in helper.inline_edits[-1]["text"]
     parsed = json.loads(store.docs[chat_interaction.DOCUMENT_KEY])
     record = list(parsed["requests"].values())[-1]
     assert record["status"] == "completed"
@@ -1805,10 +1876,11 @@ async def test_long_response_is_summarized_into_same_message(monkeypatch, _state
     assert delivery.message_ids == (panel_id,)
     assert len(engine.provider_manager.calls) == 1
     assert len(client.inline_sent) == 1
-    assert len(client.edits) == 1
-    assert client.edits[0]["message_id"] == panel_id
+    assert client.edits == []
+    assert len(helper.inline_edits) == 1
+    assert helper.inline_edits[0]["message_id"] == panel_id
     assert client.sent == []
-    text = client.edits[0]["text"]
+    text = helper.inline_edits[0]["text"]
     assert len(text.encode("utf-16-le")) // 2 <= chat_interaction.SINGLE_MESSAGE_LIMIT
     assert "Short summary: main answer and key findings." in text
     assert "Sources" in text
@@ -1826,7 +1898,9 @@ async def test_long_response_deterministic_fallback_keeps_findings_and_sources(
 ):
     from backend.ai.context.provenance import strip_ai_provenance_marker
 
+    helper = _HelperClient(_state.events)
     client = _SelfClient(_state.events)
+    _install_helper(monkeypatch, helper)
     long_answer = "Main answer first sentence.\n" + "\n".join(
         f"- finding {i}: " + ("detail " * 30) for i in range(120)
     )
@@ -1844,10 +1918,11 @@ async def test_long_response_deterministic_fallback_keeps_findings_and_sources(
     assert delivery.success is True
     assert delivery.message_ids == (panel_id,)
     assert len(client.inline_sent) == 1
-    assert len(client.edits) == 1
-    assert client.edits[0]["message_id"] == panel_id
+    assert client.edits == []
+    assert len(helper.inline_edits) == 1
+    assert helper.inline_edits[0]["message_id"] == panel_id
     assert client.sent == [], "No chunk/extra message may be sent"
-    text = client.edits[0]["text"]
+    text = helper.inline_edits[0]["text"]
     assert len(text.encode("utf-16-le")) // 2 <= chat_interaction.SINGLE_MESSAGE_LIMIT
     visible = strip_ai_provenance_marker(text)
     assert "Main answer first sentence." in visible
@@ -1860,3 +1935,325 @@ async def test_long_response_deterministic_fallback_keeps_findings_and_sources(
     assert record["status"] == "completed"
     assert len(record["rendered_chunks"]) == 1
     assert record["answer_message_id"] == panel_id
+
+
+# ── inline edit identity (updateBotInlineSend / editInlineBotMessage) ────────
+
+
+def test_inline_message_id_pack_roundtrip_and_message_id():
+    from backend.helper.inline_engine import (
+        inline_message_message_id, pack_inline_message_id,
+        unpack_inline_message_id,
+    )
+
+    modern = tl_types.InputBotInlineMessageID64(
+        dc_id=2, owner_id=-1001234567890, id=4242, access_hash=123456789,
+    )
+    legacy = tl_types.InputBotInlineMessageID(
+        dc_id=2, id=4242, access_hash=987654321,
+    )
+    for obj in (modern, legacy):
+        packed = pack_inline_message_id(obj)
+        assert packed and len(packed) <= 128
+        restored = unpack_inline_message_id(packed)
+        assert type(restored) is type(obj)
+        for field in ("dc_id", "id", "access_hash"):
+            assert getattr(restored, field) == getattr(obj, field)
+        if isinstance(obj, tl_types.InputBotInlineMessageID64):
+            assert restored.owner_id == obj.owner_id
+        assert inline_message_message_id(obj) == 4242
+
+    assert pack_inline_message_id(object()) == ""
+    assert unpack_inline_message_id("") is None
+    assert unpack_inline_message_id("not-a-valid-id") is None
+    assert inline_message_message_id(object()) == 0
+
+
+@pytest.mark.asyncio
+async def test_update_bot_inline_send_requires_exact_owner_query_and_keyboard_id():
+    query = "ai_replace:abcdef1234"
+    waiter = inline_engine.expect_inline_send(query, OWNER)
+    try:
+        good = _inline_id_for(55)
+        # Wrong user, wrong query and no inline id (result without keyboard)
+        # must not resolve or associate the waiter.
+        assert inline_engine.handle_bot_inline_send(
+            tl_types.UpdateBotInlineSend(
+                user_id=OWNER + 1, query=query, id="0", msg_id=good,
+            ),
+            owner_id=OWNER,
+        ) is False
+        assert inline_engine.handle_bot_inline_send(
+            tl_types.UpdateBotInlineSend(
+                user_id=OWNER, query="ai_replace:other12345", id="0",
+                msg_id=good,
+            ),
+            owner_id=OWNER,
+        ) is False
+        assert inline_engine.handle_bot_inline_send(
+            tl_types.UpdateBotInlineSend(
+                user_id=OWNER, query=query, id="0", msg_id=None,
+            ),
+            owner_id=OWNER,
+        ) is False
+        assert waiter.done() is False
+        assert inline_engine.handle_bot_inline_send(
+            tl_types.UpdateBotInlineSend(
+                user_id=OWNER, query=query, id="0", msg_id=good,
+            ),
+            owner_id=OWNER,
+        ) is True
+        assert waiter.done() is True
+        assert await waiter is good
+        # A duplicate delivery does not resolve twice or overwrite.
+        assert inline_engine.handle_bot_inline_send(
+            tl_types.UpdateBotInlineSend(
+                user_id=OWNER, query=query, id="0", msg_id=good,
+            ),
+            owner_id=OWNER,
+        ) is False
+    finally:
+        inline_engine.discard_inline_send_waiter(query, OWNER, waiter)
+
+
+@pytest.mark.asyncio
+async def test_registered_helper_raw_handler_resolves_inline_send_waiter():
+    from telethon import events as tl_events
+
+    class _RecordingHelper:
+        def __init__(self):
+            self.builders: list = []
+            self.handlers: list = []
+
+        def on(self, builder):
+            def decorator(handler):
+                self.builders.append(builder)
+                self.handlers.append(handler)
+                return handler
+            return decorator
+
+    helper = _RecordingHelper()
+    inline_engine.register_inline_handler(helper, OWNER)
+    assert helper.handlers[-1].__name__ == "_inline_router"
+    raw_index = next(
+        index for index, builder in enumerate(helper.builders)
+        if isinstance(builder, tl_events.Raw)
+    )
+    query = "ai_replace:0123456789"
+    waiter = inline_engine.expect_inline_send(query, OWNER)
+    inline_obj = _inline_id_for(77)
+    try:
+        await helper.handlers[raw_index](
+            tl_types.UpdateBotInlineSend(
+                user_id=OWNER, query=query, id="0", msg_id=inline_obj,
+            )
+        )
+        assert await waiter is inline_obj
+    finally:
+        inline_engine.discard_inline_send_waiter(query, OWNER, waiter)
+
+
+@pytest.mark.asyncio
+async def test_replace_missing_inline_identity_removes_working_and_falls_back_to_edit(
+    monkeypatch, _state, caplog,
+):
+    helper = _HelperClient(_state.events)
+    _install_helper(monkeypatch, helper)
+    _install_inline_trigger(monkeypatch, deliver=False)
+    monkeypatch.setattr(chat_interaction, "INLINE_ID_WAIT_S", 0.02)
+    caplog.set_level(logging.WARNING, logger="backend.ai.chat_interaction")
+
+    event, client, _engine, store = await _drive_execute(
+        monkeypatch, EngineResult(success=True, response="Edit after missing id"),
+        mode="replace", helper=helper,
+    )
+    working_id = client.inline_sent[0]["id"]
+    # The uneditable inline Working message is removed again; the original is
+    # kept and Edit mode delivers the answer in place.
+    assert client.deleted == [(CHAT, [working_id])]
+    assert event.deleted == 0
+    assert event.replies == []
+    assert any("Edit after missing id" in str(text) for text in event.edits)
+    assert client.edits == [] and helper.inline_edits == [] and client.sent == []
+    log_text = "\n".join(item.getMessage() for item in caplog.records)
+    assert "stage=inline_identity failed exc=InlineIdMissing" in log_text
+    assert "hint=enable_inline_feedback" in log_text
+    parsed = json.loads(store.docs[chat_interaction.DOCUMENT_KEY])
+    record = list(parsed["requests"].values())[-1]
+    assert record["status"] == "failed"
+    assert record["prompt"] == PROMPT
+    assert record["inline_message_id"] == ""
+    assert record["helper_message_ids"] == []
+
+
+@pytest.mark.asyncio
+async def test_replace_inline_identity_mismatch_is_rejected_and_falls_back_to_edit(
+    monkeypatch, _state, caplog,
+):
+    helper = _HelperClient(_state.events)
+    _install_helper(monkeypatch, helper)
+    _install_inline_trigger(
+        monkeypatch, inline_id_factory=lambda msg_id: _inline_id_for(msg_id + 100),
+    )
+    monkeypatch.setattr(chat_interaction, "INLINE_ID_WAIT_S", 0.02)
+    caplog.set_level(logging.WARNING, logger="backend.ai.chat_interaction")
+
+    event, client, _engine, store = await _drive_execute(
+        monkeypatch, EngineResult(success=True, response="Edit after mismatch"),
+        mode="replace", helper=helper,
+    )
+    working_id = client.inline_sent[0]["id"]
+    assert client.deleted == [(CHAT, [working_id])]
+    assert event.deleted == 0
+    assert any("Edit after mismatch" in str(text) for text in event.edits)
+    assert client.edits == [] and helper.inline_edits == [] and client.sent == []
+    log_text = "\n".join(item.getMessage() for item in caplog.records)
+    assert "stage=inline_identity failed exc=InlineMessageIdMismatch" in log_text
+    assert f"msg={working_id}" in log_text
+    assert f"inline_msg={working_id + 100}" in log_text
+    parsed = json.loads(store.docs[chat_interaction.DOCUMENT_KEY])
+    record = list(parsed["requests"].values())[-1]
+    assert record["status"] == "failed"
+    assert record["inline_message_id"] == ""
+
+
+@pytest.mark.asyncio
+async def test_captured_inline_identity_is_bound_to_request_chat_owner_and_message(
+    monkeypatch, _state,
+):
+    helper = _HelperClient(_state.events)
+    client = _SelfClient(_state.events)
+    _install_helper(monkeypatch, helper)
+    handle = await chat_interaction.begin_replace_request(
+        owner_id=OWNER, chat_id=CHAT, message_id=MSG,
+        prompt=PROMPT, display_prompt=PROMPT, show_question=False,
+        event=_Event(), client=client,
+    )
+    assert handle is not None
+    panel_id = client.inline_sent[0]["id"]
+    record = await chat_interaction.get_request(handle.request_id)
+    assert record["owner_id"] == OWNER
+    assert record["chat_id"] == CHAT
+    assert record["message_id"] == MSG
+    assert record["helper_message_ids"] == [panel_id]
+    stored = inline_engine.unpack_inline_message_id(record["inline_message_id"])
+    assert isinstance(stored, tl_types.InputBotInlineMessageID64)
+    assert stored.dc_id == 2 and stored.access_hash == 987654321
+    assert inline_engine.inline_message_message_id(stored) == panel_id
+    assert handle.inline_edit_id is not None
+    assert inline_engine.inline_message_message_id(handle.inline_edit_id) == panel_id
+    # The exact inline id captured by Telegram is what the Helper Bot edits.
+    await handle.deliver_success(
+        user_message=PROMPT, response_text="Bound answer",
+        result=_web_result("Bound answer"), event=_Event(), client=client,
+    )
+    edit = helper.inline_edits[-1]
+    assert edit["inline_id"].id == panel_id
+    assert edit["inline_id"].access_hash == 987654321
+    assert edit["inline_id"].dc_id == 2
+    assert edit["buttons"] is None
+    assert client.edits == [] and client.sent == []
+
+
+@pytest.mark.asyncio
+async def test_legacy_inline_message_id_is_accepted_for_helper_edit(monkeypatch, _state):
+    helper = _HelperClient(_state.events)
+    client = _SelfClient(_state.events)
+    _install_helper(monkeypatch, helper)
+    _install_inline_trigger(
+        monkeypatch,
+        inline_id_factory=lambda msg_id: tl_types.InputBotInlineMessageID(
+            dc_id=2, id=msg_id, access_hash=777,
+        ),
+    )
+    handle = await chat_interaction.begin_replace_request(
+        owner_id=OWNER, chat_id=CHAT, message_id=MSG,
+        prompt=PROMPT, display_prompt=PROMPT, show_question=False,
+        event=_Event(), client=client,
+    )
+    assert handle is not None
+    panel_id = client.inline_sent[0]["id"]
+    record = await chat_interaction.get_request(handle.request_id)
+    stored = inline_engine.unpack_inline_message_id(record["inline_message_id"])
+    assert isinstance(stored, tl_types.InputBotInlineMessageID)
+    delivery = await handle.deliver_success(
+        user_message=PROMPT, response_text="Legacy id answer",
+        result=_web_result("Legacy id answer"), event=_Event(), client=client,
+    )
+    assert delivery.success is True
+    assert helper.inline_edits[-1]["message_id"] == panel_id
+    assert isinstance(helper.inline_edits[-1]["inline_id"], tl_types.InputBotInlineMessageID)
+    assert client.edits == [] and client.sent == []
+
+
+@pytest.mark.asyncio
+async def test_callback_carries_and_persists_exact_inline_identity(monkeypatch, _state, caplog):
+    handle, helper, client = await _completed_replace(monkeypatch, _state)
+    rid = handle.request_id
+    helper_msg = handle.helper_message_id
+    assert await chat_interaction.update_request(rid, inline_message_id="") is True
+    assert (await chat_interaction.get_request(rid))["inline_message_id"] == ""
+    caplog.set_level(logging.WARNING, logger="backend.ai.chat_interaction")
+
+    # A callback whose inline id names another message is never persisted.
+    wrong_event = _Event(
+        chat_id=CHAT, message_id=helper_msg,
+        inline_id=_inline_id_for(helper_msg + 1),
+    )
+    wrong_event.message_id = helper_msg
+    assert await chat_interaction.continue_reply_search(
+        rid, CHAT, helper_msg, event=wrong_event,
+    ) is True
+    assert "Continue Search" in wrong_event.edits[-1]
+    assert (await chat_interaction.get_request(rid))["inline_message_id"] == ""
+    assert "stage=callback_inline_id failed exc=InlineMessageIdMismatch" in "\n".join(
+        item.getMessage() for item in caplog.records
+    )
+
+    # The callback for the exact message provides the inline identity when the
+    # update did not reach the bot, and the record persists it.
+    good_event = _Event(
+        chat_id=CHAT, message_id=helper_msg,
+        inline_id=_inline_id_for(helper_msg),
+    )
+    good_event.message_id = helper_msg
+    assert await chat_interaction.continue_reply_search(
+        rid, CHAT, helper_msg, event=good_event,
+    ) is True
+    record = await chat_interaction.get_request(rid)
+    stored = inline_engine.unpack_inline_message_id(record["inline_message_id"])
+    assert stored is not None
+    assert inline_engine.inline_message_message_id(stored) == helper_msg
+    assert helper.edits == [] and client.edits == []
+
+
+@pytest.mark.asyncio
+async def test_inline_edit_returning_false_logs_refusal_and_keeps_answer(
+    monkeypatch, _state, caplog,
+):
+    helper = _HelperClient(_state.events)
+    client = _SelfClient(_state.events)
+    _install_helper(monkeypatch, helper)
+    handle = await chat_interaction.begin_replace_request(
+        owner_id=OWNER, chat_id=CHAT, message_id=MSG,
+        prompt=PROMPT, display_prompt=PROMPT, show_question=False,
+        event=_Event(), client=client,
+    )
+    assert handle is not None
+
+    async def refuse(*_args, **_kwargs):
+        return False
+
+    monkeypatch.setattr(helper, "edit_message", refuse)
+    caplog.set_level(logging.WARNING, logger="backend.ai.chat_interaction")
+    delivery = await handle.deliver_success(
+        user_message=PROMPT, response_text="Refused edit answer",
+        result=_web_result("Refused edit answer"), event=_Event(), client=client,
+    )
+    assert delivery.success is False
+    log_text = "\n".join(item.getMessage() for item in caplog.records)
+    assert "stage=final_panel_edit failed exc=InlineEditRefused" in log_text
+    record = await chat_interaction.get_request(handle.request_id)
+    assert record["status"] == "failed"
+    assert "Refused edit answer" in record["response_text"]
+    assert client.sent == [] and client.edits == []

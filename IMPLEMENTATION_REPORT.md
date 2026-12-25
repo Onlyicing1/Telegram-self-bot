@@ -1,3 +1,77 @@
+# Implementation Report — Replace Mode Helper Inline Edit Identity (2026-12-25 follow-up)
+
+**Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)
+
+**Baseline:** `origin/main` `238e289` (forward commit, no history rewrite)
+
+**Status:** implemented, tested and documented locally. No live Telegram
+session was available, so the live RPC error text was not captured from the
+user's deployment; the next live failure logs Telegram's own RPC code/error.
+
+## 1. Root cause and identity proof
+
+- The Working Replace message is an inline result sent by the owner's account
+  with the Helper Bot as `via_bot` (`messages.sendInlineBotResult` returns a
+  user `Message`; Telethon 1.43 `types.Message` has no `inline_message_id`
+  field).
+- A via-bot inline message is edited by its inline bot through
+  `messages.editInlineBotMessage` with the `InputBotInlineMessageID` Telegram
+  issued. The owner's account cannot edit it through `messages.editMessage`
+  with `(chat_id, message_id)`: Telegram's `messages.editMessage` error list
+  includes `403 INLINE_BOT_REQUIRED` ("Only the inline bot can edit message"),
+  mapped by Telethon to `InlineBotRequiredError`. The previous code called
+  `self_client.edit_message(chat_id, message_id, text)`, so the final edit was
+  refused; the failure-only fallback then sent a separate message and left the
+  Working message untouched.
+- The identifier is not derivable from chat/message ids: it contains the DC,
+  owner and message access hash. Telegram supplies it in
+  `updateBotInlineSend.msg_id` (present because the inline result has an inline
+  keyboard) for the bot that owns the inline query, and in every inline
+  callback query's `msg_id`. `updateBotInlineSend` requires Helper Bot inline
+  feedback enabled via BotFather `/setinlinefeedback`.
+
+## 2. Fix
+
+- `backend/helper/inline_engine.py`: registers an `events.Raw(UpdateBotInlineSend)`
+  handler on the Helper Bot; a waiter keyed by exact query
+  (`ai_replace:<request_id>`) + owner is registered BEFORE the click; validates
+  `user_id`, exact query and the presence of `msg_id`; packs/unpacks both
+  `InputBotInlineMessageID` and `InputBotInlineMessageID64`; exposes the
+  encoded message id.
+- `backend/ai/chat_interaction.py`: captures the inline id after the inline
+  send, checks its message id equals the sent message id, persists
+  `inline_message_id` on the request record (with owner/chat/message already
+  stored), and edits status/final/failure text and direct callback updates
+  through `helper.edit_message(inline_id, text=..., buttons=None)` (or view
+  rows for callback views). No buttons on status/final preserves the compact
+  3+2 keyboard. Callback queries also refresh/persist the exact inline id.
+  The self-client edit path and the separate final-message fallback are
+  removed. If the inline id is missing or mismatched, the Working inline result
+  is deleted, the original is kept and Replace falls back to Edit; if the
+  Helper inline edit still fails, the answer stays in the request registry and
+  a Helper callback on the same message can still show it. RPC failures log the
+  RPC error code/error; non-RPC exceptions keep type + sanitized trace only.
+- `AGENTS.md`, `INVESTIGATION.md`: updated Replace contract and evidence.
+
+## 3. Tests
+
+- `tests/test_chat_interaction_modes.py`: **52 passed** (includes pack/unpack,
+  updateBotInlineSend validation, raw-handler registration, missing/mismatched
+  inline id fallback, callback persistence, legacy inline id, RPC failure
+  logging/recovery, correct Helper client performs the edit, same message id,
+  no extra sent message on success).
+- Full suite `.venv/bin/python -m pytest -q --asyncio-mode=auto`: **8,744
+  passed, 27 skipped** in **222.62s** (exit 0).
+- `compileall -q backend tests` and `git diff --check`: exit 0.
+
+## 4. Live gaps
+
+- No live Telegram verification: real `updateBotInlineSend` delivery (requires
+  `/setinlinefeedback`), Helper `editInlineBotMessage` accepting the captured
+  id, keyboard preservation, callback edits and real provider summary timing.
+
+---
+
 # Implementation Report — Replace Mode Inline Flow and RTL Layout (2026-12-25)
 
 **Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)

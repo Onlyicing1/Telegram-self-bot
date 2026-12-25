@@ -383,3 +383,48 @@ the self client. The remaining causes of the observed live behavior were:
   passed, 27 skipped** in **204.09s** (exit 0).
 - `compileall` and `git diff --check`: verified after final edits; no live
   Telegram verification was performed.
+
+## I. Live Replace-mode edit failure: Helper inline identity (2026-12-25 follow-up)
+
+### I.1 Cause proven from API/code
+
+- The Working Replace message is sent through `sendInlineBotResult` by the self
+  client, so it is a via-bot inline message. Telethon's `types.Message` has no
+  `inline_message_id`; chat + message id are not the bot's edit handle. The
+  self-client `edit_message(chat_id, message_id, text)` path therefore failed
+  (Telegram `messages.editMessage` error list includes `403 INLINE_BOT_REQUIRED`;
+  Telethon maps it to `InlineBotRequiredError`), and the old failure-only
+  fallback sent the final answer separately while the Working message stayed.
+- The Helper Bot must use `messages.editInlineBotMessage` with the
+  `InputBotInlineMessageID` Telegram issues. That id arrives in
+  `updateBotInlineSend.msg_id` (only because the result has an inline keyboard;
+  requires `/setinlinefeedback` for the bot) and in inline callback queries.
+- No live Telegram session was available in this environment, so the exact RPC
+  error text from the user's deployment was not captured; new logging records
+  the RPC code/error on any next live failure.
+
+### I.2 Implementation
+
+- `backend/helper/inline_engine.py`: raw `UpdateBotInlineSend` handler on the
+  Helper Bot; exact query + owner waiters registered before the click;
+  validation of `user_id`, query and present `msg_id`; pack/unpack for legacy
+  `InputBotInlineMessageID` and `InputBotInlineMessageID64`; message-id helper.
+- `backend/ai/chat_interaction.py`: capture/validate the inline id against the
+  sent message id; persist `inline_message_id` on the request record; status,
+  final and failure edits use `helper.edit_message(inline_id, ...)` with no
+  buttons on status/final to keep the 3+2 keyboard; direct callback views also
+  edit through the Helper inline id; callback queries refresh/persist the id
+  when it names the exact message. Missing/mismatched id deletes the Working
+  inline message, keeps the original and falls back to Edit. No self-client
+  edit and no separate final-message fallback remain; a failed Helper edit
+  keeps the answer in the registry and the Working keyboard callbacks can still
+  surface it. RPCError logging adds actual RPC code/error.
+
+### I.3 Validation
+
+- `tests/test_chat_interaction_modes.py`: **52 passed**.
+- Full suite `.venv/bin/python -m pytest -q --asyncio-mode=auto`: **8,744
+  passed, 27 skipped** in **222.62s** (exit 0).
+- `compileall -q backend tests` and `git diff --check`: exit 0.
+- Live Telegram verification (including Helper inline feedback setting and a
+  real `editInlineBotMessage`) was not possible here.

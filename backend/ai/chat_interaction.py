@@ -55,11 +55,26 @@ def _sanitized_traceback(exc: BaseException) -> str:
     return f"{','.join(chain)}@{trace}"
 
 
+def _rpc_error_fields(exc: BaseException) -> dict[str, Any]:
+    """Telegram's own code/error for an RPCError; fixed server text only."""
+    try:
+        from telethon.errors import RPCError
+    except Exception:
+        return {}
+    if not isinstance(exc, RPCError):
+        return {}
+    code = getattr(exc, "code", 0)
+    message = " ".join(str(getattr(exc, "message", "") or "").split())[:120]
+    return {"rpc_code": code, "rpc_error": message}
+
+
 def _log_stage_failure(
     request_id: str, stage: str, exc: BaseException, **fields: Any,
 ) -> None:
+    merged = dict(_rpc_error_fields(exc))
+    merged.update(fields)
     extra = " ".join(
-        f"{key}={value}" for key, value in fields.items()
+        f"{key}={value}" for key, value in merged.items()
         if value not in (None, "")
     )
     logger.warning(
@@ -80,6 +95,9 @@ MAX_RESPONSE_CHARS = 50000
 MAX_SOURCES = 16
 MAX_HELPER_MESSAGES = 8
 HELPER_RPC_TIMEOUT_S = 15.0
+#: How long to wait for Telegram's updateBotInlineSend.msg_id after the inline
+#: result was sent. Without it the Helper Bot has no handle to edit the message.
+INLINE_ID_WAIT_S = 8.0
 
 #: One Telegram message may not exceed 4096 UTF-16 units; the shared delivery
 #: renderer reserves a safe margin (SAFE_LIMIT) including the provenance mark.
@@ -172,6 +190,34 @@ def _valid_source_url(value: Any) -> str:
     if not parsed.hostname or parsed.username or parsed.password:
         return ""
     return url
+
+
+def _normalize_inline_message_id(value: Any) -> str:
+    if not isinstance(value, str) or not value:
+        return ""
+    try:
+        from backend.helper import inline_engine
+        if inline_engine.unpack_inline_message_id(value) is None:
+            return ""
+    except Exception:
+        return ""
+    return value[:128]
+
+
+def _unpack_inline_id(value: Any) -> Any | None:
+    try:
+        from backend.helper import inline_engine
+        return inline_engine.unpack_inline_message_id(value)
+    except Exception:
+        return None
+
+
+def _inline_message_number(inline_id: Any) -> int:
+    try:
+        from backend.helper import inline_engine
+        return inline_engine.inline_message_message_id(inline_id)
+    except Exception:
+        return 0
 
 
 def _hostname(url: str) -> str:
@@ -301,6 +347,7 @@ def _sanitize_record(raw: Any) -> dict[str, Any] | None:
         "original_deleted": bool(raw.get("original_deleted", False)),
         "helper_chat_id": _safe_int(raw.get("helper_chat_id")),
         "helper_message_ids": helper_ids,
+        "inline_message_id": _normalize_inline_message_id(raw.get("inline_message_id")),
         "final_message_id": _safe_int(raw.get("final_message_id")),
         "answer_message_id": _safe_int(raw.get("answer_message_id")),
         "rendered_chunks": rendered_chunks,
@@ -445,6 +492,7 @@ async def register_request(
             "original_deleted": False,
             "helper_chat_id": 0,
             "helper_message_ids": [],
+            "inline_message_id": "",
             "rendered_chunks": [],
             "response_text": "",
             "companion_text": "",
@@ -493,6 +541,10 @@ def _apply_updates(record: dict[str, Any], fields: dict[str, Any]) -> None:
             if len(ids) >= MAX_HELPER_MESSAGES:
                 break
         record["helper_message_ids"] = ids
+    if "inline_message_id" in fields:
+        record["inline_message_id"] = _normalize_inline_message_id(
+            fields["inline_message_id"]
+        )
     if "final_message_id" in fields:
         record["final_message_id"] = _safe_int(fields["final_message_id"])
     if "answer_message_id" in fields:
@@ -650,6 +702,7 @@ def _styled_body(body: str, raw_rows: list | None = None) -> tuple[str, list | N
 
 async def _send_inline_replace_panel(
     client: Any, chat_id: int, request_id: str, forbidden_message_id: int = 0,
+    owner_id: int = 0,
 ) -> tuple[int, int, str]:
     """Send Replace's placeholder through the working @HelperBot inline flow.
 
@@ -657,7 +710,14 @@ async def _send_inline_replace_panel(
     exactly like every menu panel. The resulting message is sent by the owner's
     account with the Helper Bot as its via_bot and carries the Helper Bot's
     native inline keyboard. No direct channel send is made by the Helper Bot.
-    Returns ``(chat_id, message_id, inline_message_id)`` or zeros on failure.
+
+    The message is an inline-bot message: the owner's account cannot edit it
+    with chat/message ids, so the Helper Bot needs Telegram's
+    InputBotInlineMessageID. It arrives as updateBotInlineSend.msg_id for this
+    exact query/owner; the waiter is registered BEFORE the click. Without a
+    matching identity the just-sent Working message is removed and the caller
+    falls back to Edit mode with the original message kept.
+    Returns ``(chat_id, message_id, packed_inline_message_id)`` or zeros.
     """
     from backend.helper import inline_engine
 
@@ -669,61 +729,119 @@ async def _send_inline_replace_panel(
             request_id or "-",
         )
         return 0, 0, ""
+    query = f"ai_replace:{request_id}"
+    waiter: asyncio.Future | None = None
     try:
-        success, msg_chat_id, msg_id, inline_msg_id = await _rpc(
-            inline_engine.trigger(target, chat_id, f"ai_replace:{request_id}"),
-            label="ai_interaction.inline_panel",
-        )
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:  # noqa: BLE001 — inline handoff is a replace stage
+        waiter = inline_engine.expect_inline_send(query, owner_id)
+    except Exception as exc:  # noqa: BLE001 — identity wait is a replace stage
         _log_stage_failure(
-            request_id, "inline_panel", exc, chat_id=_safe_int(chat_id),
+            request_id, "inline_identity_wait", exc,
+            chat_id=_safe_int(chat_id),
         )
-        return 0, 0, ""
-    sent_id = _safe_int(msg_id)
-    if not success or sent_id <= 0:
-        logger.warning(
-            "[AI_INTERACTION] request=%s stage=inline_panel failed "
-            "exc=InlinePanelUnavailable chat=%s",
-            request_id or "-", _safe_int(chat_id),
+    try:
+        try:
+            success, msg_chat_id, msg_id, _inline_attr = await _rpc(
+                inline_engine.trigger(target, chat_id, query),
+                label="ai_interaction.inline_panel",
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — inline handoff is a replace stage
+            _log_stage_failure(
+                request_id, "inline_panel", exc, chat_id=_safe_int(chat_id),
+            )
+            return 0, 0, ""
+        sent_id = _safe_int(msg_id)
+        if not success or sent_id <= 0:
+            logger.warning(
+                "[AI_INTERACTION] request=%s stage=inline_panel failed "
+                "exc=InlinePanelUnavailable chat=%s",
+                request_id or "-", _safe_int(chat_id),
+            )
+            return 0, 0, ""
+        forbidden = _safe_int(forbidden_message_id)
+        if forbidden and sent_id == forbidden:
+            logger.warning(
+                "[AI_INTERACTION] request=%s stage=inline_panel failed "
+                "exc=ReusedUserMessageId chat=%s msg=%s",
+                request_id or "-", _safe_int(chat_id), sent_id,
+            )
+            return 0, 0, ""
+        sent_chat = _safe_int(msg_chat_id) or _safe_int(chat_id)
+        inline_obj = None
+        if waiter is not None:
+            try:
+                inline_obj = await asyncio.wait_for(
+                    asyncio.shield(waiter), timeout=INLINE_ID_WAIT_S,
+                )
+            except asyncio.TimeoutError:
+                inline_obj = None
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                inline_obj = None
+        packed = ""
+        actual_msg_id = 0
+        if inline_obj is not None:
+            packed = inline_engine.pack_inline_message_id(inline_obj)
+            actual_msg_id = inline_engine.inline_message_message_id(inline_obj)
+        if not packed or actual_msg_id != sent_id:
+            reason = (
+                "InlineIdMissing" if not packed else "InlineMessageIdMismatch"
+            )
+            logger.warning(
+                "[AI_INTERACTION] request=%s stage=inline_identity failed exc=%s "
+                "chat=%s msg=%s inline_msg=%s hint=enable_inline_feedback",
+                request_id or "-", reason, sent_chat, sent_id, actual_msg_id,
+            )
+            await _delete_self_messages(
+                sent_chat, [sent_id], request_id=request_id,
+                stage="inline_identity_cleanup", client=target,
+            )
+            return 0, 0, ""
+        logger.info(
+            "[AI_INTERACTION] request=%s stage=inline_panel sent chat=%s msg=%s "
+            "inline_msg=%s identity=ok",
+            request_id or "-", sent_chat, sent_id, actual_msg_id,
         )
-        return 0, 0, ""
-    forbidden = _safe_int(forbidden_message_id)
-    if forbidden and sent_id == forbidden:
-        logger.warning(
-            "[AI_INTERACTION] request=%s stage=inline_panel failed "
-            "exc=ReusedUserMessageId chat=%s msg=%s",
-            request_id or "-", _safe_int(chat_id), sent_id,
-        )
-        return 0, 0, ""
-    sent_chat = _safe_int(msg_chat_id) or _safe_int(chat_id)
-    logger.info(
-        "[AI_INTERACTION] request=%s stage=inline_panel sent chat=%s msg=%s",
-        request_id or "-", sent_chat, sent_id,
-    )
-    return sent_chat, sent_id, str(inline_msg_id or "")
+        return sent_chat, sent_id, packed
+    finally:
+        inline_engine.discard_inline_send_waiter(query, owner_id, waiter)
 
 
-async def _edit_self_message(
-    chat_id: int, message_id: int, text: str,
-    *, request_id: str = "", stage: str = "self_edit",
-    client: Any = None,
+async def _edit_inline_message(
+    inline_id: Any, text: str,
+    *, request_id: str = "", stage: str = "inline_edit",
+    raw_rows: list | None = None, helper: Any = None,
 ) -> bool:
-    """Edit the inline message the owner's account sent via the Helper Bot.
+    """Edit the Helper Bot's own via-bot inline message in place.
 
-    The Helper Bot keyboard already attached to that message is preserved
-    because no ``buttons`` argument is sent. A user account cannot attach a
-    bot keyboard, and the inline result already carries the required buttons.
+    This is messages.editInlineBotMessage addressed by the captured
+    InputBotInlineMessageID. ``raw_rows=None`` sends no markup, so Telegram
+    preserves the compact keyboard attached by the inline result.
     """
-    target = client if client is not None else _self_client()
-    if target is None or not chat_id or not message_id:
+    target = helper if helper is not None else _helper_client()
+    if target is None or inline_id is None:
+        logger.warning(
+            "[AI_INTERACTION] request=%s stage=%s failed exc=%s",
+            request_id or "-", stage,
+            "HelperUnavailable" if target is None else "InlineMessageIdMissing",
+        )
         return False
     try:
-        await _rpc(
-            target.edit_message(chat_id, message_id, text),
-            label="ai_interaction.self_edit",
+        result = await _rpc(
+            target.edit_message(
+                inline_id, text=text, buttons=_built_buttons(raw_rows or []) or None,
+            ),
+            label="ai_interaction.inline_edit",
         )
+        if result is False:
+            logger.warning(
+                "[AI_INTERACTION] request=%s stage=%s failed exc=InlineEditRefused "
+                "inline_msg=%s",
+                request_id or "-", stage, _inline_message_number(inline_id),
+            )
+            return False
         return True
     except asyncio.CancelledError:
         raise
@@ -731,7 +849,9 @@ async def _edit_self_message(
         if "not modified" in str(exc).lower():
             return True
         _log_stage_failure(
-            request_id, stage, exc, chat_id=chat_id, msg_id=message_id,
+            request_id, stage, exc,
+            inline_msg=_inline_message_number(inline_id),
+            inline_type=type(inline_id).__name__,
         )
         return False
 
@@ -928,27 +1048,6 @@ async def _delete_original(
                 chat_id=chat_id, msg_id=message_id,
             )
     return False
-
-
-async def _send_self_fallback(
-    event: Any, client: Any, chat_id: int, text: str,
-    *, request_id: str = "",
-) -> int:
-    target = client if client is not None else getattr(event, "client", None)
-    if target is not None and hasattr(target, "send_message"):
-        try:
-            sent = await _rpc(
-                target.send_message(chat_id, text),
-                label="ai_interaction.self_fallback",
-            )
-            return _safe_int(getattr(sent, "id", 0))
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            _log_stage_failure(
-                request_id, "self_fallback_send", exc, chat_id=chat_id,
-            )
-    return 0
 
 
 # ── Single-message fitting / summarization ──────────────────────────────────
@@ -1519,16 +1618,19 @@ class ReplaceRequestHandle:
         self.placeholder_message_id = (
             self.helper_message_ids[0] if self.helper_message_ids else 0
         )
+        self.inline_message_id = _normalize_inline_message_id(
+            record.get("inline_message_id")
+        )
+        self.inline_edit_id = _unpack_inline_id(self.inline_message_id)
         self.original_deleted = False
 
     async def status(self, status: str) -> None:
-        if not self.helper_message_id:
+        if not self.helper_message_id or self.inline_edit_id is None:
             return
         text = placeholder_text(self.display_prompt, status or "Working...")
-        await _edit_self_message(
-            self.helper_chat_id, self.helper_message_id, text,
+        await _edit_inline_message(
+            self.inline_edit_id, text,
             request_id=self.request_id, stage="status_edit",
-            client=self._client,
         )
 
     async def _deliver_texts(
@@ -1544,8 +1646,10 @@ class ReplaceRequestHandle:
         """Edit the SAME Working inline message in place into the final text.
 
         Replace always delivers exactly ONE message: the complete answer plus
-        source references already fitted/summarized by the caller. There is no
-        chunk-splitting loop and no separate final response.
+        source references already fitted/summarized by the caller. The Helper
+        Bot is the editor of its own via-bot inline message (addressed by the
+        captured InputBotInlineMessageID). There is no chunk loop, no self
+        client edit attempt and no separate final message on failure.
         """
         text = chunks[0] if chunks else (fallback_text or "Response delivered.")
         record_for_buttons = await get_request(self.request_id) or dict(self.record)
@@ -1560,7 +1664,6 @@ class ReplaceRequestHandle:
             response_text=text,
             answer_message_id=self.helper_message_id,
         )
-        rows = reply_answer_rows(record_for_buttons)
         helper_chat = self.helper_chat_id or self.chat_id
         helper_id = self.helper_message_id
         if helper_id:
@@ -1571,14 +1674,13 @@ class ReplaceRequestHandle:
             )
         edited = False
         if helper_id:
-            edited = await _edit_self_message(
-                helper_chat, helper_id, text,
+            edited = await _edit_inline_message(
+                self.inline_edit_id, text,
                 request_id=self.request_id,
                 stage=(
                     "final_panel_edit" if final_status == "completed"
                     else "failure_panel_edit"
                 ),
-                client=self._client,
             )
         if edited:
             self.helper_chat_id = helper_chat
@@ -1599,26 +1701,23 @@ class ReplaceRequestHandle:
             return delivery_mod.DeliveryResult(
                 True, 1, 1, message_ids=(helper_id,),
             )
-        # Last resort: the owner's account sends the answer so it is never
-        # lost. The prompt remains in the registry and (if it still exists)
-        # the Helper placeholder. This is failure-only.
-        fallback_id = await _send_self_fallback(
-            event, client, self.chat_id, text,
-            request_id=self.request_id,
-        )
-        delivered = 1 if fallback_id > 0 else 0
+        # The answer stays stored in the request registry and the Working
+        # inline message keeps its keyboard: any callback on it edits through
+        # the Helper Bot's inline callback path and can show the saved answer.
+        # No separate final message is sent silently on failure.
         await update_request(
             self.request_id,
             status="failed",
+            helper_chat_id=helper_chat,
             helper_message_ids=self.helper_message_ids,
-            final_message_id=self.final_message_id,
-            answer_message_id=fallback_id or self.final_message_id,
+            final_message_id=0,
+            answer_message_id=0,
             original_deleted=self.original_deleted,
+            closed=False,
         )
         return delivery_mod.DeliveryResult(
-            bool(delivered), delivered, 1,
-            "" if delivered else "helper delivery failed",
-            message_ids=(fallback_id,) if fallback_id > 0 else (),
+            False, 0, 1,
+            "The inline answer could not be edited; the answer is kept in the request registry.",
         )
 
     async def deliver_success(
@@ -1741,13 +1840,14 @@ async def begin_replace_request(
         )
         return None
     handle = ReplaceRequestHandle(record, client=client_ref)
-    sent_chat, sent_id, _inline_id = await _send_inline_replace_panel(
+    sent_chat, sent_id, packed_inline_id = await _send_inline_replace_panel(
         client_ref, handle.chat_id, record["id"], handle.message_id,
+        owner_id=record["owner_id"],
     )
     if not sent_id:
         logger.warning(
             "[AI_INTERACTION] request=%s stage=inline_panel "
-            "failed exc=InvalidInlineMessageId; original kept",
+            "failed exc=InlineIdentityUnavailable; original kept",
             record["id"],
         )
         await update_request(record["id"], status="failed")
@@ -1755,6 +1855,8 @@ async def begin_replace_request(
     handle.helper_chat_id = sent_chat
     handle.helper_message_id = sent_id
     handle.helper_message_ids = [sent_id]
+    handle.inline_message_id = packed_inline_id
+    handle.inline_edit_id = _unpack_inline_id(packed_inline_id)
     handle.placeholder_chat_id = handle.helper_chat_id
     handle.placeholder_message_id = handle.helper_message_id
     persisted = await update_request(
@@ -1762,6 +1864,7 @@ async def begin_replace_request(
         status="helper_sent",
         helper_chat_id=handle.helper_chat_id,
         helper_message_ids=handle.helper_message_ids,
+        inline_message_id=handle.inline_message_id,
         answer_message_id=handle.helper_message_id,
     )
     if not persisted:
@@ -1784,9 +1887,9 @@ async def begin_replace_request(
     )
     logger.info(
         "[AI_INTERACTION] request=%s stage=helper_handoff ok chat=%s "
-        "helper_msg=%s user_msg=%s",
+        "helper_msg=%s inline_msg=%s user_msg=%s",
         record["id"], handle.helper_chat_id, handle.helper_message_id,
-        handle.message_id,
+        _inline_message_number(handle.inline_edit_id), handle.message_id,
     )
     handle.original_deleted = await _delete_original(
         client, event, handle.chat_id, handle.message_id,
@@ -1798,6 +1901,7 @@ async def begin_replace_request(
         original_deleted=handle.original_deleted,
         helper_chat_id=handle.helper_chat_id,
         helper_message_ids=handle.helper_message_ids,
+        inline_message_id=handle.inline_message_id,
         answer_message_id=handle.helper_message_id,
     )
     return handle
@@ -1889,14 +1993,51 @@ async def _edit_reply_message(
         return await _safe_edit(event, text, rows or [], chat_id, message_id)
     mode = record.get("mode") if isinstance(record, dict) else None
     if mode != chat_modes.MODE_HYBRID:
-        return await _edit_self_message(
-            chat_id, message_id, text,
-            request_id=request_id, stage=stage,
+        inline_id = _unpack_inline_id(
+            record.get("inline_message_id") if isinstance(record, dict) else ""
+        )
+        return await _edit_inline_message(
+            inline_id, text,
+            request_id=request_id, stage=stage, raw_rows=rows or [],
         )
     return await _edit_helper_message(
         chat_id, message_id, text, rows,
         request_id=request_id, stage=stage,
     )
+
+
+async def _remember_callback_inline_id(
+    request_id: str, record: dict[str, Any], event: Any, message_id: int,
+) -> dict[str, Any]:
+    """Persist the inline id carried by a Helper callback for this message."""
+    if record.get("mode") == chat_modes.MODE_HYBRID or event is None:
+        return record
+    from backend.helper import inline_engine
+    from backend.helper.panel_edit import inline_message_id_from_event
+    inline_obj = inline_message_id_from_event(event)
+    if inline_obj is None:
+        return record
+    packed = _normalize_inline_message_id(
+        inline_engine.pack_inline_message_id(inline_obj)
+    )
+    if not packed:
+        return record
+    actual = _inline_message_number(inline_obj)
+    expected = _safe_int(record.get("final_message_id")) or _safe_int(message_id)
+    if actual <= 0 or (expected and actual != expected):
+        logger.warning(
+            "[AI_INTERACTION] request=%s stage=callback_inline_id failed "
+            "exc=InlineMessageIdMismatch expected_msg=%s inline_msg=%s",
+            request_id or "-", expected, actual,
+        )
+        return record
+    if record.get("inline_message_id") == packed:
+        return record
+    if await update_request(request_id, inline_message_id=packed):
+        updated = dict(record)
+        updated["inline_message_id"] = packed
+        return updated
+    return record
 
 
 async def edit_reply_view(
@@ -1909,6 +2050,9 @@ async def edit_reply_view(
         return False
     if not _record_allowed(record, chat_id, message_id):
         return False
+    record = await _remember_callback_inline_id(
+        request_id, record, event, message_id,
+    )
     await chat_modes.ensure_loaded()
     if view == "modes":
         text, rows = reply_mode_view(record)
@@ -1933,6 +2077,9 @@ async def set_reply_mode(
         return False, "This response is no longer available.", "", []
     if not _record_allowed(record, chat_id, message_id):
         return False, "This action does not belong to this chat.", "", []
+    record = await _remember_callback_inline_id(
+        request_id, record, event, message_id,
+    )
     await chat_modes.ensure_loaded()
     ok, detail = await chat_modes.set_chat_mode(
         chat_id, mode, title=chat_modes.chat_title(chat_id),
@@ -1988,6 +2135,9 @@ async def continue_reply_search(
         return False
     if not _record_allowed(record, chat_id, message_id):
         return False
+    record = await _remember_callback_inline_id(
+        request_id, record, event, message_id,
+    )
     await chat_modes.ensure_loaded()
     text, rows = reply_continue_view(record)
     return await _edit_reply_message(
@@ -2006,6 +2156,9 @@ async def mark_reply_wrong(
         return False
     if not _record_allowed(record, chat_id, message_id):
         return False
+    record = await _remember_callback_inline_id(
+        request_id, record, event, message_id,
+    )
     await chat_modes.ensure_loaded()
     text, rows = reply_wrong_view(record)
     return await _edit_reply_message(
