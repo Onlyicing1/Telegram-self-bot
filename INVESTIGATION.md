@@ -520,3 +520,27 @@ the self client. The remaining causes of the observed live behavior were:
 - No live Telegram callback click, Helper inline edit, or production
   provider/tool execution was verified. Focused tests prove application
   behavior against fakes only; remote live behavior remains unverified.
+
+## L. Source presentation by AI interaction mode (2026-12-25)
+
+- **Inspected**: Replace's `_source_block` appended `Sources` and raw
+  `title — URL` lines (with `+N more in Sources`) in
+  `build_single_message_text`; Edit delivered only the answer text; Hybrid's
+  companion carried the Sources button.
+- **Replace fix**: source block removed from `build_single_message_text`;
+  records stay on the request for the Sources view and follow-up prompts.
+  Inline edits send `link_preview=False`/`no_webpage=True`; same message, RTL
+  layout and 3+2 keyboard preserved.
+- **Edit fix**: `_execute_ai` passes `extract_sources(result)` into
+  `deliver_response`; delivery appends a compact Sources list of short
+  title/domain labels with `MessageEntityTextUrl` links, hides raw URLs,
+  suppresses previews and computes UTF-16 offsets on the final rendered text.
+  Existing normalization/chunking is preserved; a near-limit answer gets one
+  compact source message instead of truncation.
+- **Hybrid**: inspected and intentionally left unchanged; sources remain in
+  the companion Sources button.
+- **Tests**: focused batch **395 passed**; full tracked suite **8,755 passed,
+  27 skipped**; compileall and `git diff --check` exit 0.
+- **Live gap**: no live Telegram client verified the rendered text links or
+  preview suppression; fake events validate the emitted entities/offsets and
+  `link_preview=False` flags only.

@@ -945,3 +945,63 @@ AI_LATENCY_TRACE id=9f3a1c7d2e40 outcome=success total_ms=1619.8 stage_count=11 
 - `python3 -m compileall -q backend tests` and `git diff --check`: exit 0.
 - Live Telegram verification (real Helper callback click, inline edit delivery
   and production provider/tool execution) was not possible in this environment.
+
+## 8. Source presentation by AI interaction mode (2026-12-25)
+
+### Inspected current rendering
+
+- Replace built `_source_block` as `Sources` + numbered `title — raw URL` lines plus
+  `+N more in Sources`, then appended it inside `build_single_message_text`
+  before the Replace answer layout. The source records were also stored on the
+  request record for the Sources button and follow-ups.
+- Default Edit called `deliver_response` with the normalized answer text only;
+  it had no separate source-list presentation and no Sources button.
+- Hybrid delivered the normal answer as a new reply and used the Helper
+  companion's Sources button/view for stored records.
+
+### Implemented behavior
+
+- **Replace**: `build_single_message_text` now renders the answer only. No
+  `Sources` heading, raw source URLs or `more in Sources` note enter the body.
+  All source records remain in the request registry, so the Sources button,
+  Continue Search and Answer Is Wrong still see every real web record. Replace
+  inline edits pass `link_preview=False` (`no_webpage=True` through Telethon),
+  and the Replace callback/follow-up event fallback also disables previews. The
+  same inline message, Replace RTL connector layout and explicit 3+2 keyboard
+  stay unchanged.
+- **Default Edit**: `ai_unified._execute_ai` extracts real source records with
+  the existing `chat_interaction.extract_sources(result)` and passes them to the
+  existing `deliver_response` path. Delivery appends a compact `Sources` list
+  using short source titles (or the hostname when the title is empty/url-like),
+  capped at 48 UTF-16 units, with each label wrapped in a Telegram
+  `MessageEntityTextUrl` link. Raw long URLs are not displayed, link previews
+  are disabled, and the answer's normalization, provenance, RTL layout and
+  existing chunking are preserved. The compact block follows the last answer
+  message; if a near-limit answer cannot hold it, it is sent as one additional
+  compact message rather than truncating the answer. Link offsets are computed
+  in UTF-16 against the final rendered text, so Persian text, bidi isolation,
+  emoji surrogate pairs and provenance-marker insertion stay exact.
+- **Hybrid**: unchanged. Its normal reply remains plain as before, and stored
+  sources remain available through the Helper companion Sources button.
+
+### Regression coverage and validation
+
+- `tests/test_chat_interaction_modes.py` now verifies: Replace bodies omit
+  source headings/URLs/notes while records remain for Sources and follow-ups;
+  Replace edits suppress previews and keep the 3+2 keyboard; default Edit shows
+  compact text links with exact UTF-16 entity offsets under Persian RTL layout
+  and emoji, no raw URLs and no previews; long Edit answers preserve all answer
+  chunks and show the compact source block within `SAFE_LIMIT`; and Hybrid's
+  normal reply behavior is unchanged.
+- Focused source/presentation/callback batch (`test_chat_interaction_modes.py`,
+  `test_ai_presentation_redesign.py`, `test_67_ai_output_pipeline.py`,
+  `test_media_scope_and_delivery.py`, `test_ai_provenance.py`,
+  `test_history_ai_tools.py`, `test_callback_latency_burst.py`,
+  `test_save_reply_panel_edit.py`): **395 passed**.
+- Full tracked suite (`python3 -m pytest -q` excluding the three pre-existing
+  untracked old-branch files noted in section 7): **8,755 passed, 27 skipped,
+  3 warnings** in **171.49s**.
+- `python3 -m compileall -q backend tests` and `git diff --check`: exit 0.
+- Live Telegram verification of actual text-link rendering and preview
+  suppression was not possible here; tests use fake Telethon events and assert
+  the emitted `formatting_entities`, UTF-16 offsets and `link_preview=False`.

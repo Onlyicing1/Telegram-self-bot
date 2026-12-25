@@ -1240,9 +1240,14 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                         chunks=delivery_result.chunks_delivered
                     )
             else:
+                # Default Edit has no Sources button, so the compact source
+                # list stays visible in the answer message itself.
+                from backend.ai import chat_interaction
+                edit_sources = chat_interaction.extract_sources(result)
                 async with ai_latency.stage("telegram_delivery") as delivery_span:
                     delivery_result = await deliver_response(
                         event, display_prompt, response_text, show_question,
+                        sources=edit_sources,
                     )
                     delivery_span.add_meta(
                         chunks=delivery_result.chunks_delivered

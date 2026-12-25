@@ -102,7 +102,6 @@ INLINE_ID_WAIT_S = 8.0
 #: One Telegram message may not exceed 4096 UTF-16 units; the shared delivery
 #: renderer reserves a safe margin (SAFE_LIMIT) including the provenance mark.
 SINGLE_MESSAGE_LIMIT = delivery_mod.SAFE_LIMIT
-SOURCE_BLOCK_MAX_UNITS = 1500
 QUESTION_LAYOUT_MAX_UNITS = 1800
 SUMMARIZER_TIMEOUT_S = 25.0
 
@@ -850,7 +849,9 @@ async def _edit_inline_message(
         return False
     try:
         result = await _rpc(
-            target.edit_message(inline_id, text=text, buttons=buttons),
+            target.edit_message(
+                inline_id, text=text, buttons=buttons, link_preview=False,
+            ),
             label="ai_interaction.inline_edit",
         )
         if result is False:
@@ -1127,35 +1128,6 @@ def _fitted_question(
     return _trim_text(text, 40)
 
 
-def _source_block(sources: Any, max_units: int) -> str:
-    items = normalize_sources(sources)
-    if not items:
-        return ""
-    limit = max(0, int(max_units))
-    lines: list[str] = []
-    omitted = 0
-    total = len(items)
-    for index, source in enumerate(items, 1):
-        title = " ".join(str(source.get("title") or "").split())[:70]
-        url = str(source.get("url") or "")
-        line = f"{index}. {title} — {url}" if title else f"{index}. {url}"
-        candidate = "Sources\n" + "\n".join(lines + [line])
-        if _utf16_units(candidate) > limit:
-            omitted = total - (index - 1)
-            break
-        lines.append(line)
-    else:
-        omitted = 0
-    if not lines:
-        return ""
-    if omitted > 0:
-        note = f"+{omitted} more in Sources"
-        candidate = "Sources\n" + "\n".join(lines + [note])
-        if _utf16_units(candidate) <= limit:
-            lines.append(note)
-    return "Sources\n" + "\n".join(lines)
-
-
 def _summary_units(text: str) -> list[str]:
     units: list[str] = []
     for raw_line in str(text or "").splitlines():
@@ -1271,13 +1243,14 @@ async def build_single_message_text(
     limit: int = SINGLE_MESSAGE_LIMIT,
     summarizer: Any = None,
 ) -> str:
-    """Render answer + sources into ONE message within the Telegram limit.
+    """Render an answer into ONE message within the Telegram limit.
 
-    Preserves the exact Replace-mode RTL connector layout. When the complete
-    text does not fit, it is summarized (provider first, deterministic
-    extractive fallback second) so the main answer, important findings and
-    source references stay in the same message. Never splits into extra
-    messages and never blindly truncates.
+    Preserves the exact Replace-mode RTL connector layout. Source records are
+    intentionally not rendered in the Replace body: the stored Sources button
+    and follow-up actions keep them available. When the complete text does not
+    fit, it is summarized (provider first, deterministic extractive fallback
+    second) so the main answer and important findings stay in the same
+    message. Never splits into extra messages and never blindly truncates.
     """
     limit = max(600, int(limit or SINGLE_MESSAGE_LIMIT))
     answer = str(answer_text or "").strip() or "Response delivered."
@@ -1297,10 +1270,7 @@ async def build_single_message_text(
     except Exception:
         overhead = 0
     available = max(80, limit - overhead - 80)
-    source_block = _source_block(
-        sources, min(SOURCE_BLOCK_MAX_UNITS, max(0, available // 3)),
-    )
-    full_raw = answer + (f"\n\n{source_block}" if source_block else "")
+    full_raw = answer
     try:
         rendered = render(full_raw)
     except Exception:
@@ -1308,7 +1278,7 @@ async def build_single_message_text(
     if rendered and _utf16_units(rendered) <= limit:
         return rendered
 
-    answer_budget = max(80, available - _utf16_units(source_block) - 20)
+    answer_budget = max(80, available - 20)
     if summarizer is not None:
         for factor in (1.0, 0.75, 0.55):
             target = max(80, int(answer_budget * factor))
@@ -1321,7 +1291,7 @@ async def build_single_message_text(
             summary = _extractive_summary(str(summary or ""), target) if summary else ""
             if not summary:
                 continue
-            candidate = summary + (f"\n\n{source_block}" if source_block else "")
+            candidate = summary
             try:
                 rendered = render(candidate)
             except Exception:
@@ -1332,7 +1302,7 @@ async def build_single_message_text(
     budget = answer_budget
     while budget >= 60:
         summary = _extractive_summary(answer, budget)
-        candidate = summary + (f"\n\n{source_block}" if source_block else "")
+        candidate = summary
         try:
             rendered = render(candidate)
         except Exception:
@@ -1346,14 +1316,9 @@ async def build_single_message_text(
             user_message, show,
             max_units=max(80, int(QUESTION_LAYOUT_MAX_UNITS * question_factor)),
         )
-        compact_sources = _source_block(
-            sources, min(SOURCE_BLOCK_MAX_UNITS, max(0, limit // 5)),
-        )
         for candidate_budget in (max(80, available // 2), 160, 80, 40):
             summary = _extractive_summary(answer, candidate_budget)
-            candidate = summary + (
-                f"\n\n{compact_sources}" if compact_sources else ""
-            )
+            candidate = summary
             try:
                 rendered = render(candidate)
             except Exception:
@@ -1974,7 +1939,13 @@ async def _edit_reply_message(
     """
     if event is not None and hasattr(event, "edit"):
         from backend.helper.panels import _safe_edit
-        return await _safe_edit(event, text, rows or [], chat_id, message_id)
+        link_preview = None
+        if isinstance(record, dict) and record.get("mode") != chat_modes.MODE_HYBRID:
+            link_preview = False
+        return await _safe_edit(
+            event, text, rows or [], chat_id, message_id,
+            link_preview=link_preview,
+        )
     mode = record.get("mode") if isinstance(record, dict) else None
     if mode != chat_modes.MODE_HYBRID:
         inline_id = _unpack_inline_id(
@@ -2184,7 +2155,13 @@ async def _edit_followup_message(
         )
     if event is not None and hasattr(event, "edit"):
         from backend.helper.panels import _safe_edit
-        return await _safe_edit(event, text, rows or [], chat_id, message_id)
+        link_preview = None
+        if isinstance(record, dict) and record.get("mode") != chat_modes.MODE_HYBRID:
+            link_preview = False
+        return await _safe_edit(
+            event, text, rows or [], chat_id, message_id,
+            link_preview=link_preview,
+        )
     return False
 
 

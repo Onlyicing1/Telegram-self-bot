@@ -182,7 +182,7 @@ class _HelperClient:
         self.sent.append(item)
         return SimpleNamespace(id=item["id"], chat_id=chat_id)
 
-    async def edit_message(self, peer, msg_id=None, text=None, buttons=None):
+    async def edit_message(self, peer, msg_id=None, text=None, buttons=None, **kwargs):
         if isinstance(
             peer,
             (tl_types.InputBotInlineMessageID, tl_types.InputBotInlineMessageID64),
@@ -197,6 +197,8 @@ class _HelperClient:
                 "inline_id": peer,
                 "message_id": inline_engine.inline_message_message_id(peer),
                 "text": body, "buttons": buttons,
+                "link_preview": kwargs.get("link_preview"),
+                "formatting_entities": kwargs.get("formatting_entities"),
             })
             return True
         if self.edit_exception is not None:
@@ -208,6 +210,8 @@ class _HelperClient:
         self.edits.append({
             "chat_id": chat_id, "peer": peer, "message_id": msg_id,
             "text": text, "buttons": buttons,
+            "link_preview": kwargs.get("link_preview"),
+            "formatting_entities": kwargs.get("formatting_entities"),
         })
 
     async def delete_messages(self, peer, ids):
@@ -260,6 +264,7 @@ class _Event:
         self.edits: list = []
         self.edit_calls: list[dict] = []
         self.replies: list = []
+        self.reply_calls: list[dict] = []
         self.reply_ids: list[int] = []
         self.deleted = 0
         self.events = events if events is not None else []
@@ -267,12 +272,13 @@ class _Event:
 
     async def edit(self, text=None, buttons=None, **kwargs):
         self.edits.append(text)
-        self.edit_calls.append({"text": text, "buttons": buttons})
+        self.edit_calls.append({"text": text, "buttons": buttons, **kwargs})
         if text and isinstance(text, str):
             self.events.append("original_edit")
 
     async def reply(self, text=None, buttons=None, **kwargs):
         self.replies.append(text)
+        self.reply_calls.append({"text": text, "buttons": buttons, **kwargs})
         self._reply_next += 1
         self.reply_ids.append(self._reply_next)
         self.events.append("original_reply")
@@ -362,7 +368,7 @@ class _InlineRouterEvent:
 
     async def edit(self, text=None, buttons=None, **kwargs):
         self.edits.append(text)
-        self.edit_calls.append({"text": text, "buttons": buttons})
+        self.edit_calls.append({"text": text, "buttons": buttons, **kwargs})
         self.order.append("edit")
 
 
@@ -908,6 +914,9 @@ async def test_hybrid_preserves_original_delivers_reply_and_companion(
     assert event.edits == []
     assert len(event.replies) == 1
     assert "Hybrid normal answer" in event.replies[0]
+    assert "Sources" not in event.replies[0]
+    assert "formatting_entities" not in event.reply_calls[0]
+    assert "link_preview" not in event.reply_calls[0]
     assert client.deleted == []
     assert helper.sent, "companion panel must be sent through Helper Bot"
     companion = helper.sent[0]
@@ -1148,8 +1157,11 @@ async def test_sources_survive_reload_and_keep_real_urls(monkeypatch, _state):
     ]
     text, rows = chat_interaction.reply_answer_text(loaded), chat_interaction.reply_answer_rows(loaded)
     assert "Callback answer" in text
-    assert "https://example.com/a" in text
-    assert "Sources" in text
+    assert "Sources" not in text
+    assert "https://example.com/a" not in text
+    assert "https://example.org/b" not in text
+    assert "https://fetched.example/final" not in text
+    assert "more in Sources" not in text
     assert _button_urls(rows) == []
     assert [len(row) for row in _button_rows(rows)] == [3, 2]
     _sources_text, source_rows = chat_interaction.reply_sources_view(loaded, 0)
@@ -1883,9 +1895,11 @@ async def test_replace_renders_exact_rtl_connector_layout_and_buttons(
         "\u200c\u200f│\u2069\n"
         "\u200c\u200f┘─ پاسخ من\u2069"
     )
-    assert "Sources" in visible
-    assert "https://example.com/a" in visible
-    assert "https://fetched.example/final" in visible
+    assert "Sources" not in visible
+    assert "https://example.com/a" not in visible
+    assert "https://fetched.example/final" not in visible
+    assert "more in Sources" not in visible
+    assert helper.inline_edits[-1]["link_preview"] is False
     labels = _button_texts(panel["buttons"])
     assert any("Sources" in label for label in labels)
     assert any("Continue Search" in label for label in labels)
@@ -1931,8 +1945,8 @@ async def test_replace_multiline_persian_answer_keeps_lines_lists_and_rtl_marks(
     assert lines[7] == "    \u200c\u200fخط آخر\u2069"
     assert "┘─" in visible and "─┘" not in visible
     assert "└─" not in visible
-    assert "Sources" in visible
-    assert "https://example.com/a" in visible
+    assert "Sources" not in visible
+    assert "https://example.com/a" not in visible
 
 
 @pytest.mark.asyncio
@@ -2031,7 +2045,10 @@ async def test_consecutive_tool_progress_edits_and_final_keep_keyboard_and_callb
         assert edit["inline_id"].id == panel_id
         _assert_compact_answer_keyboard(edit["buttons"], rid)
     assert "Final answer after tools" in helper.inline_edits[-1]["text"]
-    assert "https://example.com/a" in helper.inline_edits[-1]["text"]
+    assert "Sources" not in helper.inline_edits[-1]["text"]
+    assert "https://example.com/a" not in helper.inline_edits[-1]["text"]
+    assert "https://fetched.example/final" not in helper.inline_edits[-1]["text"]
+    assert all(edit["link_preview"] is False for edit in helper.inline_edits)
     assert client.edits == [] and client.sent == [] and helper.sent == []
 
     # The keyboard on the same message stays functional after every edit.
@@ -2137,9 +2154,11 @@ async def test_execute_with_many_tool_progress_edits_and_summary_keeps_keyboard(
     assert final["message_id"] == panel_id
     assert final["inline_id"].id == panel_id
     assert "Main answer" in final["text"]
-    assert "Sources" in final["text"]
-    assert "https://example.com/a" in final["text"]
-    assert "https://fetched.example/final" in final["text"]
+    assert "Sources" not in final["text"]
+    assert "https://example.com/a" not in final["text"]
+    assert "https://fetched.example/final" not in final["text"]
+    assert "more in Sources" not in final["text"]
+    assert final["link_preview"] is False
     assert len(final["text"].encode("utf-16-le")) // 2 <= chat_interaction.SINGLE_MESSAGE_LIMIT
     _assert_compact_answer_keyboard(final["buttons"], rid)
     assert event.edits == [] and event.replies == []
@@ -2196,9 +2215,9 @@ async def test_long_response_is_summarized_into_same_message(monkeypatch, _state
     text = helper.inline_edits[0]["text"]
     assert len(text.encode("utf-16-le")) // 2 <= chat_interaction.SINGLE_MESSAGE_LIMIT
     assert "Short summary: main answer and key findings." in text
-    assert "Sources" in text
-    assert "https://example.com/a" in text
-    assert "https://fetched.example/final" in text
+    assert "Sources" not in text
+    assert "https://example.com/a" not in text
+    assert "https://fetched.example/final" not in text
     record = await chat_interaction.get_request(handle.request_id)
     assert record["status"] == "completed"
     assert len(record["rendered_chunks"]) == 1
@@ -2241,8 +2260,9 @@ async def test_long_response_deterministic_fallback_keeps_findings_and_sources(
     assert "Main answer first sentence." in visible
     assert "finding 0" in visible
     assert "…" in visible
-    assert "Sources" in visible
-    assert "https://example.com/a" in visible
+    assert "Sources" not in visible
+    assert "https://example.com/a" not in visible
+    assert "more in Sources" not in visible
     assert "└─" in visible, "Replace exact directional connector layout retained"
     record = await chat_interaction.get_request(handle.request_id)
     assert record["status"] == "completed"
@@ -2638,8 +2658,11 @@ async def test_continue_search_actual_callback_payload_runs_ai_and_edits_same_me
     assert any("Searching" in edit["text"] for edit in new_edits)
     final = new_edits[-1]
     assert "Expanded research answer" in final["text"]
-    assert "https://example.com/a" in final["text"]
-    assert "https://new.example/x" in final["text"]
+    assert "Sources" not in final["text"]
+    assert "https://example.com/a" not in final["text"]
+    assert "https://new.example/x" not in final["text"]
+    assert "more in Sources" not in final["text"]
+    assert all(edit["link_preview"] is False for edit in new_edits)
     assert client.sent == [] and helper.sent == [] and client.edits == []
     assert len(client.inline_sent) == 1
 
@@ -2647,6 +2670,13 @@ async def test_continue_search_actual_callback_payload_runs_ai_and_edits_same_me
     assert record["response_text"] == "Expanded research answer"
     assert record["status"] == "completed"
     assert [source["url"] for source in record["sources"]] == [
+        "https://example.com/a",
+        "https://example.org/b",
+        "https://fetched.example/final",
+        "https://new.example/x",
+    ]
+    _sources_text, source_rows = chat_interaction.reply_sources_view(record, 0)
+    assert _button_urls(source_rows) == [
         "https://example.com/a",
         "https://example.org/b",
         "https://fetched.example/final",
@@ -2692,7 +2722,10 @@ async def test_answer_is_wrong_actual_callback_payload_runs_correction_and_edits
         _assert_compact_answer_keyboard(edit["buttons"], rid)
     final = new_edits[-1]
     assert "Corrected final answer" in final["text"]
-    assert "https://example.com/a" in final["text"]
+    assert "Sources" not in final["text"]
+    assert "https://example.com/a" not in final["text"]
+    assert "https://fetched.example/final" not in final["text"]
+    assert all(edit["link_preview"] is False for edit in new_edits)
     assert client.sent == [] and helper.sent == [] and client.edits == []
     assert len(client.inline_sent) == 1
 
@@ -2850,3 +2883,167 @@ async def test_followup_engine_failure_restores_previous_answer_and_logs_safe_st
     assert "Callback answer" in record["response_text"]
     assert record["status"] == "completed"
     assert len(client.inline_sent) == 1
+
+
+# ── source presentation by interaction mode ─────────────────────────────────
+
+
+def _decode_utf16_slice(text: str, offset: int, length: int) -> str:
+    raw = text.encode("utf-16-le")
+    return raw[offset * 2:(offset + length) * 2].decode("utf-16-le")
+
+
+@pytest.mark.asyncio
+async def test_default_edit_renders_compact_text_link_sources_with_persian_offsets(
+    monkeypatch, _state,
+):
+    result = EngineResult(
+        success=True,
+        provider="dummy",
+        model="dummy",
+        response="پاسخ فارسی با یک یافته مهم.",
+        metadata={
+            "tool_results": [{
+                "tool_name": "web_search",
+                "success": True,
+                "data": {
+                    "results": [
+                        {
+                            "title": "منبع اول",
+                            "url": "https://example.com/very/long/path/first",
+                        },
+                        {
+                            "title": "منبع دوم",
+                            "url": "https://example.org/second",
+                        },
+                        {
+                            "title": "https://raw-title.example/very/long/title",
+                            "url": "https://raw-title.example/page",
+                        },
+                    ],
+                },
+            }],
+        },
+    )
+    event, _client, _engine, _store = await _drive_execute(
+        monkeypatch, result, mode="default-edit", prompt="سؤال فارسی",
+    )
+    final_call = event.edit_calls[-1]
+    text = final_call["text"]
+    labels = ["منبع اول", "منبع دوم", "raw-title.example"]
+    urls = [
+        "https://example.com/very/long/path/first",
+        "https://example.org/second",
+        "https://raw-title.example/page",
+    ]
+    assert "پاسخ فارسی" in text
+    assert "Sources" in text
+    assert "more in Sources" not in text
+    for label in labels:
+        assert label in text
+    for url in urls:
+        assert url not in text
+    assert final_call["link_preview"] is False
+    entities = final_call.get("formatting_entities") or []
+    assert len(entities) == len(urls)
+    for entity, label, url in zip(entities, labels, urls):
+        assert isinstance(entity, tl_types.MessageEntityTextUrl)
+        assert entity.url == url
+        assert _decode_utf16_slice(text, entity.offset, entity.length) == label
+
+
+@pytest.mark.asyncio
+async def test_edit_source_link_offsets_survive_rtl_layout_and_emoji():
+    from backend.ai.tools import delivery
+
+    calls: list[dict] = []
+
+    async def edit(text, **kwargs):
+        calls.append({"kind": "edit", "text": text, **kwargs})
+        return SimpleNamespace(id=MSG)
+
+    async def reply(text, **kwargs):
+        calls.append({"kind": "reply", "text": text, **kwargs})
+        return SimpleNamespace(id=MSG + len(calls))
+
+    event = SimpleNamespace(edit=edit, reply=reply)
+    sources = [
+        {"title": "خبر فارسی 😀", "url": "https://news.example/very/long/path"},
+        {"title": "", "url": "https://www.domain.example/page"},
+    ]
+    answer = "پاسخ فارسی با جزئیات 😀 و ادامه."
+    question = "سؤال فارسی\nخط دوم"
+    result = await delivery.deliver_response(
+        event, question, answer, True, sources=sources,
+    )
+    assert result.success is True
+    assert len(calls) == 1
+    call = calls[0]
+    text = call["text"]
+    assert call["kind"] == "edit"
+    assert call["link_preview"] is False
+    assert "https://news.example/very/long/path" not in text
+    assert "https://www.domain.example/page" not in text
+    labels = ["خبر فارسی 😀", "domain.example"]
+    entities = call.get("formatting_entities") or []
+    assert len(entities) == 2
+    for entity, label, url in zip(
+        entities, labels, [s["url"] for s in sources],
+    ):
+        assert isinstance(entity, tl_types.MessageEntityTextUrl)
+        assert entity.url == url
+        assert _decode_utf16_slice(text, entity.offset, entity.length) == label
+    assert "پاسخ فارسی" in text
+    assert "سؤال فارسی" in text
+    assert "Sources" in text
+    assert "more in Sources" not in text
+
+
+@pytest.mark.asyncio
+async def test_edit_long_answer_preserves_chunks_and_keeps_sources_visible():
+    from backend.ai.tools import delivery
+
+    calls: list[dict] = []
+
+    async def edit(text, **kwargs):
+        calls.append({"kind": "edit", "text": text, **kwargs})
+        return SimpleNamespace(id=MSG)
+
+    async def reply(text, **kwargs):
+        calls.append({"kind": "reply", "text": text, **kwargs})
+        return SimpleNamespace(id=MSG + len(calls))
+
+    event = SimpleNamespace(edit=edit, reply=reply)
+    long_answer = "Main answer first line.\n" + "\n".join(
+        f"- finding {i}: " + ("detail " * 30) for i in range(120)
+    )
+    sources = [
+        {"title": "Long Source", "url": "https://long.example/path"},
+        {"title": "Second", "url": "https://second.example/page"},
+    ]
+    result = await delivery.deliver_response(
+        event, "Question", long_answer, False, sources=sources,
+    )
+    assert result.success is True
+    texts = [call["text"] for call in calls]
+    assert len(texts) == result.total_chunks >= 2
+    assert "Main answer first line." in texts[0]
+    assert "finding 0" in "\n".join(texts)
+    assert "finding 119" in "\n".join(texts)
+    for call in calls:
+        assert len(call["text"].encode("utf-16-le")) // 2 <= delivery.SAFE_LIMIT
+        assert call["link_preview"] is False
+        assert "https://long.example/path" not in call["text"]
+        assert "https://second.example/page" not in call["text"]
+    final = calls[-1]
+    assert "Sources" in final["text"]
+    assert "Long Source" in final["text"]
+    assert "Second" in final["text"]
+    entities = final.get("formatting_entities") or []
+    assert len(entities) == 2
+    for entity, source in zip(entities, sources):
+        assert isinstance(entity, tl_types.MessageEntityTextUrl)
+        assert entity.url == source["url"]
+        assert _decode_utf16_slice(
+            final["text"], entity.offset, entity.length,
+        ) == source["title"]
