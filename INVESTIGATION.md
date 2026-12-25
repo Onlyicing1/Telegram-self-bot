@@ -469,3 +469,54 @@ the self client. The remaining causes of the observed live behavior were:
   passed, 27 skipped** in **207.09s** (exit 0).
 - `compileall -q backend tests` and `git diff --check`: exit 0.
 - Live Telegram verification was not possible here.
+
+## K. Continue Search / Answer Is Wrong callback failure (2026-12-25)
+
+### K.1 Button trace and proven root cause
+
+- **Continue Search**: final keyboard data is
+  `action:ai_reply_continue:<rid>` (`reply_answer_rows`). Router
+  `_handle_action` passes `extra="<rid>"` to `_ai_reply_continue_action`.
+  That handler called `_parse_request_extra(extra, with_value=True)`; the helper
+  requires `request_id:value` and returned `(None, "")` for a lone request id.
+  The handler returned before request lookup/ownership validation, status edit,
+  AI execution and final inline edit. Even with parsing fixed, the old
+  `continue_reply_search` only called `reply_continue_view`, which asked the
+  user to send a new message and never invoked the AI engine.
+- **Answer Is Wrong**: final keyboard data is
+  `action:ai_reply_wrong:<rid>`. It failed at the same payload parser and had
+  the same early return. Its old `mark_reply_wrong` only rendered
+  `reply_wrong_view` asking for a new correction message; no correction request
+  or in-place answer replacement existed.
+- **Evidence gap in old tests**: callback tests called the action handlers with
+  `f"{rid}:"` (trailing colon), a payload the real keyboard never emits. The new
+  regressions read the actual button data from the delivered final keyboard and
+  send it through the registered callback router.
+- **Related finding**: `ai_reply_close` also used the value-requiring parser for
+  `action:ai_reply_close:<rid>`; fixed with the same one-argument request-id
+  parsing so Dismiss remains functional.
+
+### K.2 Fix behavior
+
+- `ai_chat_mode.py` one-argument actions accept the actual `<rid>` payload and
+  pass the existing engine; the callback gate still acknowledges first.
+- `chat_interaction.py` runs Continue Search and Answer Is Wrong through the
+  existing `engine.execute` pipeline (Dispatcher, ToolRegistry, ToolExecutor,
+  config restore, concurrency limiter) in a guarded background task. Prompts
+  include original question, previous answer and stored source URLs. Progress
+  and final edits keep the same inline message and 3+2 keyboard; final text
+  uses the shared Replace RTL renderer and preserves/merges real sources.
+  Duplicate in-flight clicks are ignored with a log; closed/missing/expired
+  requests show a safe notice with keyboard intact and never run AI. Failures
+  restore the previous answer and log request/action/stage with exception type
+  and sanitized trace only.
+- Regression coverage in `tests/test_chat_interaction_modes.py` clicks the
+  actual payloads through the real callback router and asserts acknowledgment
+  order, AI request contents, same-message edit, keyboard, sources, no extra
+  messages, duplicate/expired handling and safe failure logs.
+
+### K.3 Verification limits
+
+- No live Telegram callback click, Helper inline edit, or production
+  provider/tool execution was verified. Focused tests prove application
+  behavior against fakes only; remote live behavior remains unverified.

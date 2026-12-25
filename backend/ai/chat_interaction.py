@@ -112,6 +112,8 @@ _lock = asyncio.Lock()
 _loaded = False
 _readable = False
 _cache: dict[str, dict[str, Any]] = {}
+_followups_inflight: set[str] = set()
+_followup_tasks: dict[str, asyncio.Task] = {}
 
 
 def _now() -> str:
@@ -441,6 +443,11 @@ async def ensure_loaded() -> None:
 
 def reset_for_tests() -> None:
     global _loaded, _readable, _cache
+    for task in list(_followup_tasks.values()):
+        if not task.done():
+            task.cancel()
+    _followup_tasks.clear()
+    _followups_inflight.clear()
     _loaded = False
     _readable = False
     _cache = _empty_cache()
@@ -1450,44 +1457,6 @@ def reply_answer_rows(record: dict[str, Any]) -> list:
     return builder.build()
 
 
-def reply_continue_view(record: dict[str, Any]) -> tuple[str, list]:
-    from backend.helper import InlinePanelBuilder
-
-    rid = str(record.get("id") or "")
-    prompt = _prompt_excerpt(record.get("prompt") or record.get("display_prompt") or "")
-    body = _styled_body(
-        "**Continue Search**\n\n"
-        f"**Previous request**\n{prompt}\n\n"
-        "Send the next search request as a new message. "
-        "The previous answer stays stored here."
-    )[0]
-    builder = InlinePanelBuilder()
-    builder.add_buttons(
-        (sym.label(sym.OP_BACK, "Back to answer"), f"action:ai_reply_view:{rid}:answer"),
-        (sym.label(sym.STATE_WARNING, "Answer Is Wrong"), f"action:ai_reply_wrong:{rid}"),
-        (sym.label(sym.OP_CLOSE, "Dismiss"), f"action:ai_reply_close:{rid}"),
-    )
-    return body, builder.build()
-
-
-def reply_wrong_view(record: dict[str, Any]) -> tuple[str, list]:
-    from backend.helper import InlinePanelBuilder
-
-    rid = str(record.get("id") or "")
-    body = _styled_body(
-        "**Answer Is Wrong**\n\n"
-        "Send a new message with the correction or the part that is wrong. "
-        "This answer stays stored here."
-    )[0]
-    builder = InlinePanelBuilder()
-    builder.add_buttons(
-        (sym.label(sym.OP_BACK, "Back to answer"), f"action:ai_reply_view:{rid}:answer"),
-        (sym.label(sym.OP_SEARCH, "Continue Search"), f"action:ai_reply_continue:{rid}"),
-        (sym.label(sym.OP_CLOSE, "Dismiss"), f"action:ai_reply_close:{rid}"),
-    )
-    return body, builder.build()
-
-
 def reply_mode_view(record: dict[str, Any], notice: str = "") -> tuple[str, list]:
     from backend.helper import InlinePanelBuilder
 
@@ -2140,43 +2109,428 @@ async def close_reply_request(
     return True, "Dismissed."
 
 
-async def continue_reply_search(
-    request_id: str, chat_id: int, message_id: int,
-    *, event: Any = None,
+_FOLLOWUP_ACTIONS: dict[str, dict[str, str]] = {
+    "continue_search": {
+        "progress": "Searching for more sources...",
+        "failure_note": "Search continuation failed — the previous answer is unchanged.",
+    },
+    "answer_is_wrong": {
+        "progress": "Re-checking the answer...",
+        "failure_note": "Correction failed — the previous answer is unchanged.",
+    },
+}
+
+
+def _followup_action_spec(action: str) -> dict[str, str]:
+    return _FOLLOWUP_ACTIONS.get(action) or _FOLLOWUP_ACTIONS["continue_search"]
+
+
+def _followup_prompt(record: dict[str, Any], action: str) -> str:
+    prompt = str(record.get("prompt") or "")[:3000]
+    previous = str(record.get("response_text") or "").strip()
+    if not previous:
+        previous = reply_answer_text(record)
+    previous = previous[:3000]
+    sources = normalize_sources(record.get("sources") or [])
+    source_lines = [
+        f"- {item['title']}: {item['url']}" for item in sources[:8]
+    ]
+    source_block = "\n".join(source_lines)[:1500] or "None stored."
+    if action == "answer_is_wrong":
+        instruction = (
+            "The owner marked the previous answer as WRONG. Re-check it carefully "
+            "using the original request, the previous answer, and the stored source "
+            "context. Verify the claims with reliable sources, correct any mistakes, "
+            "and return one complete corrected answer with the source URLs you used."
+        )
+    else:
+        instruction = (
+            "Continue the research for the original request below. Use the previous "
+            "answer and the stored source context. Search for additional reliable "
+            "sources, add important details that were missed, correct anything "
+            "unsupported, and return one complete updated answer with the source URLs "
+            "you used."
+        )
+    return (
+        f"{instruction}\n\n"
+        f"Original request:\n{prompt}\n\n"
+        f"Previous answer:\n{previous}\n\n"
+        f"Stored source context:\n{source_block}"
+    )
+
+
+async def _edit_followup_message(
+    event: Any, chat_id: int, message_id: int, text: str,
+    rows: list | None, *, request_id: str, record: Any, stage: str,
 ) -> bool:
-    """Show the Continue Search prompt on the exact final Helper message."""
-    record = await get_request(request_id)
-    if record is None or record.get("closed"):
+    """Edit the exact response message on the path that can address it."""
+    mode = record.get("mode") if isinstance(record, dict) else None
+    if mode != chat_modes.MODE_HYBRID:
+        inline_id = _unpack_inline_id(
+            record.get("inline_message_id") if isinstance(record, dict) else ""
+        )
+        if inline_id is not None:
+            return await _edit_inline_message(
+                inline_id, text, rows=rows or [],
+                request_id=request_id, stage=stage,
+            )
+    if mode == chat_modes.MODE_HYBRID:
+        target_chat = (
+            _safe_int(record.get("helper_chat_id")) or _safe_int(chat_id)
+        )
+        return await _edit_helper_message(
+            target_chat, _safe_int(message_id), text, rows or [],
+            request_id=request_id, stage=stage,
+        )
+    if event is not None and hasattr(event, "edit"):
+        from backend.helper.panels import _safe_edit
+        return await _safe_edit(event, text, rows or [], chat_id, message_id)
+    return False
+
+
+def _followup_notice_record(
+    record: dict[str, Any] | None, request_id: str, chat_id: int,
+) -> dict[str, Any]:
+    if isinstance(record, dict) and record.get("id") == request_id:
+        return record
+    return {
+        "id": request_id,
+        "chat_id": _safe_int(chat_id),
+        "mode": chat_modes.MODE_REPLACE,
+        "sources": [],
+        "rendered_chunks": [],
+    }
+
+
+async def _show_followup_expired(
+    request_id: str, chat_id: int, message_id: int,
+    *, action: str, event: Any = None, reason: str = "not_found",
+) -> bool:
+    logger.warning(
+        "[AI_INTERACTION] request=%s stage=followup_expired action=%s "
+        "reason=%s chat=%s msg=%s",
+        request_id or "-", action, reason,
+        _safe_int(chat_id), _safe_int(message_id),
+    )
+    existing = await get_request(request_id)
+    base = _followup_notice_record(existing, request_id, chat_id)
+    text = _styled_body(
+        f"{sym.STATE_FAILED} This response is no longer available. "
+        "Send the question again."
+    )[0]
+    return await _edit_followup_message(
+        event, chat_id, message_id, text, reply_answer_rows(base),
+        request_id=request_id, record=base, stage="followup_expired_edit",
+    )
+
+
+async def _restore_followup_answer(
+    record: dict[str, Any], chat_id: int, message_id: int,
+    request_id: str, *, action: str, event: Any = None,
+    note: str | None = None, stage: str | None = None,
+) -> None:
+    spec = _followup_action_spec(action)
+    label = note or spec["failure_note"]
+    text = f"{reply_answer_text(record)}\n\n_{sym.STATE_FAILED} {label}_"
+    await _edit_followup_message(
+        event, chat_id, message_id, text, reply_answer_rows(record),
+        request_id=request_id, record=record,
+        stage=stage or f"followup_restore_{action}",
+    )
+
+
+def _log_followup_result_failure(
+    request_id: str, action: str, result: Any,
+) -> None:
+    metadata = getattr(result, "metadata", None) if result is not None else None
+    if not isinstance(metadata, dict):
+        metadata = {}
+    failure_type = _bounded_text(str(metadata.get("failure_type") or ""), 64)
+    finish_state = _bounded_text(str(metadata.get("finish_state") or ""), 64)
+    logger.warning(
+        "[AI_INTERACTION] request=%s stage=followup_engine action=%s "
+        "failed exc=EngineFailure failure_type=%s finish_state=%s",
+        request_id, action, failure_type or "-", finish_state or "-",
+    )
+
+
+async def _execute_reply_followup(
+    record: dict[str, Any], request_id: str, chat_id: int, message_id: int,
+    action: str, engine: Any, event: Any = None,
+) -> bool:
+    spec = _followup_action_spec(action)
+    prompt = str(record.get("prompt") or "")
+    display_prompt = str(record.get("display_prompt") or prompt)
+    last_status = ""
+
+    async def _status(status: str) -> None:
+        nonlocal last_status
+        label = " ".join(str(status or "").split())[:160] or spec["progress"]
+        if label == last_status:
+            return
+        last_status = label
+        edited = await _edit_followup_message(
+            event, chat_id, message_id,
+            placeholder_text(display_prompt, label),
+            reply_answer_rows(record), request_id=request_id,
+            record=record, stage="followup_progress_edit",
+        )
+        if not edited:
+            logger.warning(
+                "[AI_INTERACTION] request=%s stage=followup_progress_edit "
+                "action=%s failed exc=EditRefused",
+                request_id, action,
+            )
+
+    await _status(spec["progress"])
+
+    try:
+        from backend.ai.conversation.context_builder import ReplyContext
+        from backend.ai.session.request import AIRequest
+        from backend.bot.handlers import ai_unified
+
+        timeout_s = float(
+            getattr(ai_unified, "_AI_EXECUTE_TIMEOUT", 240.0) or 240.0
+        )
+        request = AIRequest(
+            session_id=ai_unified._conversation_session_id(
+                _safe_int(record.get("owner_id")),
+                _safe_int(record.get("chat_id")) or _safe_int(chat_id),
+            ),
+            user_message=_followup_prompt(record, action),
+            owner_id=_safe_int(record.get("owner_id")),
+            chat_id=_safe_int(record.get("chat_id")) or _safe_int(chat_id),
+            message_id=_safe_int(record.get("message_id")),
+            reply_context=ReplyContext(),
+            timezone=getattr(ai_unified, "_tz_str", "UTC") or "UTC",
+            request_id=_new_request_id(),
+            timeout_s=timeout_s,
+            metadata={
+                "interaction_followup": action,
+                "interaction_request_id": request_id,
+            },
+        )
+        await ai_unified._restore_config(request.owner_id)
+        sem = ai_unified._get_concurrency_semaphore()
+        try:
+            await asyncio.wait_for(
+                sem.acquire(),
+                timeout=float(getattr(ai_unified, "_AI_TIMEOUT", 60.0) or 60.0),
+            )
+        except asyncio.TimeoutError as exc:
+            _log_stage_failure(
+                request_id, "followup_concurrency", exc, action=action,
+            )
+            await _restore_followup_answer(
+                record, chat_id, message_id, request_id,
+                action=action, event=event,
+            )
+            return False
+        try:
+            result = await asyncio.wait_for(
+                engine.execute(request, status_callback=_status),
+                timeout=request.timeout_s,
+            )
+        finally:
+            sem.release()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — previous answer must survive
+        _log_stage_failure(
+            request_id, f"followup_{action}", exc, action=action,
+        )
+        await _restore_followup_answer(
+            record, chat_id, message_id, request_id,
+            action=action, event=event,
+        )
         return False
+
+    response_text = str(getattr(result, "response", "") or "").strip()
+    if not getattr(result, "success", False) or not response_text:
+        _log_followup_result_failure(request_id, action, result)
+        await _restore_followup_answer(
+            record, chat_id, message_id, request_id,
+            action=action, event=event,
+        )
+        return False
+
+    merged_sources = normalize_sources(
+        list(record.get("sources") or []) + extract_sources(result)
+    )
+    try:
+        final_text = await build_single_message_text(
+            user_message=display_prompt,
+            answer_text=response_text,
+            sources=merged_sources,
+            show_question=bool(record.get("show_question")),
+            replace=True,
+            limit=SINGLE_MESSAGE_LIMIT,
+            summarizer=_make_provider_summarizer(engine),
+        )
+    except Exception as exc:  # noqa: BLE001 — answer must still be shown
+        _log_stage_failure(
+            request_id, f"followup_render_{action}", exc, action=action,
+        )
+        final_text = _trim_text(str(response_text), SINGLE_MESSAGE_LIMIT)
+
+    fields: dict[str, Any] = {
+        "status": "completed",
+        "sources": merged_sources,
+        "rendered_chunks": [final_text],
+        "response_text": response_text,
+    }
+    if record.get("mode") == chat_modes.MODE_HYBRID:
+        fields["companion_text"] = final_text
+    saved = await update_request(request_id, **fields)
+    if not saved:
+        logger.warning(
+            "[AI_INTERACTION] request=%s stage=followup_persist "
+            "action=%s failed exc=WriteRefused",
+            request_id, action,
+        )
+        await _restore_followup_answer(
+            record, chat_id, message_id, request_id,
+            action=action, event=event,
+            note="Could not save the updated answer — the previous answer is unchanged.",
+        )
+        return False
+    updated = await get_request(request_id) or {**record, **fields}
+    final_ok = await _edit_followup_message(
+        event, chat_id, message_id, final_text,
+        reply_answer_rows(updated), request_id=request_id,
+        record=updated, stage=f"followup_final_edit_{action}",
+    )
+    if not final_ok:
+        logger.warning(
+            "[AI_INTERACTION] request=%s stage=followup_final_edit "
+            "action=%s failed exc=EditRefused",
+            request_id, action,
+        )
+        await update_request(request_id, status="failed")
+        return False
+    return True
+
+
+async def _reply_followup(
+    request_id: str, chat_id: int, message_id: int,
+    *, action: str, event: Any = None, engine: Any = None,
+    background: bool = False,
+) -> bool:
+    if not _valid_request_id(request_id):
+        return await _show_followup_expired(
+            request_id, chat_id, message_id,
+            action=action, event=event, reason="invalid_request",
+        )
+    record = await get_request(request_id)
+    if record is None:
+        return await _show_followup_expired(
+            request_id, chat_id, message_id,
+            action=action, event=event, reason="not_found",
+        )
     if not _record_allowed(record, chat_id, message_id):
+        logger.warning(
+            "[AI_INTERACTION] request=%s stage=followup_rejected action=%s "
+            "failed exc=RequestBindingMismatch chat=%s msg=%s",
+            request_id, action, _safe_int(chat_id), _safe_int(message_id),
+        )
+        return False
+    if record.get("closed"):
+        return await _show_followup_expired(
+            request_id, chat_id, message_id,
+            action=action, event=event, reason="closed",
+        )
+    if request_id in _followups_inflight:
+        logger.info(
+            "[AI_INTERACTION] request=%s stage=followup_duplicate action=%s "
+            "ignored=inflight",
+            request_id, action,
+        )
         return False
     record = await _remember_callback_inline_id(
         request_id, record, event, message_id,
     )
-    await chat_modes.ensure_loaded()
-    text, rows = reply_continue_view(record)
-    return await _edit_reply_message(
-        event, chat_id, message_id, text, rows,
-        request_id=request_id, stage="callback_continue_edit", record=record,
+    if engine is None:
+        logger.warning(
+            "[AI_INTERACTION] request=%s stage=followup_engine action=%s "
+            "failed exc=EngineUnavailable",
+            request_id, action,
+        )
+        await _restore_followup_answer(
+            record, chat_id, message_id, request_id,
+            action=action, event=event,
+            note="AI engine is unavailable — the previous answer is unchanged.",
+            stage="followup_unavailable_restore",
+        )
+        return False
+    _followups_inflight.add(request_id)
+    if background:
+        async def _runner() -> None:
+            try:
+                await _execute_reply_followup(
+                    record, request_id, chat_id, message_id,
+                    action, engine, event,
+                )
+            finally:
+                _followups_inflight.discard(request_id)
+
+        coro = _runner()
+        try:
+            from backend.runtime.task_guard import guarded_create_task
+            task = guarded_create_task(
+                coro, name=f"ai:reply-followup:{action}:{request_id}",
+            )
+        except Exception as exc:  # noqa: BLE001 — never leave UI on progress
+            coro.close()
+            _followups_inflight.discard(request_id)
+            _log_stage_failure(
+                request_id, "followup_schedule", exc, action=action,
+            )
+            await _restore_followup_answer(
+                record, chat_id, message_id, request_id,
+                action=action, event=event, stage="followup_schedule_restore",
+            )
+            return False
+        _followup_tasks[request_id] = task
+
+        def _cleanup(done: asyncio.Task, rid: str = request_id) -> None:
+            if _followup_tasks.get(rid) is done:
+                _followup_tasks.pop(rid, None)
+
+        task.add_done_callback(_cleanup)
+        logger.info(
+            "[AI_INTERACTION] request=%s stage=followup_scheduled action=%s "
+            "chat=%s msg=%s",
+            request_id, action, _safe_int(chat_id), _safe_int(message_id),
+        )
+        return True
+    try:
+        return await _execute_reply_followup(
+            record, request_id, chat_id, message_id,
+            action, engine, event,
+        )
+    finally:
+        _followups_inflight.discard(request_id)
+
+
+async def continue_reply_search(
+    request_id: str, chat_id: int, message_id: int,
+    *, event: Any = None, engine: Any = None, background: bool = False,
+) -> bool:
+    """Continue research through the existing AI engine on the same message."""
+    return await _reply_followup(
+        request_id, chat_id, message_id,
+        action="continue_search", event=event, engine=engine,
+        background=background,
     )
 
 
 async def mark_reply_wrong(
     request_id: str, chat_id: int, message_id: int,
-    *, event: Any = None,
+    *, event: Any = None, engine: Any = None, background: bool = False,
 ) -> bool:
-    """Show the Answer Is Wrong prompt on the exact final Helper message."""
-    record = await get_request(request_id)
-    if record is None or record.get("closed"):
-        return False
-    if not _record_allowed(record, chat_id, message_id):
-        return False
-    record = await _remember_callback_inline_id(
-        request_id, record, event, message_id,
-    )
-    await chat_modes.ensure_loaded()
-    text, rows = reply_wrong_view(record)
-    return await _edit_reply_message(
-        event, chat_id, message_id, text, rows,
-        request_id=request_id, stage="callback_wrong_edit", record=record,
+    """Run the correction flow through the existing AI engine in place."""
+    return await _reply_followup(
+        request_id, chat_id, message_id,
+        action="answer_is_wrong", event=event, engine=engine,
+        background=background,
     )

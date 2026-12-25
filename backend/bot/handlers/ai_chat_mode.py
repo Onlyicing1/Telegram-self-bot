@@ -356,8 +356,12 @@ async def _ai_reply_set_mode_action(event, extra: str, chat_id: int):
     return None
 
 
+def _request_id_only(extra: str) -> str:
+    return (extra or "").split(":", 1)[0].strip()
+
+
 async def _ai_reply_close_action(event, extra: str, chat_id: int):
-    request_id, _rest = _parse_request_extra(extra, with_value=True)
+    request_id = _request_id_only(extra)
     if not request_id:
         return None
     msg_id = _callback_message_id(event)
@@ -370,27 +374,33 @@ async def _ai_reply_close_action(event, extra: str, chat_id: int):
 
 
 async def _ai_reply_continue_action(event, extra: str, chat_id: int):
-    request_id, _rest = _parse_request_extra(extra, with_value=True)
+    request_id = _request_id_only(extra)
     if not request_id:
         return None
     msg_id = _callback_message_id(event)
     if not msg_id:
         return None
+    from backend.bot.handlers import ai_unified
+    engine = ai_unified._get_engine()
     await chat_interaction.continue_reply_search(
-        request_id, int(chat_id or 0), msg_id, event=event,
+        request_id, int(chat_id or 0), msg_id,
+        event=event, engine=engine, background=True,
     )
     return None
 
 
 async def _ai_reply_wrong_action(event, extra: str, chat_id: int):
-    request_id, _rest = _parse_request_extra(extra, with_value=True)
+    request_id = _request_id_only(extra)
     if not request_id:
         return None
     msg_id = _callback_message_id(event)
     if not msg_id:
         return None
+    from backend.bot.handlers import ai_unified
+    engine = ai_unified._get_engine()
     await chat_interaction.mark_reply_wrong(
-        request_id, int(chat_id or 0), msg_id, event=event,
+        request_id, int(chat_id or 0), msg_id,
+        event=event, engine=engine, background=True,
     )
     return None
 

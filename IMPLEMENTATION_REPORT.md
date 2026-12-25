@@ -873,3 +873,75 @@ Inspected baseline: `origin/main` `9216a8900453e800e1dbf8b0c67d26637b686756`.
 ```
 AI_LATENCY_TRACE id=9f3a1c7d2e40 outcome=success total_ms=1619.8 stage_count=11 dropped=0 skipped=0 provider=gemini model=gemini-2.5-flash provider_calls=2 provider_retries=0 tool_calls=0 db_calls=6 db_ms=48.2 stages=telegram_update:1.8:ok,semaphore_wait:0.3:ok,config_load:12.4:ok,telegram_context:41.6:ok(messages=10),ai_history_restore:26.7:ok(depth=1,count=50),context_build:1.2:ok(depth=1),prompt_build:8.9:ok(depth=1),provider_request:1498.3:ok(depth=1,attempt=1,call=primary),conversation_update:0.6:ok(depth=1),ai_engine:1536.9:ok,telegram_delivery:26.8:ok(chunks=1)
 ```
+
+## 7. Continue Search / Answer Is Wrong callback fix (2026-12-25)
+
+### Confirmed root causes
+
+1. **Actual callback payload parse rejected both buttons before any work.**
+   `reply_answer_rows` emits `action:ai_reply_continue:<rid>` and
+   `action:ai_reply_wrong:<rid>` with no trailing colon. The existing callback
+   router splits `action:` once, so `_ai_reply_continue_action` and
+   `_ai_reply_wrong_action` receive `extra="<rid>"` and call
+   `_parse_request_extra(extra, with_value=True)`, which requires a
+   `request_id:value` split. It returned `(None, "")`, so both handlers returned
+   early with no request lookup, no status edit, no AI execution and no final
+   edit. Existing tests passed `f"{rid}:"` (a trailing colon not present in the
+   live keyboard), which masked the defect. The same parsing mismatch affected
+   `ai_reply_close` (Dismiss).
+2. **The AI execution stage was absent even after parsing.** The current
+   `continue_reply_search` only rendered `reply_continue_view` ("Send the next
+   search request as a new message"), and `mark_reply_wrong` only rendered
+   `reply_wrong_view` ("Send a new message with the correction"). Neither
+   resolved the engine, built a follow-up request, called
+   `engine.execute`/Dispatcher/ToolRegistry/ToolExecutor, or produced a new
+   answer for the inline message.
+
+### Implemented fix
+
+- `backend/bot/handlers/ai_chat_mode.py`: one-argument actions (`continue`,
+  `wrong`, `close`) parse the request id from the actual payload form (with or
+  without a trailing value separator). Continue Search and Answer Is Wrong
+  obtain the existing engine through `ai_unified._get_engine()` and schedule the
+  bounded follow-up; the callback router still acknowledges the click before
+  dispatch.
+- `backend/ai/chat_interaction.py`: removed the prompt-only Continue/Wrong
+  views. Both buttons now run `_execute_reply_followup` through the existing
+  `engine.execute` call (same Dispatcher, ToolRegistry, ToolExecutor, persisted
+  config restore and AI concurrency limiter), in a guarded background task so
+  the callback returns promptly and the panel turn is released. The request
+  prompt includes the original question, the previous answer and stored source
+  records. Progress edits and the final answer use the same inline message
+  identity (`editInlineBotMessage` for Replace, Helper edit or callback event for
+  Hybrid) and always carry `reply_answer_rows` (compact 3+2 keyboard). Final
+  text uses `build_single_message_text(..., replace=True)` to keep RTL layout,
+  source references and one-message fitting; sources merge old and new records.
+  Engine/result/edit/persist failures restore or mark the previous answer with
+  safe stage logs (`followup_*`, request/action ids, exception type and sanitized
+  trace only). Duplicate clicks while a request is in flight are ignored and
+  logged; expired/closed/missing requests show a safe notice with the keyboard
+  intact and never run AI.
+- `tests/test_chat_interaction_modes.py`: updated callback expectations and
+  added real-payload regressions through `register_callback_handlers`: Continue
+  Search and Answer Is Wrong each acknowledge before engine work, run the
+  intended AI request with original question/previous answer/sources, edit the
+  same inline message with progress and final text and a 3+2 keyboard, keep
+  sources and no new messages; duplicate click, closed request, missing request
+  and exception/failure restoration are covered with safe log assertions.
+
+### Validation
+
+- Focused `tests/test_chat_interaction_modes.py`: **60 passed**.
+- Focused callback/save regression batch (`test_chat_interaction_modes.py`,
+  `test_callback_latency_burst.py`, `test_save_reply_panel_edit.py`): **111
+  passed**.
+- Full suite (`python3 -m pytest -q` with the three pre-existing untracked
+  files excluded: `tests/test_runtime_session_terminal.py` fails collection on
+  the missing `backend.bot.client.TERMINAL_SESSION_MESSAGE`;
+  `tests/test_provider_failure_classification.py` and
+  `tests/test_settings_persistence_regressions.py` are old-branch artifacts
+  that fail on this main baseline; all three were left untouched): **8,752
+  passed, 27 skipped, 3 warnings** in **190.33s**.
+- `python3 -m compileall -q backend tests` and `git diff --check`: exit 0.
+- Live Telegram verification (real Helper callback click, inline edit delivery
+  and production provider/tool execution) was not possible in this environment.

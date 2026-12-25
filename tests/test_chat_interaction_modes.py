@@ -7,6 +7,8 @@ chat-bound idempotent callbacks through the existing registries.
 """
 from __future__ import annotations
 
+import asyncio
+import itertools
 import json
 import logging
 from types import SimpleNamespace
@@ -293,6 +295,114 @@ class _Engine:
         if status_callback is not None:
             await status_callback("Working...")
         return self._result
+
+
+class _FollowupEngine:
+    def __init__(self, results=None, *, hold=None, order=None):
+        self.results = list(results or [])
+        self.requests: list = []
+        self.calls = 0
+        self.hold = hold
+        self.order = order
+        self.started = asyncio.Event()
+        pm = MagicMock()
+        pm.get_active_name.return_value = "dummy"
+        pm.get_active.return_value = MagicMock(config=MagicMock(default_model="dummy"))
+        self.provider_manager = pm
+
+    async def execute(self, request, status_callback=None):
+        self.calls += 1
+        self.requests.append(request)
+        if self.order is not None:
+            self.order.append("engine")
+        self.started.set()
+        if status_callback is not None:
+            await status_callback("Searching the web...")
+        if self.hold is not None:
+            await self.hold.wait()
+        if self.results:
+            return self.results.pop(0)
+        return _web_result("Follow-up answer")
+
+
+class _CallbackClient:
+    def __init__(self):
+        self.handlers: dict = {}
+
+    def on(self, builder):
+        def decorator(func):
+            self.handlers[type(builder).__name__] = func
+            return func
+
+        return decorator
+
+
+_QUERY_IDS = itertools.count(1000)
+
+
+class _InlineRouterEvent:
+    """Minimal inline callback event for the real callback router."""
+
+    def __init__(self, data: str, panel_id: int, *, order=None):
+        self.data = data.encode("utf-8")
+        self.sender_id = OWNER
+        self.chat_id = 0
+        self.message_id = panel_id
+        self.query = SimpleNamespace(
+            msg_id=_inline_id_for(panel_id), query_id=next(_QUERY_IDS),
+        )
+        self.order = order if order is not None else []
+        self.answered = 0
+        self.edits: list = []
+        self.edit_calls: list = []
+
+    async def answer(self, *args, **kwargs):
+        self.answered += 1
+        self.order.append("answer")
+
+    async def edit(self, text=None, buttons=None, **kwargs):
+        self.edits.append(text)
+        self.edit_calls.append({"text": text, "buttons": buttons})
+        self.order.append("edit")
+
+
+async def _wait_followups(request_id: str | None = None, timeout: float = 2.0) -> None:
+    async def _ready() -> None:
+        while True:
+            pending_ids = (
+                {request_id} if request_id is not None
+                else set(chat_interaction._followups_inflight)
+            )
+            tasks = [
+                task for rid, task in chat_interaction._followup_tasks.items()
+                if not task.done() and (request_id is None or rid == request_id)
+            ]
+            pending_ids = {
+                rid for rid in pending_ids
+                if rid in chat_interaction._followups_inflight
+            }
+            if not pending_ids and not tasks:
+                return
+            await asyncio.sleep(0)
+
+    await asyncio.wait_for(_ready(), timeout=timeout)
+
+
+async def _click_callback_payload(data: str, panel_id: int, *, order=None):
+    from backend.helper import panels as panels_module
+
+    client = _CallbackClient()
+    panels_module.register_callback_handlers(client, OWNER)
+    event = _InlineRouterEvent(data, panel_id, order=order)
+    await client.handlers["CallbackQuery"](event)
+    return event
+
+
+def _install_followup_engine(monkeypatch, engine) -> None:
+    import backend.bot.handlers.ai_unified as ai_unified
+
+    monkeypatch.setattr(ai_unified, "_engine", engine)
+    monkeypatch.setattr(ai_unified, "_restore_config", AsyncMock(return_value=None))
 
 
 def _inline_id_for(msg_id: int, *, dc_id: int = 2, owner: int = CHAT, access_hash: int = 987654321):
@@ -983,26 +1093,41 @@ async def test_helper_callbacks_are_chat_bound_validated_and_idempotent(
     assert (await chat_modes.resolve_mode(CHAT))["mode"] == "hybrid"
     assert client.deleted == deleted_before_callbacks
 
-    # Continue Search and Answer Is Wrong edit only the exact Helper message.
-    await ai_chat_mode._ai_reply_continue_action(callback_event, f"{rid}:", CHAT)
-    assert "Continue Search" in callback_event.edits[-1]
-    assert any(
-        f"action:ai_reply_view:{rid}:answer" in d
-        for d in _button_data(callback_event.edit_calls[-1]["buttons"])
-    )
-    await ai_chat_mode._ai_reply_wrong_action(callback_event, f"{rid}:", CHAT)
-    assert "Answer Is Wrong" in callback_event.edits[-1]
+    # Continue Search and Answer Is Wrong run the existing AI engine and edit
+    # only the exact Helper message, preserving the compact 3+2 keyboard.
+    engine = _FollowupEngine([
+        _web_result("Expanded callback answer"),
+        _web_result("Corrected callback answer"),
+    ])
+    _install_followup_engine(monkeypatch, engine)
+    edits_before_followup = len(helper.inline_edits)
+    await ai_chat_mode._ai_reply_continue_action(callback_event, rid, CHAT)
+    await _wait_followups(rid)
+    assert engine.calls == 1
+    assert len(helper.inline_edits) > edits_before_followup
+    final = helper.inline_edits[-1]
+    assert final["message_id"] == helper_msg
+    assert "Expanded callback answer" in final["text"]
+    _assert_compact_answer_keyboard(final["buttons"], rid)
+
+    await ai_chat_mode._ai_reply_wrong_action(callback_event, rid, CHAT)
+    await _wait_followups(rid)
+    assert engine.calls == 2
+    final = helper.inline_edits[-1]
+    assert final["message_id"] == helper_msg
+    assert "Corrected callback answer" in final["text"]
+    _assert_compact_answer_keyboard(final["buttons"], rid)
     assert helper.edits == []
 
     # Dismiss is chat-bound and idempotent. The Self-Bot deletes the inline
     # message it sent; the Helper Bot is not asked to delete in the chat.
-    await ai_chat_mode._ai_reply_close_action(callback_event, f"{rid}:", OTHER_CHAT)
+    await ai_chat_mode._ai_reply_close_action(callback_event, rid, OTHER_CHAT)
     assert client.deleted == deleted_before_callbacks
-    await ai_chat_mode._ai_reply_close_action(callback_event, f"{rid}:", CHAT)
+    await ai_chat_mode._ai_reply_close_action(callback_event, rid, CHAT)
     assert client.deleted == deleted_before_callbacks + [(CHAT, [helper_msg])]
     assert helper.deleted == []
     assert lifecycle_mod.get_lifecycle().sessions.get(CHAT, helper_msg) is None
-    await ai_chat_mode._ai_reply_close_action(callback_event, f"{rid}:", CHAT)
+    await ai_chat_mode._ai_reply_close_action(callback_event, rid, CHAT)
     assert len(client.deleted) == len(deleted_before_callbacks) + 1
     assert (await chat_interaction.edit_reply_view(
         rid, CHAT, helper_msg, "answer",
@@ -1419,14 +1544,27 @@ async def test_live_supergroup_replace_uses_inline_panel_end_to_end(
 
     callback = _Event(chat_id=live_chat, message_id=placeholder_id)
     callback.message_id = placeholder_id
+    engine = _FollowupEngine([
+        _web_result("Live continued answer"),
+        _web_result("Live corrected answer"),
+    ])
+    _install_followup_engine(monkeypatch, engine)
     await ai_chat_mode._ai_reply_continue_action(
-        callback, f"{handle.request_id}:", live_chat,
+        callback, handle.request_id, live_chat,
     )
-    assert "Continue Search" in callback.edits[-1]
+    await _wait_followups(handle.request_id)
+    assert "Live continued answer" in helper.inline_edits[-1]["text"]
+    _assert_compact_answer_keyboard(
+        helper.inline_edits[-1]["buttons"], handle.request_id,
+    )
     await ai_chat_mode._ai_reply_wrong_action(
-        callback, f"{handle.request_id}:", live_chat,
+        callback, handle.request_id, live_chat,
     )
-    assert "Answer Is Wrong" in callback.edits[-1]
+    await _wait_followups(handle.request_id)
+    assert "Live corrected answer" in helper.inline_edits[-1]["text"]
+    _assert_compact_answer_keyboard(
+        helper.inline_edits[-1]["buttons"], handle.request_id,
+    )
 
     edits_before = len(callback.edits)
     assert await chat_interaction.continue_reply_search(
@@ -1902,17 +2040,22 @@ async def test_consecutive_tool_progress_edits_and_final_keep_keyboard_and_callb
         inline_id=_inline_id_for(panel_id),
     )
     callback.message_id = panel_id
-    await ai_chat_mode._ai_reply_continue_action(callback, f"{rid}:", CHAT)
-    assert callback.edit_calls[-1]["buttons"] is not None
-    continue_data = _button_data(callback.edit_calls[-1]["buttons"])
-    assert f"action:ai_reply_view:{rid}:answer" in continue_data
-    assert f"action:ai_reply_close:{rid}" in continue_data
+    engine = _FollowupEngine([
+        _web_result("Tool follow-up answer"),
+        _web_result("Tool corrected answer"),
+    ])
+    _install_followup_engine(monkeypatch, engine)
+    edits_before_continue = len(helper.inline_edits)
+    await ai_chat_mode._ai_reply_continue_action(callback, rid, CHAT)
+    await _wait_followups(rid)
+    assert len(helper.inline_edits) > edits_before_continue
+    _assert_compact_answer_keyboard(helper.inline_edits[-1]["buttons"], rid)
+    assert "Tool follow-up answer" in helper.inline_edits[-1]["text"]
 
-    await ai_chat_mode._ai_reply_wrong_action(callback, f"{rid}:", CHAT)
-    assert callback.edit_calls[-1]["buttons"] is not None
-    assert f"action:ai_reply_continue:{rid}" in _button_data(
-        callback.edit_calls[-1]["buttons"]
-    )
+    await ai_chat_mode._ai_reply_wrong_action(callback, rid, CHAT)
+    await _wait_followups(rid)
+    _assert_compact_answer_keyboard(helper.inline_edits[-1]["buttons"], rid)
+    assert "Tool corrected answer" in helper.inline_edits[-1]["text"]
 
     await ai_chat_mode._ai_reply_view_action(callback, f"{rid}:answer", CHAT)
     _assert_compact_answer_keyboard(callback.edit_calls[-1]["buttons"], rid)
@@ -2371,10 +2514,15 @@ async def test_callback_carries_and_persists_exact_inline_identity(monkeypatch, 
         inline_id=_inline_id_for(helper_msg + 1),
     )
     wrong_event.message_id = helper_msg
+    engine = _FollowupEngine([
+        _web_result("Recovered through callback"),
+        _web_result("Recovered through exact callback"),
+    ])
+    _install_followup_engine(monkeypatch, engine)
     assert await chat_interaction.continue_reply_search(
-        rid, CHAT, helper_msg, event=wrong_event,
+        rid, CHAT, helper_msg, event=wrong_event, engine=engine,
     ) is True
-    assert "Continue Search" in wrong_event.edits[-1]
+    assert "Recovered through callback" in wrong_event.edits[-1]
     assert (await chat_interaction.get_request(rid))["inline_message_id"] == ""
     assert "stage=callback_inline_id failed exc=InlineMessageIdMismatch" in "\n".join(
         item.getMessage() for item in caplog.records
@@ -2388,12 +2536,13 @@ async def test_callback_carries_and_persists_exact_inline_identity(monkeypatch, 
     )
     good_event.message_id = helper_msg
     assert await chat_interaction.continue_reply_search(
-        rid, CHAT, helper_msg, event=good_event,
+        rid, CHAT, helper_msg, event=good_event, engine=engine,
     ) is True
     record = await chat_interaction.get_request(rid)
     stored = inline_engine.unpack_inline_message_id(record["inline_message_id"])
     assert stored is not None
     assert inline_engine.inline_message_message_id(stored) == helper_msg
+    assert "Recovered through exact callback" in helper.inline_edits[-1]["text"]
     assert helper.edits == [] and client.edits == []
 
 
@@ -2427,3 +2576,277 @@ async def test_inline_edit_returning_false_logs_refusal_and_keeps_answer(
     assert record["status"] == "failed"
     assert "Refused edit answer" in record["response_text"]
     assert client.sent == [] and client.edits == []
+
+
+# ── Continue Search / Answer Is Wrong actual-payload regressions ─────────────
+
+
+def _payload_from_final_panel(helper, prefix: str) -> str:
+    payloads = _button_data(helper.inline_edits[-1]["buttons"])
+    matches = [data for data in payloads if data.startswith(prefix)]
+    assert matches, f"missing payload {prefix!r} in {payloads!r}"
+    return matches[0]
+
+
+@pytest.mark.asyncio
+async def test_continue_search_actual_callback_payload_runs_ai_and_edits_same_message(
+    monkeypatch, _state,
+):
+    handle, helper, client = await _completed_replace(monkeypatch, _state)
+    rid = handle.request_id
+    panel_id = handle.helper_message_id
+    payload = _payload_from_final_panel(helper, "action:ai_reply_continue:")
+    assert payload == f"action:ai_reply_continue:{rid}"
+    order: list[str] = []
+    engine = _FollowupEngine(
+        [
+            _web_result(
+                "Expanded research answer",
+                sources=[{"title": "New Source", "url": "https://new.example/x"}],
+            )
+        ],
+        order=order,
+    )
+    _install_followup_engine(monkeypatch, engine)
+    edits_before = len(helper.inline_edits)
+
+    event = await _click_callback_payload(payload, panel_id, order=order)
+    await _wait_followups(rid)
+
+    assert event.answered == 1
+    assert order[0] == "answer"
+    assert "engine" in order and order.index("answer") < order.index("engine")
+    assert engine.calls == 1
+    request = engine.requests[0]
+    assert request.session_id == f"owner-{OWNER}-chat-{CHAT}"
+    assert request.metadata == {
+        "interaction_followup": "continue_search",
+        "interaction_request_id": rid,
+    }
+    assert "Continue the research" in request.user_message
+    assert PROMPT.split("\n")[0] in request.user_message
+    assert "Callback answer" in request.user_message
+    assert "https://example.com/a" in request.user_message
+    assert "https://fetched.example/final" in request.user_message
+
+    new_edits = helper.inline_edits[edits_before:]
+    assert len(new_edits) >= 2
+    for edit in new_edits:
+        assert edit["message_id"] == panel_id
+        assert edit["inline_id"].id == panel_id
+        _assert_compact_answer_keyboard(edit["buttons"], rid)
+    assert any("Searching" in edit["text"] for edit in new_edits)
+    final = new_edits[-1]
+    assert "Expanded research answer" in final["text"]
+    assert "https://example.com/a" in final["text"]
+    assert "https://new.example/x" in final["text"]
+    assert client.sent == [] and helper.sent == [] and client.edits == []
+    assert len(client.inline_sent) == 1
+
+    record = await chat_interaction.get_request(rid)
+    assert record["response_text"] == "Expanded research answer"
+    assert record["status"] == "completed"
+    assert [source["url"] for source in record["sources"]] == [
+        "https://example.com/a",
+        "https://example.org/b",
+        "https://fetched.example/final",
+        "https://new.example/x",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_answer_is_wrong_actual_callback_payload_runs_correction_and_edits_same_message(
+    monkeypatch, _state,
+):
+    handle, helper, client = await _completed_replace(monkeypatch, _state)
+    rid = handle.request_id
+    panel_id = handle.helper_message_id
+    payload = _payload_from_final_panel(helper, "action:ai_reply_wrong:")
+    assert payload == f"action:ai_reply_wrong:{rid}"
+    order: list[str] = []
+    engine = _FollowupEngine(
+        [_web_result("Corrected final answer")], order=order,
+    )
+    _install_followup_engine(monkeypatch, engine)
+    edits_before = len(helper.inline_edits)
+
+    event = await _click_callback_payload(payload, panel_id, order=order)
+    await _wait_followups(rid)
+
+    assert event.answered == 1
+    assert order[0] == "answer"
+    assert "engine" in order and order.index("answer") < order.index("engine")
+    assert engine.calls == 1
+    request = engine.requests[0]
+    assert request.metadata["interaction_followup"] == "answer_is_wrong"
+    assert "marked the previous answer as WRONG" in request.user_message
+    assert PROMPT.split("\n")[0] in request.user_message
+    assert "Callback answer" in request.user_message
+    assert "https://example.com/a" in request.user_message
+
+    new_edits = helper.inline_edits[edits_before:]
+    assert len(new_edits) >= 2
+    for edit in new_edits:
+        assert edit["message_id"] == panel_id
+        assert edit["inline_id"].id == panel_id
+        _assert_compact_answer_keyboard(edit["buttons"], rid)
+    final = new_edits[-1]
+    assert "Corrected final answer" in final["text"]
+    assert "https://example.com/a" in final["text"]
+    assert client.sent == [] and helper.sent == [] and client.edits == []
+    assert len(client.inline_sent) == 1
+
+    record = await chat_interaction.get_request(rid)
+    assert record["response_text"] == "Corrected final answer"
+    assert record["status"] == "completed"
+    assert record["sources"][0]["url"] == "https://example.com/a"
+
+
+@pytest.mark.asyncio
+async def test_followup_duplicate_click_is_ignored_while_ai_request_is_running(
+    monkeypatch, _state, caplog,
+):
+    handle, helper, client = await _completed_replace(monkeypatch, _state)
+    rid = handle.request_id
+    panel_id = handle.helper_message_id
+    payload = _payload_from_final_panel(helper, "action:ai_reply_continue:")
+    hold = asyncio.Event()
+    engine = _FollowupEngine(
+        [_web_result("Single duplicate-safe answer")], hold=hold,
+    )
+    _install_followup_engine(monkeypatch, engine)
+    caplog.set_level(logging.INFO, logger="backend.ai.chat_interaction")
+    edits_before = len(helper.inline_edits)
+
+    first = await _click_callback_payload(payload, panel_id)
+    await asyncio.wait_for(engine.started.wait(), timeout=2.0)
+    assert first.answered == 1
+    assert rid in chat_interaction._followups_inflight
+    second = await _click_callback_payload(payload, panel_id)
+    await asyncio.sleep(0)
+    assert second.answered == 1
+    assert engine.calls == 1
+    log_text = "\n".join(item.getMessage() for item in caplog.records)
+    assert f"request={rid} stage=followup_duplicate" in log_text
+    assert "ignored=inflight" in log_text
+
+    hold.set()
+    await _wait_followups(rid)
+    assert engine.calls == 1
+    final = helper.inline_edits[-1]
+    assert final["message_id"] == panel_id
+    assert "Single duplicate-safe answer" in final["text"]
+    _assert_compact_answer_keyboard(final["buttons"], rid)
+    assert len(helper.inline_edits) > edits_before
+    assert len(client.inline_sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_expired_closed_request_shows_notice_and_keeps_keyboard_without_ai(
+    monkeypatch, _state, caplog,
+):
+    handle, helper, client = await _completed_replace(monkeypatch, _state)
+    rid = handle.request_id
+    panel_id = handle.helper_message_id
+    payload = _payload_from_final_panel(helper, "action:ai_reply_wrong:")
+    assert await chat_interaction.update_request(rid, closed=True, status="closed")
+    engine = _FollowupEngine([_web_result("Must not run")])
+    _install_followup_engine(monkeypatch, engine)
+    caplog.set_level(logging.WARNING, logger="backend.ai.chat_interaction")
+    edits_before = len(helper.inline_edits)
+
+    event = await _click_callback_payload(payload, panel_id)
+    await _wait_followups(rid)
+
+    assert event.answered == 1
+    assert engine.calls == 0
+    assert len(helper.inline_edits) == edits_before + 1
+    edit = helper.inline_edits[-1]
+    assert edit["message_id"] == panel_id
+    assert "no longer available" in edit["text"]
+    _assert_compact_answer_keyboard(edit["buttons"], rid)
+    log_text = "\n".join(item.getMessage() for item in caplog.records)
+    assert f"request={rid} stage=followup_expired action=answer_is_wrong reason=closed" in log_text
+
+
+@pytest.mark.asyncio
+async def test_expired_missing_request_shows_notice_and_keeps_keyboard_without_ai(
+    monkeypatch, _state, caplog,
+):
+    handle, helper, client = await _completed_replace(monkeypatch, _state)
+    rid = handle.request_id
+    panel_id = handle.helper_message_id
+    payload = _payload_from_final_panel(helper, "action:ai_reply_continue:")
+    _state.docs[chat_interaction.DOCUMENT_KEY] = json.dumps(
+        {"schema_version": 1, "requests": {}},
+    )
+    chat_interaction.reset_for_tests()
+    engine = _FollowupEngine([_web_result("Must not run")])
+    _install_followup_engine(monkeypatch, engine)
+    caplog.set_level(logging.WARNING, logger="backend.ai.chat_interaction")
+    edits_before = len(helper.inline_edits)
+
+    event = await _click_callback_payload(payload, panel_id)
+    await _wait_followups(rid)
+
+    assert event.answered == 1
+    assert engine.calls == 0
+    assert helper.inline_edits == helper.inline_edits[:edits_before]
+    assert event.edits and "no longer available" in event.edits[-1]
+    assert event.edit_calls[-1]["buttons"] is not None
+    assert _button_data(event.edit_calls[-1]["buttons"]) == [
+        f"action:ai_reply_sources:{rid}:0",
+        f"action:ai_reply_continue:{rid}",
+        f"action:ai_reply_wrong:{rid}",
+        f"action:ai_reply_view:{rid}:modes",
+        f"action:ai_reply_close:{rid}",
+    ]
+    log_text = "\n".join(item.getMessage() for item in caplog.records)
+    assert f"request={rid} stage=followup_expired action=continue_search reason=not_found" in log_text
+
+
+@pytest.mark.asyncio
+async def test_followup_engine_failure_restores_previous_answer_and_logs_safe_stage(
+    monkeypatch, _state, caplog,
+):
+    handle, helper, client = await _completed_replace(monkeypatch, _state)
+    rid = handle.request_id
+    panel_id = handle.helper_message_id
+    payload = _payload_from_final_panel(helper, "action:ai_reply_continue:")
+    secret = "FOLLOWUP_SECRET_NEVER_LOG"
+
+    class _FailingEngine(_FollowupEngine):
+        async def execute(self, request, status_callback=None):
+            self.calls += 1
+            self.requests.append(request)
+            self.started.set()
+            if status_callback is not None:
+                await status_callback("Searching the web...")
+            raise RuntimeError(f"{secret} {PROMPT}")
+
+    engine = _FailingEngine()
+    _install_followup_engine(monkeypatch, engine)
+    caplog.set_level(logging.WARNING, logger="backend.ai.chat_interaction")
+    edits_before = len(helper.inline_edits)
+
+    event = await _click_callback_payload(payload, panel_id)
+    await _wait_followups(rid)
+
+    assert event.answered == 1
+    assert engine.calls == 1
+    new_edits = helper.inline_edits[edits_before:]
+    assert len(new_edits) >= 2
+    for edit in new_edits:
+        assert edit["message_id"] == panel_id
+        _assert_compact_answer_keyboard(edit["buttons"], rid)
+    final = new_edits[-1]
+    assert "Callback answer" in final["text"]
+    assert "Search continuation failed" in final["text"]
+    log_text = "\n".join(item.getMessage() for item in caplog.records)
+    assert f"request={rid} stage=followup_continue_search failed exc=RuntimeError" in log_text
+    assert secret not in log_text
+    assert PROMPT.split("\n")[0] not in log_text
+    record = await chat_interaction.get_request(rid)
+    assert "Callback answer" in record["response_text"]
+    assert record["status"] == "completed"
+    assert len(client.inline_sent) == 1
