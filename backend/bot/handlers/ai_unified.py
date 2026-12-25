@@ -890,16 +890,22 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
     # active-request exclusion and as the boundary for "up to this message".
     request_chat_id = getattr(event, "chat_id", None)
     request_message_id = getattr(getattr(event, "message", None), "id", None)
-    # Snapshot the effective interaction mode once for this request. Mode
-    # changes made while it runs affect later requests only.
+    # Snapshot the effective interaction mode once for this request from the
+    # chat's real auto-delete timer. Active timer -> Default/Edit, disabled ->
+    # Replace, unknown/detection failure -> Default/Edit (safe fallback).
     from backend.ai import chat_modes
     try:
-        mode_snapshot = await chat_modes.resolve_mode(request_chat_id)
+        mode_snapshot = await chat_modes.resolve_mode(
+            request_chat_id,
+            client=client,
+            peer=getattr(event, "input_chat", None),
+        )
         request_mode = mode_snapshot.get("mode") or chat_modes.MODE_EDIT
     except Exception as exc:  # noqa: BLE001 — a mode read never breaks a request
         logger.warning("AI handler: interaction mode resolve failed: %s", type(exc).__name__)
         request_mode = chat_modes.MODE_EDIT
-    hybrid_mode = request_mode == chat_modes.MODE_HYBRID
+    if request_mode not in chat_modes.MODES:
+        request_mode = chat_modes.MODE_EDIT
     replace_handle = None
     rid = ai_diag.new_request_id()
     ai_diag.register_start(rid, owner_id=owner_id)
@@ -1035,15 +1041,13 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
             if replace_handle is not None:
                 await replace_handle.status(status)
                 return
-            if hybrid_mode:
-                return
             try:
                 from backend.ai.tools.delivery import format_status
                 await event.edit(format_status(display_prompt, status, show_question))
             except Exception as exc:
                 logger.debug("AI handler: status edit failed: %s", exc)
 
-        if replace_handle is None and not hybrid_mode:
+        if replace_handle is None:
             try:
                 await event.edit(_format_thinking(display_prompt, show_question))
             except Exception as exc:
@@ -1170,6 +1174,7 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                     notes.append(f"_{line}_")
             if notes and not is_media_answer:
                 response_text = f"{response_text}\n\n" + "\n".join(notes)
+            edit_sources: list[dict[str, str]] = []
             if replace_handle is not None:
                 # Replace / Helper Panel: the answer is shown through the Helper
                 # Bot; the original message was removed only after the Helper
@@ -1186,51 +1191,12 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                     delivery_span.add_meta(
                         chunks=delivery_result.chunks_delivered
                     )
-            elif hybrid_mode:
-                # Hybrid / Companion Panel: keep the original message intact and
-                # deliver the normal answer as new reply message(s).
-                async with ai_latency.stage("telegram_delivery") as delivery_span:
-                    if is_media_answer:
-                        delivery_result = await deliver_single_message(
-                            event, display_prompt, response_text, show_question,
-                            client=client, notes=tuple(notes),
-                            preserve_request=True,
-                        )
-                    else:
-                        delivery_result = await deliver_response(
-                            event, display_prompt, response_text, show_question,
-                            preserve_request=True,
-                        )
-                    delivery_span.add_meta(
-                        chunks=delivery_result.chunks_delivered
-                    )
-                if delivery_result.success:
-                    try:
-                        from backend.ai import chat_interaction
-                        delivered_ids = tuple(
-                            getattr(delivery_result, "message_ids", ()) or ()
-                        )
-                        await chat_interaction.send_hybrid_companion(
-                            owner_id=owner_id,
-                            chat_id=request_chat_id,
-                            message_id=request_message_id,
-                            prompt=prompt_text,
-                            display_prompt=display_prompt,
-                            show_question=show_question,
-                            result=result,
-                            answer_message_id=(
-                                int(delivered_ids[0]) if delivered_ids else 0
-                            ),
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning(
-                            "AI handler: hybrid companion failed: %s",
-                            type(exc).__name__,
-                        )
             elif is_media_answer:
                 # A media answer is ONE logical result: delivered as ONE
                 # controlled response (the complete result attached when it
                 # cannot fit one message), never as one message per page.
+                from backend.ai import chat_interaction
+                edit_sources = chat_interaction.extract_sources(result)
                 async with ai_latency.stage("telegram_delivery") as delivery_span:
                     delivery_result = await deliver_single_message(
                         event, display_prompt, response_text, show_question,
@@ -1240,8 +1206,9 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                         chunks=delivery_result.chunks_delivered
                     )
             else:
-                # Default Edit has no Sources button, so the compact source
-                # list stays visible in the answer message itself.
+                # Default/Edit keeps the compact source list in the answer
+                # message itself and attaches the shared interaction controls
+                # through the Helper companion after delivery.
                 from backend.ai import chat_interaction
                 edit_sources = chat_interaction.extract_sources(result)
                 async with ai_latency.stage("telegram_delivery") as delivery_span:
@@ -1251,6 +1218,27 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                     )
                     delivery_span.add_meta(
                         chunks=delivery_result.chunks_delivered
+                    )
+            if replace_handle is None and delivery_result.success:
+                try:
+                    from backend.ai import chat_interaction
+                    await chat_interaction.attach_edit_interaction(
+                        owner_id=owner_id,
+                        chat_id=request_chat_id,
+                        message_id=request_message_id,
+                        prompt=prompt_text,
+                        display_prompt=display_prompt,
+                        show_question=show_question,
+                        result=result,
+                        sources=edit_sources,
+                        response_text=response_text,
+                        answer_message_id=request_message_id,
+                        client=client,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "AI handler: edit interaction attach failed: %s",
+                        type(exc).__name__,
                     )
             trace_outcome = "success" if delivery_result.success else "failed"
             if delivery_result.success:
@@ -1268,7 +1256,7 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
             assistant_message_id = int(
                 getattr(getattr(event, "message", None), "id", 0) or 0
             )
-            if replace_handle is not None or hybrid_mode:
+            if replace_handle is not None:
                 delivered_ids = tuple(getattr(delivery_result, "message_ids", ()) or ())
                 assistant_message_id = int(delivered_ids[0]) if delivered_ids else 0
             get_resolver().register(
@@ -1301,11 +1289,6 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                 await replace_handle.deliver_failure(
                     notice_text=final_text, result=result, event=event, client=client,
                 )
-            elif hybrid_mode:
-                try:
-                    await event.reply(final_text)
-                except Exception as exc:
-                    logger.warning("AI handler: failed to reply error response: %s", exc)
             else:
                 try:
                     await event.edit(final_text)
@@ -1324,11 +1307,6 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                 await replace_handle.deliver_failure(
                     notice_text=final_text, result=result, event=event, client=client,
                 )
-            elif hybrid_mode:
-                try:
-                    await event.reply(final_text)
-                except Exception as exc:
-                    logger.warning("AI handler: failed to reply no-response error: %s", exc)
             else:
                 try:
                     await event.edit(final_text)
@@ -1352,11 +1330,6 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
             await replace_handle.deliver_failure(
                 notice_text=error_text, event=event, client=client,
             )
-        elif hybrid_mode:
-            try:
-                await event.reply(error_text)
-            except Exception as exc:
-                logger.error("AI handler: failed to reply timeout error: %s", exc)
         else:
             try:
                 await event.edit(error_text)
@@ -1379,11 +1352,6 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                 )
             except Exception:
                 logger.exception("AI handler: helper error delivery failed")
-        elif hybrid_mode:
-            try:
-                await event.reply(error_text)
-            except Exception as edit_exc:
-                logger.error("AI handler: failed to reply error state: %s", edit_exc)
         else:
             try:
                 await event.edit(error_text)

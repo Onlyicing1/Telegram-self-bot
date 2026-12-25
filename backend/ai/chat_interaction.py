@@ -297,6 +297,139 @@ def extract_sources(result: Any) -> list[dict[str, str]]:
     return normalize_sources(found)
 
 
+# ── Response interaction capabilities ───────────────────────────────────────
+
+CAPABILITY_KEYS: tuple[str, ...] = (
+    "sources",
+    "continue_search",
+    "answer_is_wrong",
+    "chat_mode",
+    "dismiss",
+)
+
+#: Tools that read the web (they can offer additional sources/research).
+_SEARCH_TOOLS = frozenset({"web_search", "web_fetch"})
+
+#: Tools whose answer is informational/read-only, so re-checking the answer
+#: through the AI engine cannot repeat a side effect. Every other registered
+#: tool (and any unknown future tool) is treated as non-retryable.
+_RETRY_SAFE_TOOLS = frozenset({
+    "list_recent_messages",
+    "bio_show",
+    "get_bio",
+    "username_show",
+    "search",
+    "list_saves",
+    "database_stats",
+    "account_show",
+    "settings_get",
+    "organize_list",
+    "web_search",
+    "web_fetch",
+    "task_list",
+    "task_inspect",
+    "todo_find",
+    "todo_step_list",
+    "preview_save",
+    "translate_history",
+    "summarize_history",
+    "memory_list",
+})
+
+
+def optimistic_capabilities() -> dict[str, bool]:
+    """Transient placeholder keyboard before the final answer is known."""
+    return {key: True for key in CAPABILITY_KEYS}
+
+
+def _sanitize_capabilities(raw: Any) -> dict[str, bool] | None:
+    if not isinstance(raw, dict):
+        return None
+    caps: dict[str, bool] = {}
+    for key in CAPABILITY_KEYS:
+        if key in raw:
+            caps[key] = bool(raw.get(key))
+        else:
+            caps[key] = key in ("chat_mode", "dismiss")
+    return caps
+
+
+def _result_tool_names(result: Any) -> list[str]:
+    metadata = getattr(result, "metadata", None) if result is not None else None
+    if not isinstance(metadata, dict):
+        return []
+    names: list[str] = []
+    for entry in metadata.get("tool_results") or []:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("tool_name") or "").strip()
+        if name:
+            names.append(name)
+    return names
+
+
+def interaction_capabilities(
+    result: Any = None,
+    *,
+    sources: Any = None,
+    mode: str = chat_modes.MODE_EDIT,
+) -> dict[str, bool]:
+    """Buttons that can perform a meaningful action for this response.
+
+    Sources need real stored web records. Continue Search needs a search-backed
+    operation. Answer Is Wrong is offered only when no side-effecting tool ran
+    (re-running the prompt must not duplicate a mutation). Chat mode is always
+    meaningful in the conversation flow, and Dismiss is meaningful whenever the
+    interaction message is owned/removable by the acting principal.
+    """
+    source_list = (
+        normalize_sources(sources) if sources is not None
+        else extract_sources(result)
+    )
+    tool_names = set(_result_tool_names(result))
+    search_backed = bool(source_list) or bool(tool_names & _SEARCH_TOOLS)
+    retry_safe = not tool_names or tool_names <= _RETRY_SAFE_TOOLS
+    return {
+        "sources": bool(source_list),
+        "continue_search": search_backed,
+        "answer_is_wrong": retry_safe,
+        "chat_mode": True,
+        "dismiss": True,
+    }
+
+
+def _record_capabilities(record: dict[str, Any]) -> dict[str, bool]:
+    caps = _sanitize_capabilities(record.get("capabilities"))
+    if caps is not None:
+        return caps
+    # Legacy records without stored capabilities keep their former controls,
+    # except Sources stays tied to real stored source records.
+    return {
+        "sources": bool(normalize_sources(record.get("sources"))),
+        "continue_search": True,
+        "answer_is_wrong": True,
+        "chat_mode": True,
+        "dismiss": True,
+    }
+
+
+def _merge_capabilities(
+    previous: dict[str, Any] | None,
+    result: Any,
+    *,
+    sources: Any,
+) -> dict[str, bool]:
+    prior = _record_capabilities(previous or {})
+    current = interaction_capabilities(result, sources=sources)
+    return {
+        "sources": bool(normalize_sources(sources)),
+        "continue_search": bool(prior.get("continue_search")) or current["continue_search"],
+        "answer_is_wrong": bool(prior.get("answer_is_wrong")) and current["answer_is_wrong"],
+        "chat_mode": bool(prior.get("chat_mode")) or current["chat_mode"],
+        "dismiss": bool(prior.get("dismiss")) or current["dismiss"],
+    }
+
+
 # ── Durable request registry ────────────────────────────────────────────────
 
 
@@ -312,7 +445,9 @@ def _sanitize_record(raw: Any) -> dict[str, Any] | None:
         return None
     mode = chat_modes.normalize_mode(raw.get("mode"))
     if mode not in chat_modes.MODES:
-        mode = chat_modes.MODE_REPLACE
+        # Legacy/obsolete values (for example the removed hybrid mode) are
+        # loaded safely as the default edit flow instead of failing.
+        mode = chat_modes.MODE_EDIT
     helper_ids = []
     raw_ids = raw.get("helper_message_ids")
     if isinstance(raw_ids, list):
@@ -355,6 +490,7 @@ def _sanitize_record(raw: Any) -> dict[str, Any] | None:
         "response_text": _bounded_text(raw.get("response_text"), MAX_RESPONSE_CHARS),
         "companion_text": _bounded_text(raw.get("companion_text"), 4096),
         "sources": normalize_sources(raw.get("sources")),
+        "capabilities": _sanitize_capabilities(raw.get("capabilities")),
         "closed": bool(raw.get("closed", False)),
         "created_at": _bounded_text(str(raw.get("created_at") or ""), 64),
         "updated_at": _bounded_text(str(raw.get("updated_at") or ""), 64),
@@ -469,6 +605,7 @@ async def register_request(
     prompt: str,
     display_prompt: str,
     show_question: bool,
+    capabilities: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """Persist one request record BEFORE any original-message deletion."""
     global _loaded, _readable, _cache
@@ -503,6 +640,7 @@ async def register_request(
             "response_text": "",
             "companion_text": "",
             "sources": [],
+            "capabilities": _sanitize_capabilities(capabilities),
             "closed": False,
             "created_at": now,
             "updated_at": now,
@@ -576,6 +714,8 @@ def _apply_updates(record: dict[str, Any], fields: dict[str, Any]) -> None:
         record["companion_text"] = _bounded_text(fields["companion_text"], 4096)
     if "sources" in fields:
         record["sources"] = normalize_sources(fields["sources"])
+    if "capabilities" in fields:
+        record["capabilities"] = _sanitize_capabilities(fields["capabilities"])
     if "display_prompt" in fields:
         record["display_prompt"] = _bounded_text(
             fields["display_prompt"], PROMPT_LIMIT
@@ -1022,15 +1162,16 @@ async def _delete_panel_messages(
     """Delete messages by the principal that can actually remove them.
 
     Replace messages are inline results sent by the owner's own account, so the
-    Self-Bot deletes them; a Helper-Bot sent companion message is owned by the
-    Helper Bot. Neither path edits the user's original command.
+    Self-Bot deletes them. Default/Edit interaction messages are Helper-Bot
+    sent companions owned by the Helper Bot. Neither path edits or deletes the
+    owner's answer message.
     """
-    if record.get("mode") == chat_modes.MODE_HYBRID:
-        return await _delete_helper_messages(
-            chat_id, message_ids, request_id=request_id, stage=stage,
+    if record.get("mode") == chat_modes.MODE_REPLACE:
+        return await _delete_self_messages(
+            chat_id, message_ids, request_id=request_id, stage=stage, client=client,
         )
-    return await _delete_self_messages(
-        chat_id, message_ids, request_id=request_id, stage=stage, client=client,
+    return await _delete_helper_messages(
+        chat_id, message_ids, request_id=request_id, stage=stage,
     )
 
 
@@ -1368,7 +1509,7 @@ def companion_text(prompt: str, mode_text: str = "") -> str:
     excerpt = _prompt_excerpt(prompt)
     mode_line = f"Mode · {mode_text}\n" if mode_text else ""
     body = (
-        f"**AI · Companion**\n\n"
+        f"**AI · Response**\n\n"
         f"{mode_line}"
         f"**Request**\n{excerpt}\n\n"
         f"{sym.STATE_COMPLETED} Answer delivered above."
@@ -1388,7 +1529,7 @@ def _source_label(source: dict[str, Any]) -> str:
 
 
 def reply_answer_text(record: dict[str, Any]) -> str:
-    if record.get("mode") == chat_modes.MODE_HYBRID:
+    if record.get("mode") != chat_modes.MODE_REPLACE:
         text = str(record.get("companion_text") or "")
         if text:
             return text
@@ -1403,24 +1544,38 @@ def reply_answer_rows(record: dict[str, Any]) -> list:
     from backend.helper import InlinePanelBuilder
 
     rid = str(record.get("id") or "")
+    caps = _record_capabilities(record)
     builder = InlinePanelBuilder()
-    # Row 1: the three primary actions in ONE compact horizontal row.
-    builder.add_buttons(
-        (sym.label(sym.ICON_WEB, "Sources"), f"action:ai_reply_sources:{rid}:0"),
-        (
+    primary: list[tuple[str, str]] = []
+    if caps.get("sources"):
+        primary.append(
+            (sym.label(sym.ICON_WEB, "Sources"), f"action:ai_reply_sources:{rid}:0")
+        )
+    if caps.get("continue_search"):
+        primary.append((
             sym.label(sym.OP_SEARCH, "Continue Search"),
             f"action:ai_reply_continue:{rid}",
-        ),
-        (
+        ))
+    if caps.get("answer_is_wrong"):
+        primary.append((
             sym.label(sym.STATE_WARNING, "Answer Is Wrong"),
             f"action:ai_reply_wrong:{rid}",
-        ),
-    )
-    # Row 2: secondary controls stay compact and separate from row 1.
-    builder.add_buttons(
-        (sym.label(sym.OP_CHAT, "Chat mode"), f"action:ai_reply_view:{rid}:modes"),
-        (sym.label(sym.OP_CLOSE, "Dismiss"), f"action:ai_reply_close:{rid}"),
-    )
+        ))
+    if primary:
+        builder.add_buttons(*primary)
+    secondary: list[tuple[str, str]] = []
+    if caps.get("chat_mode"):
+        secondary.append((
+            sym.label(sym.OP_CHAT, "Chat mode"),
+            f"action:ai_reply_view:{rid}:modes",
+        ))
+    if caps.get("dismiss"):
+        secondary.append((
+            sym.label(sym.OP_CLOSE, "Dismiss"),
+            f"action:ai_reply_close:{rid}",
+        ))
+    if secondary:
+        builder.add_buttons(*secondary)
     return builder.build()
 
 
@@ -1434,28 +1589,15 @@ def reply_mode_view(record: dict[str, Any], notice: str = "") -> tuple[str, list
         "**Chat interaction mode**",
         "",
         f"Chat: `{chat_id}`",
-        f"Global default: {chat_modes.mode_label(info['default'])}",
-        f"This chat: {chat_modes.mode_label(info['override'] or chat_modes.MODE_INHERIT)}",
+        f"Auto-delete timer: {chat_modes.timer_state_label(info.get('timer_state'), info.get('timer_period'))}",
         f"Effective: {chat_modes.mode_label(info['mode'], long=True)}",
         "",
-        "_This changes later requests only. The current response keeps its snapshot._",
+        "_Automatic rule: an active auto-delete timer uses Default/Edit; a disabled timer uses Replace; an unknown timer falls back to Default/Edit._",
+        "_This chat resolves its mode automatically. The current response keeps its snapshot._",
     ]
     if notice:
         lines.insert(0, f"{notice}\n")
     builder = InlinePanelBuilder()
-    for mode in chat_modes.MODES:
-        mark = sym.STATE_COMPLETED if info["override"] == mode else sym.SELECT_EMPTY
-        builder.add_row(
-            f"{mark} {chat_modes.mode_label(mode, long=True)}",
-            f"action:ai_reply_set_mode:{rid}:{mode}",
-        )
-    inherit_mark = (
-        sym.STATE_COMPLETED if not info["override"] else sym.SELECT_EMPTY
-    )
-    builder.add_row(
-        f"{inherit_mark} Inherit / Default",
-        f"action:ai_reply_set_mode:{rid}:inherit",
-    )
     builder.add_row(
         sym.label(sym.OP_BACK, "Back to answer"),
         f"action:ai_reply_view:{rid}:answer",
@@ -1592,6 +1734,7 @@ class ReplaceRequestHandle:
         event: Any,
         client: Any,
         fallback_text: str | None = None,
+        capabilities: dict[str, bool] | None = None,
     ) -> delivery_mod.DeliveryResult:
         """Edit the SAME Working inline message in place into the final text.
 
@@ -1606,6 +1749,12 @@ class ReplaceRequestHandle:
         record_for_buttons["sources"] = sources
         record_for_buttons["rendered_chunks"] = [text]
         record_for_buttons["mode"] = chat_modes.MODE_REPLACE
+        if capabilities is not None:
+            record_for_buttons["capabilities"] = dict(capabilities)
+        final_caps = (
+            dict(capabilities) if capabilities is not None
+            else record_for_buttons.get("capabilities")
+        )
         await update_request(
             self.request_id,
             status="delivering",
@@ -1613,6 +1762,7 @@ class ReplaceRequestHandle:
             rendered_chunks=[text],
             response_text=text,
             answer_message_id=self.helper_message_id,
+            capabilities=final_caps,
         )
         helper_chat = self.helper_chat_id or self.chat_id
         helper_id = self.helper_message_id
@@ -1698,9 +1848,12 @@ class ReplaceRequestHandle:
                 "[AI_INTERACTION] answer render fallback: %s", type(exc).__name__
             )
             final_text = _trim_text(str(response_text), SINGLE_MESSAGE_LIMIT)
+        capabilities = interaction_capabilities(
+            result, sources=sources, mode=chat_modes.MODE_REPLACE,
+        )
         return await self._deliver_texts(
             [final_text], sources, final_status="completed", event=event, client=client,
-            fallback_text=final_text,
+            fallback_text=final_text, capabilities=capabilities,
         )
 
     async def deliver_failure(
@@ -1713,9 +1866,13 @@ class ReplaceRequestHandle:
     ) -> delivery_mod.DeliveryResult:
         sources = extract_sources(result)
         notice = _trim_text(str(notice_text), SINGLE_MESSAGE_LIMIT)
+        capabilities = interaction_capabilities(
+            result, sources=sources, mode=chat_modes.MODE_REPLACE,
+        )
         return await self._deliver_texts(
             [notice], sources, final_status="failed",
             event=event, client=client, fallback_text=notice,
+            capabilities=capabilities,
         )
 
     async def dismiss(self) -> bool:
@@ -1783,6 +1940,7 @@ async def begin_replace_request(
         prompt=prompt,
         display_prompt=display_prompt,
         show_question=show_question,
+        capabilities=optimistic_capabilities(),
     )
     if record is None:
         logger.warning(
@@ -1858,7 +2016,7 @@ async def begin_replace_request(
     return handle
 
 
-async def send_hybrid_companion(
+async def attach_edit_interaction(
     *,
     owner_id: int,
     chat_id: int,
@@ -1867,47 +2025,64 @@ async def send_hybrid_companion(
     display_prompt: str,
     show_question: bool,
     result: Any = None,
+    sources: Any = None,
+    response_text: str = "",
     answer_message_id: int = 0,
+    client: Any = None,
 ) -> dict[str, Any] | None:
-    """Send the Helper companion controls after a normal Hybrid answer.
+    """Attach the shared interaction keyboard to a Default/Edit answer.
 
-    The original message and the normal answer that was already delivered are
-    untouched. Failure to send the companion never affects the answer.
+    Default/Edit edits the owner's own message in place (with the compact
+    source block). Because inline keyboards must be Helper-Bot owned, the
+    shared interaction controls live on a Helper companion bound to the same
+    request/session. Failure to create the companion never affects the answer
+    that was already delivered.
     """
     if _helper_client() is None:
         return None
+    _remember_self_client(client)
+    source_list = (
+        normalize_sources(sources) if sources is not None
+        else extract_sources(result)
+    )
+    capabilities = interaction_capabilities(
+        result, sources=source_list, mode=chat_modes.MODE_EDIT,
+    )
     record, error = await register_request(
         owner_id=owner_id,
         chat_id=chat_id,
         message_id=message_id,
-        mode=chat_modes.MODE_HYBRID,
+        mode=chat_modes.MODE_EDIT,
         prompt=prompt,
         display_prompt=display_prompt,
         show_question=show_question,
+        capabilities=capabilities,
     )
     if record is None:
-        logger.warning("[AI_INTERACTION] hybrid companion skipped: %s", error)
+        logger.warning("[AI_INTERACTION] edit interaction skipped: %s", error)
         return None
-    sources = extract_sources(result)
-    effective = chat_modes.resolve_cached(chat_id)
-    body = companion_text(prompt, chat_modes.mode_label(effective["mode"]))
+    info = chat_modes.resolve_cached(chat_id)
+    body = companion_text(prompt, chat_modes.mode_label(info["mode"]))
     await update_request(
         record["id"],
-        status="hybrid_ready",
-        sources=sources,
+        status="edit_ready",
+        sources=source_list,
+        capabilities=capabilities,
         companion_text=body,
         rendered_chunks=[body],
+        response_text=_bounded_text(response_text, MAX_RESPONSE_CHARS),
+        answer_message_id=_safe_int(answer_message_id) or _safe_int(message_id),
     )
     updated = await get_request(record["id"]) or record
     rows = reply_answer_rows(updated)
     sent = await _send_helper_message(
         chat_id, body, rows,
-        request_id=record["id"], stage="hybrid_companion_send",
+        request_id=record["id"], stage="edit_interaction_send",
         forbidden_message_id=message_id,
     )
     msg_chat, msg_id = _sent_helper_coords(sent, chat_id, message_id)
     if not msg_id:
-        await update_request(record["id"], status="failed")
+        await update_request(record["id"], status="failed", closed=True)
         return None
     await _attach_helper_session(msg_chat, msg_id, record["id"], owner_id)
     await update_request(
@@ -1932,24 +2107,24 @@ async def _edit_reply_message(
 ) -> bool:
     """Paint one callback view through the event when it carries an inline id.
 
-    The callback event is the existing Helper Bot inline edit path: for an
-    inline-sent Replace message it targets the inline message identifier, and
-    for a Helper-Bot sent companion it edits that bot-owned message. Direct
-    callers without an event edit Replace's inline message through the Helper
-    Bot with the view's own keyboard, and Hybrid's companion through the
-    Helper Bot. Callback views keep their intentional keyboard changes.
+    The callback event is the existing Helper Bot edit path: for an inline-sent
+    Replace message it targets the inline message identifier, and for a
+    Helper-Bot sent Default/Edit companion it edits that bot-owned message.
+    Direct callers without an event edit Replace's inline message or the
+    Default/Edit companion through the Helper Bot with the view's own
+    keyboard. Callback views keep their intentional keyboard changes.
     """
     if event is not None and hasattr(event, "edit"):
         from backend.helper.panels import _safe_edit
         link_preview = None
-        if isinstance(record, dict) and record.get("mode") != chat_modes.MODE_HYBRID:
+        if isinstance(record, dict) and record.get("mode") == chat_modes.MODE_REPLACE:
             link_preview = False
         return await _safe_edit(
             event, text, rows or [], chat_id, message_id,
             link_preview=link_preview,
         )
     mode = record.get("mode") if isinstance(record, dict) else None
-    if mode != chat_modes.MODE_HYBRID:
+    if mode == chat_modes.MODE_REPLACE:
         inline_id = _unpack_inline_id(
             record.get("inline_message_id") if isinstance(record, dict) else ""
         )
@@ -1967,7 +2142,7 @@ async def _remember_callback_inline_id(
     request_id: str, record: dict[str, Any], event: Any, message_id: int,
 ) -> dict[str, Any]:
     """Persist the inline id carried by a Helper callback for this message."""
-    if record.get("mode") == chat_modes.MODE_HYBRID or event is None:
+    if record.get("mode") != chat_modes.MODE_REPLACE or event is None:
         return record
     from backend.helper import inline_engine
     from backend.helper.panel_edit import inline_message_id_from_event
@@ -2010,8 +2185,26 @@ async def edit_reply_view(
     record = await _remember_callback_inline_id(
         request_id, record, event, message_id,
     )
-    await chat_modes.ensure_loaded()
     if view == "modes":
+        try:
+            client = None
+            try:
+                from backend.helper import inline_engine
+                client = inline_engine.get_self_client()
+            except Exception:
+                client = None
+            if client is None:
+                client = getattr(event, "client", None) if event is not None else None
+            if client is None:
+                client = _self_client()
+            await chat_modes.resolve_mode(
+                record.get("chat_id") or chat_id, client=client,
+            )
+        except Exception as exc:  # noqa: BLE001 — view never breaks on detection
+            logger.warning(
+                "[AI_INTERACTION] request=%s mode view refresh failed: %s",
+                request_id or "-", type(exc).__name__,
+            )
         text, rows = reply_mode_view(record)
     elif view == "sources":
         text, rows = reply_sources_view(record, page)
@@ -2022,36 +2215,6 @@ async def edit_reply_view(
         event, chat_id, message_id, text, rows,
         request_id=request_id, stage="callback_view_edit", record=record,
     )
-
-
-async def set_reply_mode(
-    request_id: str, chat_id: int, message_id: int, mode: str,
-    *, event: Any = None,
-) -> tuple[bool, str, str, list]:
-    """Set the current chat's override from a helper panel callback."""
-    record = await get_request(request_id)
-    if record is None or record.get("closed"):
-        return False, "This response is no longer available.", "", []
-    if not _record_allowed(record, chat_id, message_id):
-        return False, "This action does not belong to this chat.", "", []
-    record = await _remember_callback_inline_id(
-        request_id, record, event, message_id,
-    )
-    await chat_modes.ensure_loaded()
-    ok, detail = await chat_modes.set_chat_mode(
-        chat_id, mode, title=chat_modes.chat_title(chat_id),
-    )
-    await chat_modes.ensure_loaded()
-    notice = (
-        f"{sym.OP_SAVE} {detail}" if ok
-        else f"{sym.STATE_FAILED} {detail}"
-    )
-    text, rows = reply_mode_view(record, notice=notice)
-    await _edit_reply_message(
-        event, chat_id, message_id, text, rows,
-        request_id=request_id, stage="callback_mode_edit", record=record,
-    )
-    return ok, detail, text, rows
 
 
 async def close_reply_request(
@@ -2135,10 +2298,16 @@ def _followup_prompt(record: dict[str, Any], action: str) -> str:
 async def _edit_followup_message(
     event: Any, chat_id: int, message_id: int, text: str,
     rows: list | None, *, request_id: str, record: Any, stage: str,
+    entities: tuple[Any, ...] = (),
 ) -> bool:
-    """Edit the exact response message on the path that can address it."""
+    """Edit the ANSWER surface of a follow-up on the path that owns it.
+
+    Replace edits the Helper-Bot inline message in place. Default/Edit edits
+    the owner's answer message through the self client, so the Helper-owned
+    companion keeps its keyboard untouched.
+    """
     mode = record.get("mode") if isinstance(record, dict) else None
-    if mode != chat_modes.MODE_HYBRID:
+    if mode == chat_modes.MODE_REPLACE:
         inline_id = _unpack_inline_id(
             record.get("inline_message_id") if isinstance(record, dict) else ""
         )
@@ -2147,24 +2316,49 @@ async def _edit_followup_message(
                 inline_id, text, rows=rows or [],
                 request_id=request_id, stage=stage,
             )
-    if mode == chat_modes.MODE_HYBRID:
-        target_chat = (
-            _safe_int(record.get("helper_chat_id")) or _safe_int(chat_id)
+        if event is not None and hasattr(event, "edit"):
+            from backend.helper.panels import _safe_edit
+            return await _safe_edit(
+                event, text, rows or [], chat_id, message_id,
+                link_preview=False,
+            )
+        return False
+    target_chat = (
+        _safe_int(record.get("chat_id")) or _safe_int(chat_id)
+        if isinstance(record, dict) else _safe_int(chat_id)
+    )
+    target_msg = (
+        _safe_int(record.get("answer_message_id"))
+        or _safe_int(record.get("message_id"))
+        or _safe_int(message_id)
+        if isinstance(record, dict) else _safe_int(message_id)
+    )
+    client = _self_client()
+    if client is None or not target_chat or not target_msg:
+        if event is not None and hasattr(event, "edit"):
+            from backend.helper.panels import _safe_edit
+            return await _safe_edit(event, text, rows or [], chat_id, message_id)
+        return False
+    try:
+        edit_kwargs: dict[str, Any] = {"link_preview": False}
+        if entities:
+            edit_kwargs["formatting_entities"] = list(entities)
+        await _rpc(
+            client.edit_message(
+                target_chat, target_msg, text, **edit_kwargs,
+            ),
+            label="ai_interaction.answer_edit",
         )
-        return await _edit_helper_message(
-            target_chat, _safe_int(message_id), text, rows or [],
-            request_id=request_id, stage=stage,
+        return True
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        if "not modified" in str(exc).lower():
+            return True
+        _log_stage_failure(
+            request_id, stage, exc, chat_id=target_chat, msg_id=target_msg,
         )
-    if event is not None and hasattr(event, "edit"):
-        from backend.helper.panels import _safe_edit
-        link_preview = None
-        if isinstance(record, dict) and record.get("mode") != chat_modes.MODE_HYBRID:
-            link_preview = False
-        return await _safe_edit(
-            event, text, rows or [], chat_id, message_id,
-            link_preview=link_preview,
-        )
-    return False
+        return False
 
 
 def _followup_notice_record(
@@ -2178,7 +2372,24 @@ def _followup_notice_record(
         "mode": chat_modes.MODE_REPLACE,
         "sources": [],
         "rendered_chunks": [],
+        "capabilities": {
+            "sources": False,
+            "continue_search": False,
+            "answer_is_wrong": False,
+            "chat_mode": False,
+            "dismiss": False,
+        },
     }
+
+
+def _stored_answer_text(record: dict[str, Any]) -> str:
+    text = str(record.get("response_text") or "").strip()
+    if text:
+        return text
+    chunks = record.get("rendered_chunks") or []
+    if chunks:
+        return str(chunks[0])
+    return reply_answer_text(record)
 
 
 async def _show_followup_expired(
@@ -2197,6 +2408,11 @@ async def _show_followup_expired(
         f"{sym.STATE_FAILED} This response is no longer available. "
         "Send the question again."
     )[0]
+    if base.get("mode") == chat_modes.MODE_EDIT and existing is not None:
+        return await _edit_reply_message(
+            event, chat_id, message_id, text, reply_answer_rows(base),
+            request_id=request_id, record=base, stage="followup_expired_edit",
+        )
     return await _edit_followup_message(
         event, chat_id, message_id, text, reply_answer_rows(base),
         request_id=request_id, record=base, stage="followup_expired_edit",
@@ -2210,7 +2426,7 @@ async def _restore_followup_answer(
 ) -> None:
     spec = _followup_action_spec(action)
     label = note or spec["failure_note"]
-    text = f"{reply_answer_text(record)}\n\n_{sym.STATE_FAILED} {label}_"
+    text = f"{_stored_answer_text(record)}\n\n_{sym.STATE_FAILED} {label}_"
     await _edit_followup_message(
         event, chat_id, message_id, text, reply_answer_rows(record),
         request_id=request_id, record=record,
@@ -2233,6 +2449,43 @@ def _log_followup_result_failure(
     )
 
 
+async def _render_edit_followup_text(
+    *,
+    record: dict[str, Any],
+    display_prompt: str,
+    response_text: str,
+    sources: list[dict[str, str]],
+    engine: Any,
+) -> tuple[str, tuple[Any, ...]]:
+    """Render a Default/Edit follow-up with its compact clickable source block."""
+    show_question = bool(record.get("show_question"))
+    text = await build_single_message_text(
+        user_message=display_prompt,
+        answer_text=response_text,
+        sources=sources,
+        show_question=show_question,
+        replace=False,
+        limit=SINGLE_MESSAGE_LIMIT,
+        summarizer=_make_provider_summarizer(engine),
+    )
+    source_items = delivery_mod._compact_source_links(sources)
+    if not source_items:
+        return text, ()
+    from backend.ai.context.provenance import strip_ai_provenance_marker
+    base = strip_ai_provenance_marker(text)
+    appended = delivery_mod._append_source_block(
+        [base],
+        user_message=display_prompt,
+        show_question=show_question,
+        response_text=response_text,
+        items=source_items,
+    )
+    if len(appended) != 1:
+        return text, ()
+    final_text = appended[0]
+    return final_text, delivery_mod._source_link_entities(final_text, source_items)
+
+
 async def _execute_reply_followup(
     record: dict[str, Any], request_id: str, chat_id: int, message_id: int,
     action: str, engine: Any, event: Any = None,
@@ -2248,9 +2501,14 @@ async def _execute_reply_followup(
         if label == last_status:
             return
         last_status = label
+        if record.get("mode") == chat_modes.MODE_REPLACE:
+            status_text = placeholder_text(display_prompt, label)
+        else:
+            status_text = delivery_mod.format_status(
+                display_prompt, label, bool(record.get("show_question")),
+            )
         edited = await _edit_followup_message(
-            event, chat_id, message_id,
-            placeholder_text(display_prompt, label),
+            event, chat_id, message_id, status_text,
             reply_answer_rows(record), request_id=request_id,
             record=record, stage="followup_progress_edit",
         )
@@ -2336,16 +2594,26 @@ async def _execute_reply_followup(
     merged_sources = normalize_sources(
         list(record.get("sources") or []) + extract_sources(result)
     )
+    final_entities: tuple[Any, ...] = ()
     try:
-        final_text = await build_single_message_text(
-            user_message=display_prompt,
-            answer_text=response_text,
-            sources=merged_sources,
-            show_question=bool(record.get("show_question")),
-            replace=True,
-            limit=SINGLE_MESSAGE_LIMIT,
-            summarizer=_make_provider_summarizer(engine),
-        )
+        if record.get("mode") == chat_modes.MODE_REPLACE:
+            final_text = await build_single_message_text(
+                user_message=display_prompt,
+                answer_text=response_text,
+                sources=merged_sources,
+                show_question=bool(record.get("show_question")),
+                replace=True,
+                limit=SINGLE_MESSAGE_LIMIT,
+                summarizer=_make_provider_summarizer(engine),
+            )
+        else:
+            final_text, final_entities = await _render_edit_followup_text(
+                record=record,
+                display_prompt=display_prompt,
+                response_text=response_text,
+                sources=merged_sources,
+                engine=engine,
+            )
     except Exception as exc:  # noqa: BLE001 — answer must still be shown
         _log_stage_failure(
             request_id, f"followup_render_{action}", exc, action=action,
@@ -2357,9 +2625,10 @@ async def _execute_reply_followup(
         "sources": merged_sources,
         "rendered_chunks": [final_text],
         "response_text": response_text,
+        "capabilities": _merge_capabilities(
+            record, result, sources=merged_sources,
+        ),
     }
-    if record.get("mode") == chat_modes.MODE_HYBRID:
-        fields["companion_text"] = final_text
     saved = await update_request(request_id, **fields)
     if not saved:
         logger.warning(
@@ -2378,6 +2647,7 @@ async def _execute_reply_followup(
         event, chat_id, message_id, final_text,
         reply_answer_rows(updated), request_id=request_id,
         record=updated, stage=f"followup_final_edit_{action}",
+        entities=final_entities,
     )
     if not final_ok:
         logger.warning(
@@ -2418,6 +2688,18 @@ async def _reply_followup(
             request_id, chat_id, message_id,
             action=action, event=event, reason="closed",
         )
+    caps = _record_capabilities(record)
+    capability_key = {
+        "continue_search": "continue_search",
+        "answer_is_wrong": "answer_is_wrong",
+    }.get(action)
+    if capability_key and not caps.get(capability_key):
+        logger.warning(
+            "[AI_INTERACTION] request=%s stage=followup_rejected action=%s "
+            "failed exc=CapabilityUnsupported chat=%s msg=%s",
+            request_id, action, _safe_int(chat_id), _safe_int(message_id),
+        )
+        return False
     if request_id in _followups_inflight:
         logger.info(
             "[AI_INTERACTION] request=%s stage=followup_duplicate action=%s "

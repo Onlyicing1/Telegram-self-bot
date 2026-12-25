@@ -462,6 +462,8 @@ def _state(monkeypatch):
     chat_modes.reset_for_tests()
     chat_interaction.reset_for_tests()
     content_language.reset_for_tests()
+    from backend.telegram_api import auto_delete
+    auto_delete.reset_cache_for_tests()
     chat_interaction._last_self_client = None
     monkeypatch.setattr(chat_interaction, "INLINE_ID_WAIT_S", 0.1)
     lifecycle_mod.get_lifecycle().sessions.clear_all()
@@ -478,6 +480,8 @@ def _state(monkeypatch):
     chat_modes.reset_for_tests()
     chat_interaction.reset_for_tests()
     content_language.reset_for_tests()
+    from backend.telegram_api import auto_delete
+    auto_delete.reset_cache_for_tests()
     chat_interaction._last_self_client = None
     lifecycle_mod.get_lifecycle().sessions.clear_all()
     panels_mod.get_lifecycle().sessions.clear_all()
@@ -518,6 +522,17 @@ def _web_result(text="Answer body", **metadata):
     )
 
 
+def _install_timer(monkeypatch, state: str, period: int | None = None):
+    """Inject one chat timer lookup result for mode-resolution tests."""
+    from backend.telegram_api import auto_delete
+
+    async def fake_get_chat_auto_delete(client, chat_id, *, peer=None):
+        return auto_delete.AutoDeleteInfo(state, period)
+
+    monkeypatch.setattr(auto_delete, "get_chat_auto_delete", fake_get_chat_auto_delete)
+    auto_delete.reset_cache_for_tests()
+
+
 async def _drive_execute(monkeypatch, result, *, mode, helper=None, event=None,
                          client=None, prompt=PROMPT, engine=None):
     import backend.bot.handlers.ai_unified as ai_unified
@@ -527,13 +542,13 @@ async def _drive_execute(monkeypatch, result, *, mode, helper=None, event=None,
     monkeypatch.setattr(db_client, "settings_document_write", store.write)
     chat_modes.reset_for_tests()
     chat_interaction.reset_for_tests()
-    # Store through the same patched store.
-    if mode == "default-edit":
-        await chat_modes.set_default(chat_modes.MODE_EDIT)
+    # The chat timer selects the mode: disabled -> Replace, any active timer
+    # -> Default/Edit, unknown -> Default/Edit. Legacy "hybrid" callers map to
+    # the Default/Edit path.
+    if mode == "replace":
+        _install_timer(monkeypatch, "disabled", 0)
     else:
-        await chat_modes.set_default(chat_modes.MODE_EDIT)
-        ok, _ = await chat_modes.set_chat_mode(CHAT, mode)
-        assert ok
+        _install_timer(monkeypatch, "active", 7 * 24 * 60 * 60)
     _install_helper(monkeypatch, helper)
     event = event or _Event()
     client = client or _SelfClient()
@@ -559,76 +574,86 @@ async def _drive_execute(monkeypatch, result, *, mode, helper=None, event=None,
 
 
 @pytest.mark.asyncio
-async def test_default_mode_is_edit_without_stored_document(_state):
+async def test_unknown_or_missing_timer_falls_back_to_edit(_state):
     info = await chat_modes.resolve_mode(CHAT)
     assert info["mode"] == "edit"
-    assert info["source"] == "default"
+    assert info["source"] == "auto_fallback"
+    assert info["timer_state"] == "unknown"
 
 
 @pytest.mark.asyncio
-async def test_global_default_and_chat_override_persist_and_reload(_state):
-    ok, _ = await chat_modes.set_default("hybrid")
-    assert ok
-    ok, _ = await chat_modes.set_chat_mode(CHAT, "replace", title="Team Chat")
-    assert ok
-    assert (await chat_modes.resolve_mode(CHAT))["mode"] == "replace"
-    assert (await chat_modes.resolve_mode(OTHER_CHAT))["mode"] == "hybrid"
-    assert chat_modes.chat_title(CHAT) == "Team Chat"
-    assert chat_modes.DOCUMENT_KEY in _state.docs
-
-    chat_modes.reset_for_tests()
+async def test_legacy_saved_document_is_read_without_rewriting_or_selecting(
+    monkeypatch, _state,
+):
+    legacy = json.dumps({
+        "schema_version": 1,
+        "default": "hybrid",
+        "chats": {
+            str(CHAT): {"mode": "hybrid", "title": "Team Chat"},
+            str(OTHER_CHAT): {"mode": "replace", "title": "Other"},
+        },
+    })
+    _state.docs[chat_modes.DOCUMENT_KEY] = legacy
     loaded = await chat_modes.load()
-    assert loaded["default"] == "hybrid"
+    # Obsolete hybrid entries are ignored safely; the stored document is untouched.
+    assert loaded["default"] == "edit"
+    assert str(CHAT) not in loaded["chats"]
+    assert loaded["chats"][str(OTHER_CHAT)]["mode"] == "replace"
+    assert _state.docs[chat_modes.DOCUMENT_KEY] == legacy
+    writes_before = len(_state.writes)
+    _install_timer(monkeypatch, "disabled", 0)
     assert (await chat_modes.resolve_mode(CHAT))["mode"] == "replace"
-
-    ok, _ = await chat_modes.set_chat_mode(CHAT, "inherit")
-    assert ok
-    assert (await chat_modes.resolve_mode(CHAT))["mode"] == "hybrid"
-    assert (await chat_modes.resolve_mode(CHAT))["override"] == ""
-    assert chat_modes.list_configured_chats() == []
+    _install_timer(monkeypatch, "active", 3600)
+    assert (await chat_modes.resolve_mode(CHAT))["mode"] == "edit"
+    assert len(_state.writes) == writes_before
 
 
 @pytest.mark.asyncio
-async def test_invalid_values_and_unreadable_store_fail_closed(_state):
-    assert (await chat_modes.set_default("bogus"))[0] is False
-    assert (await chat_modes.set_chat_mode(CHAT, "bogus"))[0] is False
-    assert (await chat_modes.set_chat_mode(0, "edit"))[0] is False
+async def test_obsolete_and_invalid_modes_normalize_safely(_state):
+    assert chat_modes.normalize_mode("hybrid") == ""
+    assert chat_modes.normalize_mode("inherit") == ""
+    assert chat_modes.normalize_mode("bogus") == ""
+    assert chat_modes.normalize_mode("edit") == "edit"
+    assert chat_modes.normalize_mode("replace") == "replace"
+    assert chat_modes.is_obsolete_mode("hybrid") is True
+    assert chat_modes.mode_for_timer("active") == "edit"
+    assert chat_modes.mode_for_timer("disabled") == "replace"
+    assert chat_modes.mode_for_timer("unknown") == "edit"
+    assert chat_modes.mode_for_timer("anything-else") == "edit"
 
+
+@pytest.mark.asyncio
+async def test_unreadable_store_and_detection_failure_fail_safe(_state):
     _state.readable = False
     chat_modes.reset_for_tests()
     assert (await chat_modes.resolve_mode(CHAT))["mode"] == "edit"
-    assert (await chat_modes.set_default("replace"))[0] is False
-    assert (await chat_modes.set_chat_mode(CHAT, "replace"))[0] is False
-    assert chat_modes.list_configured_chats() == []
+    assert chat_modes.current()["default"] == "edit"
 
 
 @pytest.mark.asyncio
-async def test_more_than_twenty_configured_chats_are_all_kept(_state):
-    chat_ids = [-1001000 - index for index in range(25)]
-    for index, chat_id in enumerate(chat_ids):
-        ok, _ = await chat_modes.set_chat_mode(
-            chat_id, ("edit", "replace", "hybrid")[index % 3],
-            title=f"Chat {index:02d}",
-        )
-        assert ok
-    listed = chat_modes.list_configured_chats()
-    assert len(listed) == 25
-    assert {item["chat_id"] for item in listed} == set(chat_ids)
-    saved = json.loads(_state.docs[chat_modes.DOCUMENT_KEY])
-    assert len(saved["chats"]) == 25
-    for index, chat_id in enumerate(chat_ids):
-        expected = ("edit", "replace", "hybrid")[index % 3]
-        assert (await chat_modes.resolve_mode(chat_id))["mode"] == expected
+async def test_any_active_duration_uses_edit_without_threshold(monkeypatch, _state):
+    for period in (1, 5, 30, 60, 300, 3600, 86400, 604800, 315360000):
+        _install_timer(monkeypatch, "active", period)
+        info = await chat_modes.resolve_mode(CHAT)
+        assert info["mode"] == "edit", period
+        assert info["timer_state"] == "active"
+        assert info["timer_period"] == period
+    _install_timer(monkeypatch, "disabled", 0)
+    assert (await chat_modes.resolve_mode(CHAT))["mode"] == "replace"
+    _install_timer(monkeypatch, "unknown", None)
+    assert (await chat_modes.resolve_mode(CHAT))["mode"] == "edit"
 
 
 @pytest.mark.asyncio
-async def test_snapshot_does_not_change_when_mode_changes_later(_state):
-    await chat_modes.set_chat_mode(CHAT, "replace")
+async def test_snapshot_does_not_change_when_timer_changes_later(
+    monkeypatch, _state,
+):
+    _install_timer(monkeypatch, "disabled", 0)
     snapshot = await chat_modes.resolve_mode(CHAT)
     assert snapshot["mode"] == "replace"
-    await chat_modes.set_chat_mode(CHAT, "hybrid")
+    _install_timer(monkeypatch, "active", 86400)
     assert snapshot["mode"] == "replace"
-    assert (await chat_modes.resolve_mode(CHAT))["mode"] == "hybrid"
+    assert (await chat_modes.resolve_mode(CHAT))["mode"] == "edit"
 
 
 # ── replace safety and ordering ─────────────────────────────────────────────
@@ -740,8 +765,9 @@ async def test_replace_inline_failure_falls_back_to_edit_and_keeps_prompt(
     assert any("Edit fallback answer" in str(text) for text in event.edits)
     parsed = json.loads(store.docs[chat_interaction.DOCUMENT_KEY])
     records = list(parsed["requests"].values())
-    assert records and records[0]["prompt"] == PROMPT
-    assert records[0]["mode"] == "replace"
+    assert records and all(item["prompt"] == PROMPT for item in records)
+    edit_records = [item for item in records if item.get("mode") == "edit"]
+    assert edit_records and edit_records[-1]["status"] == "completed"
 
 
 @pytest.mark.asyncio
@@ -902,23 +928,29 @@ async def test_replace_failure_path_edits_inline_panel_not_original(monkeypatch,
 
 
 @pytest.mark.asyncio
-async def test_hybrid_preserves_original_delivers_reply_and_companion(
+async def test_default_edit_edits_in_place_and_attaches_helper_companion(
     monkeypatch, _state,
 ):
     helper = _HelperClient(_state.events)
     client = _SelfClient(_state.events)
-    result = _web_result("Hybrid normal answer")
+    result = _web_result("Default normal answer")
     event, client, _engine, store = await _drive_execute(
-        monkeypatch, result, mode="hybrid", helper=helper, client=client,
+        monkeypatch, result, mode="default-edit", helper=helper, client=client,
     )
-    assert event.edits == []
-    assert len(event.replies) == 1
-    assert "Hybrid normal answer" in event.replies[0]
-    assert "Sources" not in event.replies[0]
-    assert "formatting_entities" not in event.reply_calls[0]
-    assert "link_preview" not in event.reply_calls[0]
+    assert event.replies == []
+    assert len(event.edits) >= 1
+    final_edit = str(event.edits[-1])
+    assert "Default normal answer" in final_edit
+    assert "Sources" in final_edit
+    assert "Source A" in final_edit
+    entities = event.edit_calls[-1].get("formatting_entities") or []
+    assert any(
+        getattr(entity, "url", "") == "https://example.com/a"
+        for entity in entities
+    )
+    assert event.edit_calls[-1].get("link_preview") is False
     assert client.deleted == []
-    assert helper.sent, "companion panel must be sent through Helper Bot"
+    assert helper.sent, "Default/Edit controls need a Helper companion"
     companion = helper.sent[0]
     assert companion["chat_id"] == CHAT
     assert "Request" in companion["text"]
@@ -926,35 +958,43 @@ async def test_hybrid_preserves_original_delivers_reply_and_companion(
     assert any("Sources" in label for label in labels)
     assert any("Continue Search" in label for label in labels)
     assert any("Answer Is Wrong" in label for label in labels)
+    assert any("Chat mode" in label for label in labels)
+    assert any("Dismiss" in label for label in labels)
     assert [len(row) for row in _button_rows(companion["buttons"])] == [3, 2]
+    datas = _button_data(companion["buttons"])
+    assert all("action:ai_reply_" in d for d in datas)
     parsed = json.loads(store.docs[chat_interaction.DOCUMENT_KEY])
     record = list(parsed["requests"].values())[-1]
-    assert record["mode"] == "hybrid"
+    assert record["mode"] == "edit"
     assert record["helper_message_ids"] == [companion["id"]]
     assert record["prompt"] == PROMPT
+    assert record["answer_message_id"] == MSG
+    assert record["capabilities"]["sources"] is True
     _sources_text, source_rows = chat_interaction.reply_sources_view(record, 0)
     assert "https://example.com/a" in _button_urls(source_rows)
-    # ReplyResolver is registered with the actual new reply message, not the original.
+    # ReplyResolver is registered with the edited in-place answer message.
     from backend.ai.context.reply_resolver import get_resolver
-    resolved = get_resolver().resolve(event.reply_ids[0], chat_id=CHAT)
+    resolved = get_resolver().resolve(MSG, chat_id=CHAT)
     assert resolved is not None
 
 
 @pytest.mark.asyncio
-async def test_hybrid_helper_unavailable_still_delivers_answer(monkeypatch, _state):
+async def test_edit_helper_unavailable_still_delivers_answer(monkeypatch, _state):
     client = _SelfClient(_state.events)
     result = EngineResult(success=True, response="No helper needed")
     event, client, _engine, _store = await _drive_execute(
-        monkeypatch, result, mode="hybrid", helper=None, client=client,
+        monkeypatch, result, mode="default-edit", helper=None, client=client,
     )
-    assert event.edits == []
-    assert len(event.replies) == 1
-    assert "No helper needed" in event.replies[0]
+    assert len(event.edits) >= 1
+    assert any("No helper needed" in str(text) for text in event.edits)
+    assert event.replies == []
     assert client.deleted == []
 
 
 @pytest.mark.asyncio
-async def test_edit_mode_unchanged_and_edits_in_place(monkeypatch, _state):
+async def test_edit_mode_edits_in_place_and_filters_buttons_to_capabilities(
+    monkeypatch, _state,
+):
     helper = _HelperClient(_state.events)
     client = _SelfClient(_state.events)
     result = EngineResult(success=True, response="Standard answer")
@@ -962,13 +1002,22 @@ async def test_edit_mode_unchanged_and_edits_in_place(monkeypatch, _state):
         monkeypatch, result, mode="default-edit", helper=helper, client=client,
     )
     assert event.replies == []
-    assert helper.sent == []
     assert client.deleted == []
     assert any("Standard answer" in str(text) for text in event.edits)
+    assert len(helper.sent) == 1
+    rows = _button_rows(helper.sent[0]["buttons"])
+    datas = _button_data(helper.sent[0]["buttons"])
+    # No sources and no search tool: Sources and Continue Search are hidden.
+    assert not any("ai_reply_sources" in d for d in datas)
+    assert not any("ai_reply_continue" in d for d in datas)
+    assert any("ai_reply_wrong" in d for d in datas)
+    assert any("ai_reply_view" in d for d in datas)
+    assert any("ai_reply_close" in d for d in datas)
+    assert all(len(row) <= 3 for row in rows)
 
 
 @pytest.mark.asyncio
-async def test_snapshot_mode_is_used_even_if_changed_during_request(
+async def test_snapshot_mode_is_used_even_if_timer_changes_during_request(
     monkeypatch, _state,
 ):
     import backend.bot.handlers.ai_unified as ai_unified
@@ -976,13 +1025,12 @@ async def test_snapshot_mode_is_used_even_if_changed_during_request(
     helper = _HelperClient(_state.events)
     client = _SelfClient(_state.events)
     event = _Event()
-    await chat_modes.set_default(chat_modes.MODE_EDIT)
-    await chat_modes.set_chat_mode(CHAT, "replace")
+    _install_timer(monkeypatch, "disabled", 0)
     _install_helper(monkeypatch, helper)
 
     class _ChangingEngine(_Engine):
         async def execute(self, request, status_callback=None):
-            await chat_modes.set_chat_mode(CHAT, "hybrid")
+            _install_timer(monkeypatch, "active", 86400)
             return self._result
 
     monkeypatch.setattr(ai_unified, "_engine", _ChangingEngine(
@@ -998,9 +1046,8 @@ async def test_snapshot_mode_is_used_even_if_changed_during_request(
         event, owner_id=OWNER, prompt_text=PROMPT, trigger_word="Nova",
         tz_str="UTC", client=client,
     )
-    # Request started in Replace mode and kept it, so original was deleted and
-    # the Helper inline panel delivered the answer even though chat mode is
-    # now Hybrid.
+    # Request started with a disabled timer (Replace) and kept that snapshot
+    # even though the chat timer became active during the request.
     assert client.deleted == [(CHAT, [MSG])]
     assert event.replies == []
     assert len(client.inline_sent) == 1
@@ -1009,7 +1056,7 @@ async def test_snapshot_mode_is_used_even_if_changed_during_request(
     assert "Snapshot answer" in helper.inline_edits[-1]["text"]
     assert client.edits == []
     assert helper.sent == []
-    assert (await chat_modes.resolve_mode(CHAT))["mode"] == "hybrid"
+    assert (await chat_modes.resolve_mode(CHAT))["mode"] == "edit"
 
 
 # ── callbacks, sources and panels ───────────────────────────────────────────
@@ -1045,38 +1092,26 @@ async def test_helper_callbacks_are_chat_bound_validated_and_idempotent(
     callback_event = _Event(chat_id=CHAT, message_id=helper_msg)
     callback_event.message_id = helper_msg
 
-    # Wrong chat cannot change the mode or edit the helper message.
-    ok, _detail, _text, _rows = await chat_interaction.set_reply_mode(
-        rid, OTHER_CHAT, helper_msg, "hybrid",
-    )
-    assert ok is False
-    assert callback_event.edits == []
+    # Wrong chat cannot edit the helper message or change its mode view.
     assert (await chat_modes.resolve_mode(CHAT))["mode"] == "edit"
     assert (await chat_interaction.edit_reply_view(
         rid, OTHER_CHAT, helper_msg, "modes",
     )) is False
     assert callback_event.edits == []
+    writes_before_views = len(_state.writes)
 
-    # Correct chat via the handler action switches the chat's mode. The edit
-    # goes through the callback event's existing Helper inline edit path.
-    await ai_chat_mode._ai_reply_set_mode_action(
-        callback_event, f"{rid}:hybrid", CHAT,
-    )
-    assert (await chat_modes.resolve_mode(CHAT))["mode"] == "hybrid"
+    # Mode view is automatic and read-only; it never writes mode overrides.
+    await ai_chat_mode._ai_reply_view_action(callback_event, f"{rid}:modes", CHAT)
+    assert "Chat interaction mode" in callback_event.edits[-1]
+    assert "Auto-delete timer" in callback_event.edits[-1]
+    assert "Effective: Default/Edit" in callback_event.edits[-1]
+    modes_buttons = _button_data(callback_event.edit_calls[-1]["buttons"])
+    assert not any("set_mode" in d for d in modes_buttons)
+    assert any("ai_reply_view" in d for d in modes_buttons)
+    assert len(_state.writes) == writes_before_views
     # The active response keeps its own mode snapshot.
     record = await chat_interaction.get_request(rid)
     assert record["mode"] == "replace"
-    assert "Chat interaction mode" in callback_event.edits[-1]
-    writes_after_first = len(_state.writes)
-    # Repeated same-mode callback is a no-op for storage.
-    await ai_chat_mode._ai_reply_set_mode_action(
-        callback_event, f"{rid}:hybrid", CHAT,
-    )
-    assert len(_state.writes) == writes_after_first
-
-    # Mode view then answer view via handler actions.
-    await ai_chat_mode._ai_reply_view_action(callback_event, f"{rid}:modes", CHAT)
-    assert "Chat interaction mode" in callback_event.edits[-1]
     await ai_chat_mode._ai_reply_view_action(callback_event, f"{rid}:answer", CHAT)
     assert "Callback answer" in callback_event.edits[-1]
 
@@ -1093,13 +1128,12 @@ async def test_helper_callbacks_are_chat_bound_validated_and_idempotent(
     assert await chat_interaction.continue_reply_search(rid, CHAT, MSG) is False
     assert await chat_interaction.mark_reply_wrong(rid, CHAT, MSG) is False
     assert await chat_interaction.edit_reply_view(rid, CHAT, MSG, "modes") is False
-    assert (await chat_interaction.set_reply_mode(rid, CHAT, MSG, "edit"))[0] is False
     assert (await chat_interaction.close_reply_request(rid, CHAT, MSG))[0] is False
     await ai_chat_mode._ai_reply_continue_action(wrong_event, f"{rid}:", CHAT)
     await ai_chat_mode._ai_reply_wrong_action(wrong_event, f"{rid}:", CHAT)
     assert len(callback_event.edits) == edits_before_wrong
     assert wrong_event.edits == []
-    assert (await chat_modes.resolve_mode(CHAT))["mode"] == "hybrid"
+    assert (await chat_modes.resolve_mode(CHAT))["mode"] == "edit"
     assert client.deleted == deleted_before_callbacks
 
     # Continue Search and Answer Is Wrong run the existing AI engine and edit
@@ -1240,7 +1274,8 @@ async def test_ai_settings_exposes_mode_control_and_current_chat_switch(
     )
     monkeypatch.setattr(ai_handler, "_get_owner_id", AsyncMock(return_value=OWNER))
     title, body, buttons = await ai_handler._ai_settings_panel_handler(None, "")
-    assert "Interaction mode" in body or "Interaction mode" in title
+    assert "Interaction mode · automatic" in body
+    assert "Hybrid" not in body
     assert "action:ai_chat_modes_current" in _button_data(buttons)
 
     event = _Event(chat_id=CHAT)
@@ -1248,77 +1283,53 @@ async def test_ai_settings_exposes_mode_control_and_current_chat_switch(
         event, "", CHAT,
     )
     assert f"`{CHAT}`" in body
-    texts = [str(getattr(b, "text", "") or "") for b in _flat_buttons(buttons)]
-    assert any("Edit / Standard" in t for t in texts)
-    assert any("Replace / Helper Panel" in t for t in texts)
-    assert any("Hybrid / Companion Panel" in t for t in texts)
-    assert "Inherit / Default" in body
+    assert "Auto-delete timer: Unknown" in body
+    assert "Effective: Default/Edit" in body
+    assert "Hybrid" not in body
     datas = _button_data(buttons)
-    assert f"action:ai_chat_set_mode:{CHAT}:replace" in datas
-    assert f"action:ai_chat_set_mode:{CHAT}:inherit" in datas
-
-    await ai_chat_mode._ai_chat_set_mode_action(event, f"{CHAT}:replace", CHAT)
-    assert (await chat_modes.resolve_mode(CHAT))["mode"] == "replace"
-    assert (await chat_modes.resolve_mode(CHAT))["source"] == "chat"
-    listed = chat_modes.list_configured_chats()
-    assert listed[0]["chat_id"] == CHAT and listed[0]["mode"] == "replace"
-    assert listed[0]["title"] == "Test Chat"
-
-    await ai_chat_mode._ai_chat_set_mode_action(event, f"{CHAT}:inherit", CHAT)
-    assert (await chat_modes.resolve_mode(CHAT))["source"] == "default"
-    assert chat_modes.list_configured_chats() == []
-
-    # An unconfigured arbitrary chat id cannot be changed from another chat.
-    await ai_chat_mode._ai_chat_set_mode_action(
-        _Event(chat_id=OTHER_CHAT), f"{OTHER_CHAT + 1}:replace", OTHER_CHAT,
-    )
-    assert chat_modes.list_configured_chats() == []
+    assert "panel:ai_settings" in datas
+    assert not any("ai_chat_set_mode" in d for d in datas)
+    assert not any("ai_chat_set_default" in d for d in datas)
 
 
 @pytest.mark.asyncio
-async def test_global_default_action_and_inherit_option(_state):
-    event = _Event(chat_id=CHAT)
-    title, body, buttons = await ai_chat_mode._ai_chat_set_default_action(
-        event, "hybrid", CHAT,
+async def test_overview_shows_automatic_rules_and_read_only_chat_view(
+    monkeypatch, _state,
+):
+    title, body, buttons = await ai_chat_mode._ai_chat_modes_panel_handler(None, "")
+    assert "Automatic selection" in body
+    assert "Active auto-delete timer → Default/Edit" in body
+    assert "Disabled auto-delete timer → Replace" in body
+    assert "Unknown timer state → Default/Edit" in body
+    assert "Hybrid" not in body
+    datas = _button_data(buttons)
+    assert not any("ai_chat_set_mode" in d for d in datas)
+    assert not any("ai_chat_set_default" in d for d in datas)
+    assert not any("panel:ai_chat_mode:" in d for d in datas)
+
+    _install_timer(monkeypatch, "active", 7 * 24 * 60 * 60)
+    title, body, buttons = await ai_chat_mode._ai_chat_modes_panel_handler(
+        _Event(chat_id=CHAT), "",
     )
-    assert (await chat_modes.resolve_mode(CHAT))["mode"] == "hybrid"
-    assert "Global default · Hybrid" in body
-    await ai_chat_mode._ai_chat_set_default_action(event, "invalid", CHAT)
-    assert (await chat_modes.resolve_mode(CHAT))["mode"] == "hybrid"
+    assert f"Current chat: `{CHAT}`" in body
+    assert "Auto-delete timer · Active (604800s)" in body
+    assert "Effective · Default/Edit" in body
+    assert "action:ai_chat_modes_current" in _button_data(buttons)
 
-
-@pytest.mark.asyncio
-async def test_manage_panel_paginates_twenty_plus_configured_chats(_state):
-    chat_ids = [-1002000 - i for i in range(22)]
-    for i, cid in enumerate(chat_ids):
-        await chat_modes.set_chat_mode(cid, "replace" if i % 2 else "hybrid", title=f"Chat {i:02d}")
-    title, body, buttons0 = await ai_chat_mode._ai_chat_modes_panel_handler(None, "")
-    assert "Configured chats · 22" in body
-    assert "Chat 00" in body and "Chat 07" in body and "Chat 08" not in body
-    assert "panel:ai_chat_modes:page:1" in _button_data(buttons0)
-
-    found = set()
-    for page in range(3):
-        _title, body, buttons = await ai_chat_mode._ai_chat_modes_panel_handler(
-            None, f"page:{page}",
-        )
-        datas = _button_data(buttons)
-        for cid in chat_ids:
-            if any(f"panel:ai_chat_mode:{cid}" in d for d in datas):
-                found.add(cid)
-        assert "Configured chats · 22" in body
-    assert found == set(chat_ids)
-
-    # Configured chat panel exists for a stored override and switches it.
-    title, body, buttons = await ai_chat_mode._ai_chat_mode_panel_handler(
-        None, str(chat_ids[0]),
+    _install_timer(monkeypatch, "disabled", 0)
+    _title, body, _buttons = await ai_chat_mode._ai_chat_modes_current_action(
+        _Event(chat_id=CHAT), "", CHAT,
     )
-    assert f"`{chat_ids[0]}`" in body
-    assert f"action:ai_chat_set_mode:{chat_ids[0]}:edit" in _button_data(buttons)
-    await ai_chat_mode._ai_chat_set_mode_action(
-        _Event(chat_id=chat_ids[1]), f"{chat_ids[0]}:edit", chat_ids[1],
+    assert "Auto-delete timer: Disabled" in body
+    assert "Effective: Replace / Helper Panel" in body
+    assert _state.writes == [], "viewing automatic mode must never write settings"
+
+    _install_timer(monkeypatch, "unknown", None)
+    _title, body, _buttons = await ai_chat_mode._ai_chat_modes_current_action(
+        _Event(chat_id=CHAT), "", CHAT,
     )
-    assert (await chat_modes.resolve_mode(chat_ids[0]))["mode"] == "edit"
+    assert "Auto-delete timer: Unknown" in body
+    assert "Effective: Default/Edit" in body
 
 
 def test_registration_uses_existing_panel_and_action_registries(monkeypatch):
@@ -1336,15 +1347,11 @@ def test_registration_uses_existing_panel_and_action_registries(monkeypatch):
         lambda name, builder: registered["builders"].append(name),
     )
     ai_chat_mode.register(None, OWNER)
-    assert {name for name, _kw in registered["panels"]} == {
-        "ai_chat_modes", "ai_chat_mode",
-    }
-    assert set(registered["builders"]) == {
-        "ai_chat_modes", "ai_chat_mode", "ai_replace",
-    }
+    assert {name for name, _kw in registered["panels"]} == {"ai_chat_modes"}
+    assert set(registered["builders"]) == {"ai_chat_modes", "ai_replace"}
     assert set(registered["actions"]) == {
-        "ai_chat_modes_current", "ai_chat_set_default", "ai_chat_set_mode",
-        "ai_reply_view", "ai_reply_sources", "ai_reply_set_mode",
+        "ai_chat_modes_current",
+        "ai_reply_view", "ai_reply_sources",
         "ai_reply_close", "ai_reply_continue", "ai_reply_wrong",
     }
 
@@ -1435,13 +1442,19 @@ async def test_content_language_persists_reloads_and_write_failure_is_visible(
 
 
 @pytest.mark.asyncio
-async def test_startup_restores_interaction_mode_and_content_language(_state):
+async def test_startup_restores_interaction_mode_and_content_language(
+    monkeypatch, _state,
+):
     from backend.ai import language as language_ai
     from backend.ai.database.manager import get_repository_manager
     from backend.runtime.supervisor import RuntimeSupervisor
 
-    assert (await chat_modes.set_default("hybrid"))[0] is True
-    assert (await chat_modes.set_chat_mode(CHAT, "replace"))[0] is True
+    legacy = json.dumps({
+        "schema_version": 1,
+        "default": "hybrid",
+        "chats": {str(CHAT): {"mode": "hybrid", "title": "Old"}},
+    })
+    _state.docs[chat_modes.DOCUMENT_KEY] = legacy
     assert (await content_language.set_language("fa", OWNER))[0] is True
 
     chat_modes.reset_for_tests()
@@ -1451,7 +1464,13 @@ async def test_startup_restores_interaction_mode_and_content_language(_state):
     supervisor.owner_id = OWNER
     await supervisor._restore_ai_chat_modes()
     await supervisor._restore_ai_content_language()
+    assert chat_modes.is_loaded() is True
+    assert chat_modes.current()["default"] == "edit"
+    assert _state.docs[chat_modes.DOCUMENT_KEY] == legacy
+    _install_timer(monkeypatch, "disabled", 0)
     assert (await chat_modes.resolve_mode(CHAT))["mode"] == "replace"
+    _install_timer(monkeypatch, "active", 3600)
+    assert (await chat_modes.resolve_mode(CHAT))["mode"] == "edit"
     assert content_language.is_loaded() is True
     assert content_language.current_code() == "fa"
     assert language_ai.global_preference(OWNER) == "fa"
@@ -1488,8 +1507,9 @@ async def test_configured_supabase_unavailable_fails_closed_without_memory_fallb
     ok, detail = await content_language.set_language("fa", OWNER)
     assert ok is False and "could not be read" in detail
     chat_modes.reset_for_tests()
-    assert (await chat_modes.set_default("replace"))[0] is False
-    assert (await chat_modes.set_chat_mode(CHAT, "replace"))[0] is False
+    loaded = await chat_modes.load()
+    assert loaded["default"] == "edit" and loaded["chats"] == {}
+    assert (await chat_modes.resolve_mode(CHAT))["mode"] == "edit"
 
 
 @pytest.mark.asyncio
@@ -2086,9 +2106,11 @@ async def test_consecutive_tool_progress_edits_and_final_keep_keyboard_and_callb
 
     await ai_chat_mode._ai_reply_view_action(callback, f"{rid}:modes", CHAT)
     assert callback.edit_calls[-1]["buttons"] is not None
-    assert f"action:ai_reply_set_mode:{rid}:replace" in _button_data(
-        callback.edit_calls[-1]["buttons"]
-    )
+    mode_datas = _button_data(callback.edit_calls[-1]["buttons"])
+    assert not any("set_mode" in d for d in mode_datas)
+    assert f"action:ai_reply_close:{rid}" not in mode_datas
+    assert f"action:ai_reply_view:{rid}:answer" in mode_datas
+    assert "Chat interaction mode" in callback.edits[-1]
 
     # Dismiss still deletes the same message instead of editing it.
     edits_before_close = len(callback.edit_calls)
@@ -2412,11 +2434,16 @@ async def test_replace_missing_inline_identity_removes_working_and_falls_back_to
     assert "stage=inline_identity failed exc=InlineIdMissing" in log_text
     assert "hint=enable_inline_feedback" in log_text
     parsed = json.loads(store.docs[chat_interaction.DOCUMENT_KEY])
-    record = list(parsed["requests"].values())[-1]
+    records = list(parsed["requests"].values())
+    record = next(item for item in records if item.get("mode") == "replace")
     assert record["status"] == "failed"
     assert record["prompt"] == PROMPT
     assert record["inline_message_id"] == ""
     assert record["helper_message_ids"] == []
+    edit_record = next(item for item in records if item.get("mode") == "edit")
+    assert edit_record["status"] == "completed"
+    assert edit_record["answer_message_id"] == MSG
+    assert len(helper.sent) == 1
 
 
 @pytest.mark.asyncio
@@ -2445,9 +2472,16 @@ async def test_replace_inline_identity_mismatch_is_rejected_and_falls_back_to_ed
     assert f"msg={working_id}" in log_text
     assert f"inline_msg={working_id + 100}" in log_text
     parsed = json.loads(store.docs[chat_interaction.DOCUMENT_KEY])
-    record = list(parsed["requests"].values())[-1]
+    records = list(parsed["requests"].values())
+    replace_records = [item for item in records if item.get("mode") == "replace"]
+    assert replace_records
+    record = replace_records[-1]
     assert record["status"] == "failed"
     assert record["inline_message_id"] == ""
+    assert any(
+        item.get("mode") == "edit" and item.get("status") == "completed"
+        for item in records
+    )
 
 
 @pytest.mark.asyncio
@@ -2827,13 +2861,9 @@ async def test_expired_missing_request_shows_notice_and_keeps_keyboard_without_a
     assert helper.inline_edits == helper.inline_edits[:edits_before]
     assert event.edits and "no longer available" in event.edits[-1]
     assert event.edit_calls[-1]["buttons"] is not None
-    assert _button_data(event.edit_calls[-1]["buttons"]) == [
-        f"action:ai_reply_sources:{rid}:0",
-        f"action:ai_reply_continue:{rid}",
-        f"action:ai_reply_wrong:{rid}",
-        f"action:ai_reply_view:{rid}:modes",
-        f"action:ai_reply_close:{rid}",
-    ]
+    # A missing request has no verifiable ownership or stored data, so no
+    # callback button that cannot act meaningfully is shown.
+    assert _button_data(event.edit_calls[-1]["buttons"]) == []
     log_text = "\n".join(item.getMessage() for item in caplog.records)
     assert f"request={rid} stage=followup_expired action=continue_search reason=not_found" in log_text
 

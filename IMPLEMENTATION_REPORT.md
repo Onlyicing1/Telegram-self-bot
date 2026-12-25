@@ -1103,3 +1103,84 @@ AI_LATENCY_TRACE id=9f3a1c7d2e40 outcome=success total_ms=1619.8 stage_count=11 
 - Live Telegram verification of the rendered separator, text-link entities,
   malformed-link stripping and preview suppression was not possible here; fake
   events validate emitted text, entities/offsets and `link_preview` flags only.
+
+
+## 11. Automatic auto-delete mode selection and shared response interactions (2026-12-25)
+
+### Root causes and integration points
+
+- Interaction modes had three values (Edit/Standard, Replace, Hybrid) with a
+  manual global default plus per-chat overrides. Hybrid kept the original
+  request and sent a new reply, so only Hybrid and Replace had the shared
+  interaction keyboard; normal AI chat and most AI tools did not.
+- Delivery mode is now resolved per chat from the real Telegram auto-delete
+  timer (`messages.getPeerDialogs` → `Dialog.ttl_period`) in
+  `backend/telegram_api/auto_delete.py` and `backend/ai/chat_modes.py`.
+- `backend/ai/chat_interaction.py` holds the shared capability-filtered
+  keyboard, views, callbacks and follow-up execution for both modes.
+- `backend/bot/handlers/ai_unified.py` snapshots the timer-selected mode once
+  per request, keeps Replace on the existing Helper inline query/menu flow,
+  and attaches the shared interaction companion to Default/Edit answers.
+- `backend/bot/handlers/ai_chat_mode.py` and `backend/bot/handlers/ai.py`
+  expose only the automatic rule/current timer state; manual mode controls and
+  obsolete mode actions were removed. `RuntimeSupervisor._restore_ai_chat_modes`
+  still loads the legacy document safely at boot.
+
+### Implemented behavior
+
+- Modes: **Default/Edit** (`edit`) and **Replace** (`replace`) only. Any
+  active auto-delete timer (any positive duration, no threshold) selects
+  Default/Edit; a disabled timer (None/0) selects Replace; unknown state or a
+  detection/Telegram failure selects Default/Edit. Timer lookup is cached per
+  chat (60s known, 10s unknown) with per-chat single-flight locking and a 5s
+  RPC timeout; failures never break an AI request.
+- Legacy `ai_chat_interaction_mode:v1` data is read-only and tolerant:
+  obsolete `hybrid` defaults/overrides are ignored safely, legacy request
+  records with `hybrid` normalize to `edit`, and no migration or document
+  rewrite occurs. Unrelated settings and stores are untouched.
+- Replace keeps the Helper inline query/menu flow, ownership rules, exact
+  chat/message binding, RTL connector layout, compact keyboard, Sources,
+  Continue Search, Answer Is Wrong, Chat mode and Dismiss. Callback views and
+  follow-ups edit the same Helper inline message; Dismiss deletes it with the
+  self client.
+- Default/Edit keeps in-place edits plus the compact clickable Sources block
+  and separator (duplicate trailing model source lists stripped). Its shared
+  controls live on a Helper companion (`attach_edit_interaction`); companion
+  failure never affects the answer. Follow-ups edit the owner's answer via the
+  self client; Dismiss deletes only the Helper companion.
+- Shared capabilities: Sources only when real normalized web sources exist;
+  Continue Search only for web/search-backed results or stored sources;
+  Answer Is Wrong only when no tools ran or only read-only retry-safe tools ran
+  (mutating, confirmation-required and unknown tools hide it); Chat mode and
+  Dismiss when the interaction message exists and ownership allows. Replace
+  keeps an optimistic compact 3+2 placeholder while working and filters the
+  final keyboard by real capabilities. Unsupported/forged follow-up actions are
+  rejected without running AI.
+- Normal AI chat, AI search and all applicable AI tools use the same shared
+  interaction/delivery/callback path through the existing engine, Dispatcher,
+  ToolRegistry, ToolExecutor and RuntimeSupervisor; no second executor,
+  scheduler, client or update loop was added.
+
+### Tests and validation
+
+- Added `tests/test_auto_delete_mode_and_interactions.py` (20 tests): timer
+  classification for seconds/minutes/hours/days/weeks/longer durations and
+  invalid values; `GetPeerDialogs` lookup/caching/single-flight/failure;
+  automatic selection and failure-safe fallback; no repeated RPC across AI
+  requests; timer-disabled Replace inline flow; timer-active Default/Edit
+  companion delivery; obsolete saved values and unrelated settings preserved;
+  capability matrix across normal chat, AI search, read-only, mutating,
+  confirmation-required and unknown tools; Replace button filtering; edit
+  companion callback binding/authorization; automatic read-only mode view;
+  follow-up answer edits with compact sources/entities; capability-denied
+  follow-ups; duplicate follow-up single execution; Dismiss ownership; and no
+  duplicate delivery.
+- Updated `tests/test_chat_interaction_modes.py` for automatic modes,
+  Default/Edit companion behavior, capability-filtered keyboards, removed
+  manual mode actions and legacy compatibility; **92 passed** across the two
+  focused files.
+- Full suite result is recorded in the final delivery report.
+- Live Telegram verification (real timer RPC, inline feedback, rendered
+  text-link entities and RTL layout) was not possible in this environment;
+  fake Telegram clients/events validate requests, emitted text, entities and
+  ownership flags only.
