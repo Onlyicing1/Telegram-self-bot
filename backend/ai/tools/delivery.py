@@ -109,9 +109,9 @@ def _render_markdown(text: str) -> str:
     # (snake_case, math like 2*3*4) are ambiguous and must stay literal.
     text = re.sub(r"(?<!\w)\*\*(?!\s)(.+?)(?<!\s)\*\*(?!\w)|(?<!\w)__(?!\s)(.+?)(?<!\s)__(?!\w)", lambda m: m.group(1) or m.group(2), text, flags=re.S)
     text = re.sub(r"(?<!\w)\*(?!\s)(.+?)(?<!\s)\*(?!\w)|(?<!\w)_(?!\s)(.+?)(?<!\s)_(?!\w)", lambda m: m.group(1) or m.group(2), text, flags=re.S)
-    text = re.sub(r"^\s{0,3}#{1,6}\s+", "", text, flags=re.M)
-    text = re.sub(r"^\s*[-*+]\s+", f"{sym.BULLET} ", text, flags=re.M)
-    text = re.sub(r"^\s*>\s?", "▎ ", text, flags=re.M)
+    text = re.sub(r"^[ \t]{0,3}#{1,6}[ \t]+", "", text, flags=re.M)
+    text = re.sub(r"^[ \t]*[-*+][ \t]+", f"{sym.BULLET} ", text, flags=re.M)
+    text = re.sub(r"^[ \t]*>[ \t]?", "▎ ", text, flags=re.M)
     text = text.replace("\\\\", "\\")
     return _restore(text, tokens)
 
@@ -462,6 +462,85 @@ def format_presentation(user_message: str, response_text: str, show_question: bo
     if not question:
         return answer
     return f"{question}\n{_question_connector(user_message)}\n{answer}"
+
+
+# Replace mode always uses the quoted-question connector layout. Its RTL
+# anchor is the exact ZWNJ + RLM pair the live Helper message layout requires,
+# so the connector column stays anchored without changing the shared Edit
+# presentation above.
+_REPLACE_RTL_PREFIX = "\u200c\u200f"
+_REPLACE_PDI = "\u2069"
+
+
+def _replace_isolate(text: str, rtl: bool) -> str:
+    if rtl:
+        return f"{_REPLACE_RTL_PREFIX}{text}{_REPLACE_PDI}"
+    return _bidi_isolate(text, False)
+
+
+def _replace_question_block(user_message: str) -> str:
+    lines = _presentation_lines(user_message)
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    rtl = _is_rtl_text(user_message)
+    return "\n".join(
+        _replace_isolate(
+            f"{_QUESTION_PREFIX}{line}" if line.strip() else _QUESTION_MARK,
+            rtl,
+        )
+        for line in lines
+    )
+
+
+def _replace_connector(user_message: str) -> str:
+    return _replace_isolate(_QUESTION_MARK, _is_rtl_text(user_message))
+
+
+def _replace_answer_block(response_text: str) -> str:
+    lines = _presentation_lines(response_text)
+    if not lines:
+        return _replace_isolate(_RTL_ANSWER_MARK, _is_rtl_text(response_text))
+    rtl = _is_rtl_text(response_text)
+    prefix = _RTL_ANSWER_PREFIX if rtl else _LTR_ANSWER_PREFIX
+    rendered = [_replace_isolate(f"{prefix}{lines[0]}", rtl)]
+    rendered.extend(
+        f"{_ANSWER_INDENT}{_replace_isolate(line, rtl)}" for line in lines[1:]
+    )
+    return "\n".join(rendered)
+
+
+def format_replace_status(user_message: str, status: str = "Working...") -> str:
+    """Progress state for Replace mode: question bars, connector, status only."""
+    body = status.strip() if isinstance(status, str) and status.strip() else "Working..."
+    question = _replace_question_block(user_message)
+    if not question:
+        return body
+    return f"{question}\n{_replace_connector(user_message)}\n{body}"
+
+
+def render_replace_answer_chunks(user_message: str, response_text: str) -> list[str]:
+    """Render Replace mode's answer layout with the shared normalization.
+
+    The exact layout is question bars, one blank bar connector, then the
+    directional elbow answer block. The answer's own paragraphs, lists and
+    line breaks are preserved by the same normalization used by Edit mode.
+    """
+    processed = process_output(response_text)
+    rendered_text = processed.text
+    question = _replace_question_block(user_message)
+    answer = _replace_answer_block(rendered_text)
+    if question:
+        full = f"{question}\n{_replace_connector(user_message)}\n{answer}"
+    else:
+        full = answer
+    budget = SAFE_LIMIT - _AI_PROVENANCE_UNITS
+    if _utf16_units(full) <= budget:
+        chunks = [full]
+    else:
+        chunks = _split_text(full, budget)
+    return [apply_ai_provenance_marker(chunk) for chunk in chunks]
 
 
 def apply_presentation_provenance(

@@ -239,6 +239,17 @@ async def _ai_chat_mode_inline_builder(event, extra: str) -> list:
     return [render(title, body, buttons)]
 
 
+async def _ai_replace_inline_builder(event, extra: str) -> list:
+    """Render one Replace request through the working Helper inline flow."""
+    from backend.helper.inline_engine import make_result
+
+    record = await chat_interaction.get_request(extra)
+    if record is None:
+        return [make_result("This response is no longer available.", "", buttons=[])]
+    text, rows = chat_interaction.replace_panel_view(record)
+    return [make_result(text, "", buttons=rows)]
+
+
 async def _ai_chat_modes_current_action(event, extra: str, chat_id: int):
     if not _valid_chat_id(chat_id):
         return "Chat interaction mode", f"{sym.STATE_FAILED} Unknown chat.", []
@@ -309,7 +320,7 @@ async def _ai_reply_view_action(event, extra: str, chat_id: int):
     if not msg_id:
         return None
     await chat_interaction.edit_reply_view(
-        request_id, int(chat_id or 0), msg_id, view,
+        request_id, int(chat_id or 0), msg_id, view, event=event,
     )
     return None
 
@@ -327,6 +338,7 @@ async def _ai_reply_sources_action(event, extra: str, chat_id: int):
         return None
     await chat_interaction.edit_reply_view(
         request_id, int(chat_id or 0), msg_id, "sources", max(0, page),
+        event=event,
     )
     return None
 
@@ -339,7 +351,7 @@ async def _ai_reply_set_mode_action(event, extra: str, chat_id: int):
     if not msg_id:
         return None
     await chat_interaction.set_reply_mode(
-        request_id, int(chat_id or 0), msg_id, mode,
+        request_id, int(chat_id or 0), msg_id, mode, event=event,
     )
     return None
 
@@ -352,7 +364,7 @@ async def _ai_reply_close_action(event, extra: str, chat_id: int):
     if not msg_id:
         return None
     await chat_interaction.close_reply_request(
-        request_id, int(chat_id or 0), msg_id,
+        request_id, int(chat_id or 0), msg_id, event=event,
     )
     return None
 
@@ -365,7 +377,7 @@ async def _ai_reply_continue_action(event, extra: str, chat_id: int):
     if not msg_id:
         return None
     await chat_interaction.continue_reply_search(
-        request_id, int(chat_id or 0), msg_id,
+        request_id, int(chat_id or 0), msg_id, event=event,
     )
     return None
 
@@ -378,7 +390,7 @@ async def _ai_reply_wrong_action(event, extra: str, chat_id: int):
     if not msg_id:
         return None
     await chat_interaction.mark_reply_wrong(
-        request_id, int(chat_id or 0), msg_id,
+        request_id, int(chat_id or 0), msg_id, event=event,
     )
     return None
 
@@ -395,6 +407,7 @@ def register(client, owner_id: int) -> None:
             parent="ai_chat_modes", title="Chat interaction mode",
         )
         register_inline_builder("ai_chat_mode", _ai_chat_mode_inline_builder)
+        register_inline_builder("ai_replace", _ai_replace_inline_builder)
         register_action("ai_chat_modes_current", _ai_chat_modes_current_action)
         register_action("ai_chat_set_default", _ai_chat_set_default_action)
         register_action("ai_chat_set_mode", _ai_chat_set_mode_action)

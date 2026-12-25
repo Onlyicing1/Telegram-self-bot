@@ -1,3 +1,84 @@
+# Implementation Report — Replace Mode Inline Flow and RTL Layout (2026-12-25)
+
+**Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)
+
+**Baseline:** `origin/main` `99fe5c0cb4c02c8e00bb0afd7074a729c7ff5f8d`
+
+**Status:** Replace mode switched to the existing Helper Bot inline menu flow,
+rendered with the exact RTL connector layout and native inline buttons. Focused
+checks pass locally. Live Telegram verification was not performed. No database
+schema, Supabase write, RLS, migration history, production data, secret, Render
+change, deployment or manual restart was made.
+
+## 1. Replace now uses the working inline menu flow
+
+- Direct Helper channel sending in Replace mode is removed. The Self-Bot issues
+  the inline query through `backend.helper.inline_engine.trigger` for the
+  registered `ai_replace:<request_id>` builder, clicks the first Helper result,
+  and captures the resulting message's actual chat and message id. This is the
+  same inline query/click mechanism every existing menu panel uses.
+- The Helper Bot is the inline result's via_bot and owns the native inline
+  keyboard. The Self-Bot deletes the original prompt only after the inline
+  handoff succeeds and is persisted. Inline failure keeps the original prompt
+  and falls back to normal Edit mode.
+- Progress and final text edits use the Self-Bot on the inline message it sent,
+  with no `buttons` argument, so the Helper Bot keyboard already attached by
+  the inline result is preserved. No direct Helper channel send/edit is made
+  for Replace.
+- Callback views now edit through the callback event's existing Helper inline
+  edit path instead of direct Helper channel edits. Ownership validation
+  (`_record_allowed`: request id, owner, click chat, exact Helper message id,
+  and rejection of the user's original message id) is unchanged. Dismiss deletes
+  the inline message with the Self-Bot that sent it; Hybrid companion frames keep
+  their Helper-owned transport.
+
+## 2. Exact rendered layout and buttons
+
+- Replace success renders the quoted-question connector layout:
+
+  ```
+  \u200c\u200f│ {user_question}\u2069
+  \u200c\u200f│\u2069
+  \u200c\u200f┘─ {ai_answer}\u2069
+  ```
+
+  The RTL lines use the exact ZWNJ + RLM anchor and PDI terminator. The
+  question keeps every line, the connector stays `┘─` (never reversed), and the
+  answer's paragraphs, lists and line breaks are preserved with four-space
+  continuation indentation and RTL-safe marks on every line. The shared
+  markdown list/quote/heading renderer no longer consumes a preceding blank
+  line, so paragraph-to-list breaks survive.
+- The inline result attaches native Telegram inline keyboard buttons to the
+  same message: `Sources`, `Continue Search`, and `Answer Is Wrong`, bound to
+  the existing `ai_reply_*` callback actions and request ownership validation.
+- The existing Edit/Hybrid presentation formatter is untouched.
+
+## 3. Files changed
+
+- `backend/ai/chat_interaction.py` (inline query/click handoff, Self-Bot text
+  edits and dismiss, callback event edits, exact Replace panel rendering)
+- `backend/ai/tools/delivery.py` (`format_replace_status`,
+  `render_replace_answer_chunks`, paragraph/list break preservation)
+- `backend/bot/handlers/ai_chat_mode.py` (`ai_replace` inline builder, callback
+  event wiring)
+- `tests/test_chat_interaction_modes.py` (inline-flow fakes and updated/added
+  regression tests, including exact RTL layout and multiline Persian output)
+- `IMPLEMENTATION_REPORT.md` (this section)
+
+## 4. Checks
+
+- `tests/test_chat_interaction_modes.py`, `tests/test_language_contract.py`,
+  `tests/test_ai_presentation_redesign.py`, `tests/test_ai_provenance.py`,
+  `tests/test_09_reply_to_ai.py`, `tests/test_helper_callback_receipt.py`,
+  `tests/test_save_reply_panel_edit.py`, `tests/test_callback_latency_burst.py`:
+  **246 passed** (exit 0).
+- `compileall -q backend tests` and `git diff --check`: pass.
+- No live Telegram check was performed in this workspace; the rendered text
+  and keyboard rows are verified through the actual inline builder and
+  callback handlers in tests, not a live client.
+
+---
+
 # Implementation Report — Replace Interaction Flow Fix (2026-12-24)
 
 **Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)
