@@ -978,9 +978,12 @@ AI_LATENCY_TRACE id=9f3a1c7d2e40 outcome=success total_ms=1619.8 stage_count=11 
   are disabled, and the answer's normalization, provenance, RTL layout and
   existing chunking are preserved. The compact block follows the last answer
   message; if a near-limit answer cannot hold it, it is sent as one additional
-  compact message rather than truncating the answer. Link offsets are computed
-  in UTF-16 against the final rendered text, so Persian text, bidi isolation,
-  emoji surrogate pairs and provenance-marker insertion stay exact.
+  compact message rather than truncating the answer. The compact section is
+  separated from the answer by a visible horizontal line (`─────────`); with no
+  stored source records neither the separator nor the section is added. Link
+  offsets are computed in UTF-16 against the final rendered text, so Persian
+  text, bidi isolation, emoji surrogate pairs and provenance-marker insertion
+  stay exact.
 - **Hybrid**: unchanged. Its normal reply remains plain as before, and stored
   sources remain available through the Helper companion Sources button.
 
@@ -1005,3 +1008,51 @@ AI_LATENCY_TRACE id=9f3a1c7d2e40 outcome=success total_ms=1619.8 stage_count=11 
 - Live Telegram verification of actual text-link rendering and preview
   suppression was not possible here; tests use fake Telethon events and assert
   the emitted `formatting_entities`, UTF-16 offsets and `link_preview=False`.
+
+## 9. Remove duplicate model-generated source sections (2026-12-25)
+
+### Root cause
+
+- The model sometimes included its own trailing source list in the answer text
+  (`Sources`, `منابع`, `منابع برای جزئیات بیشتر`). The delivery renderer only
+  controlled the source block it appended itself, so Default/Edit rendered the
+  model's raw list and then appended the compact stored-source block, and
+  Replace rendered the model's list in the answer body because only the old
+  renderer source block had been removed.
+
+### Implemented behavior
+
+- **Shared stripping**: `delivery.strip_source_sections` removes only a
+  trailing section under a recognized source heading, including markdown
+  headings/list markers and `+N more in Sources` lines. Inline URLs, citations
+  and answer prose are preserved.
+- **Default / Edit**: `deliver_response` strips a trailing model-generated
+  source section before normalization. With stored source records it appends
+  one compact `Sources` section separated by a visible horizontal line
+  (`─────────`) with short clickable `MessageEntityTextUrl` labels and link
+  previews disabled. With no stored records it adds neither separator nor
+  section.
+- **Replace**: `build_single_message_text` strips the model-generated source
+  section for initial answers and both follow-ups (Continue Search and Answer
+  Is Wrong), so no source section/list or “more in Sources” text enters the
+  body. Stored source records stay intact for the Sources button, and the same
+  inline message and 3+2 keyboard are preserved.
+- **Hybrid**: unchanged.
+
+### Tests and validation
+
+- Added regressions in `tests/test_chat_interaction_modes.py` for model
+  generated Persian and English source sections, inline answer URL/citation
+  preservation, Default/Edit compact section with separator and UTF-16 link
+  offsets, no-source omission, Replace initial answer and both follow-up
+  actions, same-message/3+2 keyboard retention, and Sources button retrieval.
+- Focused `tests/test_chat_interaction_modes.py` +
+  `tests/test_ai_presentation_redesign.py`: **141 passed**.
+- Full tracked suite (`python3 -m pytest -q` excluding the three pre-existing
+  untracked old-branch files noted in section 7): **8,761 passed, 27 skipped,
+  3 warnings** in **182.18s**.
+- `python3 -m compileall -q` on the changed Python files and
+  `git diff --check`: exit 0.
+- Live Telegram verification (real rendered separator, text-link entities,
+  preview suppression and model output) was not possible here; fake events
+  validate emitted text, entities/offsets and `link_preview` flags only.

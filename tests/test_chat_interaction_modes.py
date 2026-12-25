@@ -3047,3 +3047,207 @@ async def test_edit_long_answer_preserves_chunks_and_keeps_sources_visible():
         assert _decode_utf16_slice(
             final["text"], entity.offset, entity.length,
         ) == source["title"]
+
+
+@pytest.mark.asyncio
+async def test_strip_source_sections_keeps_answer_urls_and_inline_citations():
+    from backend.ai.tools.delivery import strip_source_sections
+
+    persian = (
+        "پاسخ اصلی با استناد به https://inline.example/ref و منبع [1].\n\n"
+        "منابع برای جزئیات بیشتر:\n"
+        "- خبرگزاری نمونه — https://model.example/a\n"
+        "- وب‌سایت دوم — https://model.example/b"
+    )
+    assert strip_source_sections(persian) == (
+        "پاسخ اصلی با استناد به https://inline.example/ref و منبع [1]."
+    )
+    english = (
+        "Answer body.\n\n**Sources:**\n"
+        "1. First — https://model.example/a\n"
+        "2. Second — https://model.example/b"
+    )
+    assert strip_source_sections(english) == "Answer body."
+    inline = (
+        "The answer cites https://inline.example/ref directly.\n"
+        "Sources are explained inside this sentence."
+    )
+    assert strip_source_sections(inline) == inline
+    # A heading inside the answer is not a trailing source list.
+    middle = "Sources\nThis is discussed first.\nThen the answer continues here."
+    assert strip_source_sections(middle) == middle
+
+
+@pytest.mark.asyncio
+async def test_default_edit_removes_model_sources_and_appends_one_compact_section(
+    monkeypatch, _state,
+):
+    answer = (
+        "پاسخ فارسی با یک یافته مهم و استناد https://inline.example/ref.\n\n"
+        "منابع برای جزئیات بیشتر:\n"
+        "- منبع مدل — https://model.example/one\n"
+        "- منبع دوم — https://model.example/two"
+    )
+    result = _web_result(answer)
+    event, _client, _engine, _store = await _drive_execute(
+        monkeypatch, result, mode="default-edit", prompt="سؤال فارسی",
+    )
+    final_call = event.edit_calls[-1]
+    text = final_call["text"]
+    assert "پاسخ فارسی با یک یافته مهم" in text
+    assert "https://inline.example/ref" in text
+    assert "منابع" not in text
+    assert "منبع مدل" not in text
+    assert "model.example" not in text
+    assert text.count("Sources") == 1
+    assert text.count("─────────") == 1
+    assert "Source A" in text and "Source B" in text and "Fetched Page" in text
+    assert "https://example.com/a" not in text
+    assert "https://example.org/b" not in text
+    assert "https://fetched.example/final" not in text
+    assert "more in Sources" not in text
+    assert final_call["link_preview"] is False
+    entities = final_call.get("formatting_entities") or []
+    assert len(entities) == 3
+    labels = ["Source A", "Source B", "Fetched Page"]
+    urls = [
+        "https://example.com/a",
+        "https://example.org/b",
+        "https://fetched.example/final",
+    ]
+    for entity, label, url in zip(entities, labels, urls):
+        assert isinstance(entity, tl_types.MessageEntityTextUrl)
+        assert entity.url == url
+        assert _decode_utf16_slice(text, entity.offset, entity.length) == label
+
+
+@pytest.mark.asyncio
+async def test_default_edit_without_sources_omits_separator_and_section(
+    monkeypatch, _state,
+):
+    result = EngineResult(
+        success=True,
+        response=(
+            "Direct answer.\n\n"
+            "Sources:\n- Model source — https://model.example/a"
+        ),
+        metadata={"tool_results": []},
+    )
+    event, _client, _engine, _store = await _drive_execute(
+        monkeypatch, result, mode="default-edit",
+    )
+    final_call = event.edit_calls[-1]
+    text = final_call["text"]
+    assert "Direct answer." in text
+    assert "Sources" not in text
+    assert "─────────" not in text
+    assert "model.example" not in text
+    assert "more in Sources" not in text
+
+
+@pytest.mark.asyncio
+async def test_replace_removes_model_sources_and_keeps_sources_button(
+    monkeypatch, _state,
+):
+    helper = _HelperClient(_state.events)
+    client = _SelfClient(_state.events)
+    answer = (
+        "Replace answer cites https://inline.example/ref.\n\n"
+        "Sources:\n"
+        "- Model A — https://model.example/one\n"
+        "- Model B — https://model.example/two\n\n"
+        "+2 more in Sources"
+    )
+    result = _web_result(answer)
+    event, client, _engine, store = await _drive_execute(
+        monkeypatch, result, mode="replace", helper=helper, client=client,
+    )
+    final = helper.inline_edits[-1]
+    text = final["text"]
+    assert "Replace answer" in text
+    assert "https://inline.example/ref" in text
+    assert "Sources" not in text
+    assert "منابع" not in text
+    assert "more in Sources" not in text
+    assert "model.example" not in text
+    assert "https://example.com/a" not in text
+    assert "https://fetched.example/final" not in text
+    assert final["link_preview"] is False
+    assert client.inline_sent and final["message_id"] == client.inline_sent[0]["id"]
+    parsed = json.loads(store.docs[chat_interaction.DOCUMENT_KEY])
+    record = list(parsed["requests"].values())[-1]
+    _assert_compact_answer_keyboard(final["buttons"], record["id"])
+    source_text, source_rows = chat_interaction.reply_sources_view(record, 0)
+    assert "Stored source records: 3" in source_text
+    assert _button_urls(source_rows) == [
+        "https://example.com/a",
+        "https://example.org/b",
+        "https://fetched.example/final",
+    ]
+    assert event.edits == []
+
+
+@pytest.mark.parametrize(
+    ("prefix", "action"),
+    [
+        ("action:ai_reply_continue:", "continue_search"),
+        ("action:ai_reply_wrong:", "answer_is_wrong"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_replace_followups_remove_model_sources_and_keep_records(
+    monkeypatch, _state, prefix, action,
+):
+    handle, helper, client = await _completed_replace(monkeypatch, _state)
+    rid = handle.request_id
+    panel_id = handle.helper_message_id
+    payload = _payload_from_final_panel(helper, prefix)
+    answer = (
+        f"{action} answer cites https://inline.example/{action}.\n\n"
+        "منابع:\n"
+        "- منبع مدل — https://model.example/followup\n\n"
+        "+1 more in Sources"
+    )
+    engine = _FollowupEngine([
+        _web_result(
+            answer,
+            sources=[{
+                "title": "Follow Up Source",
+                "url": "https://followup.example/new",
+            }],
+        ),
+    ])
+    _install_followup_engine(monkeypatch, engine)
+    edits_before = len(helper.inline_edits)
+
+    event = await _click_callback_payload(payload, panel_id)
+    await _wait_followups(rid)
+
+    assert event.answered == 1
+    assert engine.calls == 1
+    new_edits = helper.inline_edits[edits_before:]
+    for edit in new_edits:
+        assert edit["message_id"] == panel_id
+        assert edit["inline_id"].id == panel_id
+        assert edit["link_preview"] is False
+        _assert_compact_answer_keyboard(edit["buttons"], rid)
+    text = new_edits[-1]["text"]
+    assert f"{action} answer" in text
+    assert f"https://inline.example/{action}" in text
+    assert "Sources" not in text
+    assert "منابع" not in text
+    assert "more in Sources" not in text
+    assert "model.example" not in text
+    assert "https://followup.example/new" not in text
+    assert "Follow Up Source" not in text
+    assert "https://example.com/a" not in text
+    assert len(client.inline_sent) == 1
+
+    record = await chat_interaction.get_request(rid)
+    assert record["status"] == "completed"
+    assert "https://followup.example/new" in [s["url"] for s in record["sources"]]
+    _sources_text, source_rows = chat_interaction.reply_sources_view(record, 0)
+    urls = _button_urls(source_rows)
+    assert "https://followup.example/new" in urls
+    assert "https://example.com/a" in urls
+    assert "https://fetched.example/final" in urls

@@ -922,6 +922,8 @@ async def deliver_single_message(
       * the attachment itself cannot be sent \u2192 the existing paginated delivery
         is used as a last resort so extracted content is never silently lost.
     """
+    if isinstance(response_text, str) and not preserve_request:
+        response_text = strip_source_sections(response_text)
     if not isinstance(response_text, str) or not response_text.strip():
         failure_text = format_failure(
             user_message, "Error\nAI returned no response.", show_question
@@ -1038,6 +1040,92 @@ async def deliver_single_message(
 
 _SOURCE_LIST_LIMIT = 16
 _SOURCE_LABEL_UNITS = 48
+_SOURCE_SEPARATOR = "─" * 9
+_SOURCE_HEADING = "Sources"
+_SOURCE_HEADINGS = frozenset({
+    "sources",
+    "منابع",
+    "منابع برای جزئیات بیشتر",
+})
+_SOURCE_LIST_MARKER_RE = re.compile(
+    r"^(?:[-*•●▪◦–—]|\d+[.)]|[۰-۹٠-٩]+[.)])\s*"
+)
+_SOURCE_URLISH_RE = re.compile(
+    r"https?://|www\.|\]\([^)]+\)|\b[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\b"
+)
+
+
+def _source_heading_key(line: str) -> str:
+    value = str(line or "").strip()
+    value = re.sub(r"^#{1,6}\s*", "", value)
+    value = re.sub(r"^[\s*_~`>]+", "", value)
+    value = re.sub(r"[\s*_~`]+", " ", value).strip()
+    value = re.sub(r"\s*[:：.!。]+\s*$", "", value)
+    value = value.replace("ي", "ی").replace("ك", "ک")
+    value = value.replace("\u200c", " ")
+    value = re.sub(r"[\u064b-\u065f\u0670]", "", value)
+    return " ".join(value.split()).casefold()
+
+
+def _is_source_section_heading(line: str) -> bool:
+    key = _source_heading_key(line)
+    if not key:
+        return False
+    if key in _SOURCE_HEADINGS:
+        return True
+    return key.startswith("منابع برای جزئیات بیشتر")
+
+
+def _looks_like_source_section_line(line: str) -> bool:
+    stripped = str(line or "").strip()
+    if not stripped:
+        return True
+    if _SOURCE_LIST_MARKER_RE.match(stripped):
+        return True
+    if _SOURCE_URLISH_RE.search(stripped):
+        return True
+    if re.search(r"more in Sources\s*$", stripped, re.I):
+        return True
+    # A plain, short title line under a source heading is still a source entry.
+    return len(stripped) <= 200 and not re.search(r"[.!?؟。]$", stripped)
+
+
+def strip_source_sections(text: str) -> str:
+    """Remove a trailing, model-generated duplicate source list from an answer.
+
+    Only a trailing section under a recognized source heading (Sources,
+    منابع, منابع برای جزئیات بیشتر) is removed. Inline URLs, citations and
+    other answer content are never touched.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return text
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    changed = False
+    while True:
+        cut: int | None = None
+        for index in range(len(lines) - 1, -1, -1):
+            if _is_source_section_heading(lines[index]):
+                cut = index
+                break
+        if cut is None:
+            break
+        tail = lines[cut + 1:]
+        if not all(_looks_like_source_section_line(line) for line in tail):
+            break
+        lines = lines[:cut]
+        while lines and not lines[-1].strip():
+            lines.pop()
+        changed = True
+    while lines and re.search(
+        r"^\s*(?:\+?\d+\s+)?more in Sources\s*$", lines[-1], re.I,
+    ):
+        lines.pop()
+        while lines and not lines[-1].strip():
+            lines.pop()
+        changed = True
+    if not changed:
+        return text
+    return "\n".join(lines).rstrip()
 
 
 def _trim_source_label(text: str, max_units: int) -> str:
@@ -1099,7 +1187,9 @@ def _compact_source_links(sources: Any) -> list[dict[str, str]]:
 
 
 def _source_raw_lines(items: list[dict[str, str]]) -> list[str]:
-    return ["Sources"] + [f"{sym.BULLET} {item['label']}" for item in items]
+    return [_SOURCE_SEPARATOR, _SOURCE_HEADING] + [
+        f"{sym.BULLET} {item['label']}" for item in items
+    ]
 
 
 def _render_source_suffix(
@@ -1192,6 +1282,8 @@ async def deliver_response(
     preserve_request: bool = False,
     sources: Any = (),
 ) -> DeliveryResult:
+    if isinstance(response_text, str) and not preserve_request:
+        response_text = strip_source_sections(response_text)
     if not isinstance(response_text, str) or not response_text.strip():
         # A whitespace-only response is NO response (live evidence: response
         # == " " passed the truthiness check, then normalization raised

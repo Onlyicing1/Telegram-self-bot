@@ -521,6 +521,30 @@ the self client. The remaining causes of the observed live behavior were:
   provider/tool execution was verified. Focused tests prove application
   behavior against fakes only; remote live behavior remains unverified.
 
+## M. Duplicate source removal and compact Sources separator (2026-12-25)
+
+- **Root cause**: the model sometimes generated its own trailing source
+  section (`Sources`, `منابع`, `منابع برای جزئیات بیشتر`) in the answer text.
+  The renderer only controlled its own appended source block, so Default/Edit
+  showed the model's raw list plus the compact source block, and Replace
+  passed the model's list through in the answer body because only the old
+  renderer source block was removed.
+- **Fix**: `delivery.strip_source_sections` removes only a trailing section
+  under a recognized source heading while keeping inline answer URLs and
+  citations. Default/Edit calls it before normalization and appends the
+  compact stored-source block with a visible `─────────` separator; with no
+  stored sources neither separator nor section is added. Replace calls it in
+  `build_single_message_text` for initial answers and both follow-ups, so no
+  source section/list or “more in Sources” text appears in the body while
+  stored records stay available through the Sources button.
+- **Tests**: new regressions cover model-generated Persian and English source
+  sections, inline URL preservation, Default/Edit separator and compact links,
+  Replace initial and both follow-ups, same message and 3+2 keyboard, and
+  Sources button retrieval.
+- **Live gap**: no live Telegram verification of model output rendering or
+  the separator/entities; fake events validate the emitted text, entities and
+  offsets only.
+
 ## L. Source presentation by AI interaction mode (2026-12-25)
 
 - **Inspected**: Replace's `_source_block` appended `Sources` and raw

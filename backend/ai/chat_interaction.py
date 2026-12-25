@@ -1253,7 +1253,8 @@ async def build_single_message_text(
     message. Never splits into extra messages and never blindly truncates.
     """
     limit = max(600, int(limit or SINGLE_MESSAGE_LIMIT))
-    answer = str(answer_text or "").strip() or "Response delivered."
+    answer = delivery_mod.strip_source_sections(str(answer_text or "")).strip()
+    answer = answer or "Response delivered."
     show = True if replace else bool(show_question)
     question = _fitted_question(
         user_message, show,
@@ -1288,7 +1289,8 @@ async def build_single_message_text(
                 raise
             except Exception:
                 summary = ""
-            summary = _extractive_summary(str(summary or ""), target) if summary else ""
+            summary = delivery_mod.strip_source_sections(str(summary or "")).strip()
+            summary = _extractive_summary(summary, target) if summary else ""
             if not summary:
                 continue
             candidate = summary
