@@ -1289,3 +1289,145 @@ AI_LATENCY_TRACE id=9f3a1c7d2e40 outcome=success total_ms=1619.8 stage_count=11 
 - Existing retry/fallback behavior for normal requests is preserved by tests,
   but live interaction between the new bounded large-context path and the
   production provider quota/cooldown state remains unverified.
+
+## 13. Dynamic multi-model large-context scheduling (2026-12-25)
+
+### Evidence and proven root causes (production request `233b79b9abb0`)
+
+- **Static chunk reservation + up-front tasks.** In the previous implementation
+  (`e63a339`), `_execute_large_batches` assigned each chunk to one model up front
+  and created all tasks/semaphores immediately. A slow or failing model kept its
+  reserved chunks; a fast/idle model could not take them. With 11 chunks and
+  concurrency 4, three chunks remained stuck for about 60.5s, the batch failed,
+  and final synthesis never ran because it waited for all chunks to succeed.
+- **Collapsed provider errors.** `_call` raised a generic `HistoryAIError` for
+  all provider failures, so the scheduler could not distinguish input-length
+  400, 429, model 404, auth, timeout or empty output. It had no context-length
+  splitting, no request-scoped 404 exclusion, no cooldown recovery waiting and
+  no category-specific reassignment.
+- **No per-provider concurrency bound.** The large-context scheduler bounded
+  global/model concurrency but not providers. ProviderManager's provider
+  semaphore defaults (4, zai 2) allowed different models of the same provider to
+  run concurrently and consume the same provider quota.
+- **Eligibility mismatch for the configured primary.** Production Model Testing
+  published `proven_usable_candidates(..., include_configured=False)` into
+  `_model_candidates`, which excludes the configured default model, while
+  `context_model_pool` required the primary to be in the tested set. The active
+  primary could therefore be missing in production even when Model Testing
+  marked it AVAILABLE; tests masked this by putting the primary directly into
+  `_model_candidates`.
+- **`shared_enabled=false` semantics (proven from source).** In
+  `ProviderManager.chat`, `shared_enabled` is only a log label for ONE routing
+  call: it is true only when the caller sets `routing.fallback=true` and the
+  global Automatic Fallback toggle is on. Large-context chunks deliberately pin
+  `routing={mode: manual, provider, model, fallback: false}` so each call is
+  one fixed model; multi-model work was selected earlier by
+  `history_ai_service`. Thus the per-call `shared_enabled=false` log did not
+  mean the whole request used one model. The scheduler now keeps pinned calls,
+  and also honours the global fallback switch: disabled means primary-only and
+  no silent multi-model override.
+
+### Implementation
+
+- `backend/ai/providers/manager/manager.py`, `health.py`:
+  `ProviderHealthState`/health adds `concurrency_limit(name)`, reused by
+  `acquire`; manager adds `replace_tested_models`, `provider_concurrency_limit`
+  and `context_model_wait_seconds`. `context_model_pool` now uses the complete
+  Model Testing AVAILABLE evidence (`_tested_available`, including the
+  configured primary) unioned with `_model_candidates`, includes the primary
+  only when tested, and returns `fallback_enabled`. When global fallback is
+  disabled the pool is primary-only. Existing health, enablement, cooldown,
+  quarantine, unavailable and capability rules are reused.
+- `backend/ai/model_tester.py`, `candidate_pool.py`: Model Testing computes the
+  complete AVAILABLE list (with configured model) and publishes it as optional
+  `tested_available` evidence; candidate pool load/restore repopulates
+  `_tested_available`. Old publish/load/restore contracts remain compatible.
+- `backend/services/history_ai_service.py`:
+  - Strict eligibility: every dispatch rechecks
+    `manager.context_model_eligible`/waits against Model Testing evidence; no
+    untested/disabled/cooling/unavailable model receives chunk or synthesis
+    work. When large context is needed and no eligible model exists, the
+    request fails explicitly instead of using an untested default.
+  - Dynamic shared queue: one pending deque/list of `_WorkItem`s with attempts,
+    tried-model pairs, split depth and chronological order. A work-conserving
+    scheduler dispatches to any eligible model with free global/provider/model
+    capacity, prefers least-assigned compatible models, and immediately gives
+    the next compatible pending item to whichever model finishes first. Per-
+    provider concurrency is capped at `min(LARGE_CONTEXT_PER_PROVIDER_CONCURRENCY,
+    manager.provider_concurrency_limit(provider))` (1 by default), per-model 1,
+    global min(4, model count). Completed items are kept; only failed items are
+    requeued. No duplicate in-flight item is dispatched; completion is stored
+    by original order and sorted before synthesis.
+  - Error-specific recovery: `_classify_provider_failure` normalizes
+    metadata/provider_matrix/text into `rate_limit`, `model_not_found`,
+    `context_length`, `auth`, `timeout`, `transient`, `empty`,
+    `invalid_output`, `invalid_request`, `deadline`, `provider`. 404 excludes
+    the model for the request and requeues the chunk; auth excludes the
+    provider; 429 applies existing ProviderManager cooldown and work continues
+    on other providers (bounded same-model cooldown retry only when no other
+    option and the wait fits the remaining deadline/wait cap); timeout/transient
+    and empty/invalid output have bounded retries/reassignment; context-length
+    errors reduce that model's learned budget and use a compatible model or
+    bounded ordered splitting. Explicit per-item attempt cap (3), total call
+    bound, split depth 3, split-event cap 32, recovery wait cap 10s and the
+    request deadline prevent loops/storms. Cancellation/deadline/terminal
+    failure cancels and awaits all in-flight child tasks.
+  - Adaptive splitting: each model has a safe input budget from verified context
+    metadata (system/metadata/output reserves + 15% margin; conservative 8192
+    fallback when unknown). Chunks only go to models whose budget fits. On a
+    confirmed context-length error the failed item is requeued to a compatible
+    model if usable, otherwise split into ordered subchunks; a single oversized
+    `[id] text` line (including reply suffix) is split without dropping text or
+    id, translation parts for the same id are merged chronologically.
+  - Synthesis/translation: final synthesis starts only after all required chunks
+    have valid results and receives them in original chronological order;
+    oversized synthesis payloads use bounded hierarchical merge batches with the
+    same eligibility/queue/recovery rules. Successful chunks are never rerun
+    during synthesis. Translation uses the same queue and preserves message ids,
+    chronology and reply metadata. Incomplete work fails honestly (no partial
+    summary presented as complete).
+  - Observability: structured `AI_LARGE_CONTEXT_ACTIVATED`, `_CALL`, `_SPLIT`,
+    `_REQUEUE` and `_TRACE` logs plus latency metadata add chunk totals/pending/
+    in-flight/completed/failed/split, total attempts, per-call provider/model/
+    duration/attempt/split depth, reassignment/retry reasons, provider limits,
+    synthesis status/timing/levels/hierarchical and total elapsed. Messages,
+    prompts and credentials are not logged; only bounded machine tokens/counts.
+- `backend/ai/latency.py`: allow-list extends the new bounded diagnostic keys.
+  Existing dispatcher history-tool dedup/cap and provider_success vs
+  delivery_confirmed/delivery_outcome separation are preserved.
+
+### Tests and results
+
+- `tests/test_large_context_processing.py` now has **34 tests** (18 existing +
+  16 new deterministic mocked-provider tests). New coverage pins: only tested
+  AVAILABLE models receive requests (including untested configured primary),
+  fast model takes pending chunks, slow model does not block others, same-
+  provider models respect provider concurrency, 429 cooldown keeps work on
+  another provider, 404 exclusion + requeue, context-length bounded splitting and
+  recovery, oversized single-message split preserving id/reply/content, no
+  reprocessing of successful chunks, out-of-order completion chronological
+  synthesis, all-providers-unavailable bounded termination, fallback-disabled
+  primary-only and shared_enabled=false semantics plus enabled multi-model
+  routing, large synthesis without duplicate tool calls, delivery failure not
+  confirmed, cancellation/deadline child-task cleanup, and the ~52k-token
+  11-chunk mixed 429/404/context-length regression that recovers in order.
+  Existing 18 tests continue to pass.
+- `tests/test_history_ai_tools.py` helper now supplies one Model Testing
+  candidate to match the strict-eligibility contract; that suite (65 tests)
+  plus the large-context file: **99 passed**.
+- Focused regression run across candidate pool, Model Testing results/snapshot,
+  automatic fallback contract/model, task routing/fallback suites, history AI
+  tools, latency instrumentation and provider fallback traffic (14 test files):
+  **290 passed** (with `python3 -m compileall -q backend tests` and
+  `git diff --check` passing).
+- `python3 -m compileall -q backend tests`, `git diff --check` passed.
+- No production speed improvement or live Telegram delivery is claimed: tests
+  use mocked providers and controlled delays only.
+
+### Remaining verification gaps
+
+- No live Telegram/provider/Model Testing verification was available; real
+  provider failure categories, actual cooldown/quota timing, production latency
+  change and confirmed Telegram final-message delivery remain unverified.
+- `tests/test_model_tester.py` could not be collected here because the offline
+  environment lacks `fastapi`; other Model Testing result/snapshot tests ran.

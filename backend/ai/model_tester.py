@@ -708,6 +708,8 @@ def proven_usable_candidates(
     results: list[dict[str, Any]],
     complete_models: dict[str, list[Any]],
     providers_status: list[Any],
+    *,
+    include_configured: bool = False,
 ) -> dict[str, list[str]]:
     """Map provider -> model ids PROVEN AVAILABLE by this diagnostic run.
 
@@ -748,7 +750,8 @@ def proven_usable_candidates(
         leftover = sorted(i for i in ids if i not in known)
         default_model = configured.get(provider, "")
         feed[provider] = [
-            mid for mid in (ordered + leftover) if mid and mid != default_model
+            mid for mid in (ordered + leftover)
+            if mid and (include_configured or mid != default_model)
         ]
     return feed
 
@@ -781,7 +784,13 @@ def _feed_production_candidates(
         from backend.ai.engine.engine import get_engine
 
         feed = proven_usable_candidates(results, complete_models, providers_status)
+        all_available = proven_usable_candidates(
+            results, complete_models, providers_status, include_configured=True,
+        )
         pm = get_engine().provider_manager
+        tested_setter = getattr(pm, "replace_tested_models", None)
+        if callable(tested_setter):
+            tested_setter(all_available)
         published: dict[str, list[str]] = {}
         for p in providers_status:
             if p.capability_kind != "chat" or not p.has_key or p.name == "dummy":
@@ -860,7 +869,10 @@ async def test_all_models(
     )
     if feed is not None:
         # Persist only a COMPLETE feed; a partial run already refused above.
-        await candidate_pool.publish(feed)
+        all_available = proven_usable_candidates(
+            results, complete_models, providers_status, include_configured=True,
+        )
+        await candidate_pool.publish(feed, tested_available=all_available)
 
     summary = _build_summary(results, len(discovered_models))
     logger.info(
@@ -1052,7 +1064,10 @@ async def test_all_models_streaming(
     )
     if feed is not None:
         # Persist only a COMPLETE feed; a partial run already refused above.
-        await candidate_pool.publish(feed)
+        all_available = proven_usable_candidates(
+            results, complete_models, providers_status, include_configured=True,
+        )
+        await candidate_pool.publish(feed, tested_available=all_available)
 
     summary = _build_summary(results, len(discovered_models))
     logger.info(

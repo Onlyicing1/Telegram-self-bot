@@ -48,7 +48,7 @@ from backend.helper import symbols as sym
 import asyncio
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Sequence
 
 from backend.ai import language as language_ai
@@ -131,9 +131,13 @@ SUMMARIZE_CHUNK_TOKEN_BUDGET = DEFAULT_MAX_CONTEXT_TOKENS
 # input budget or the existing single-model path cannot safely process it.
 LARGE_CONTEXT_MAX_MODELS = 4
 LARGE_CONTEXT_MAX_CONCURRENCY = 4
+LARGE_CONTEXT_PER_PROVIDER_CONCURRENCY = 1
 LARGE_CONTEXT_PER_MODEL_CONCURRENCY = 1
 LARGE_CONTEXT_MAX_ATTEMPTS = 3
 LARGE_CONTEXT_MAX_SYNTHESIS_LEVELS = 4
+LARGE_CONTEXT_MAX_SPLIT_DEPTH = 3
+LARGE_CONTEXT_MAX_SPLIT_EVENTS = 32
+LARGE_CONTEXT_MAX_RECOVERY_WAIT_S = 10.0
 LARGE_CONTEXT_DEFAULT_MODEL_CONTEXT = 8192
 LARGE_CONTEXT_INSTRUCTION_RESERVE_TOKENS = 1024
 LARGE_CONTEXT_SUMMARY_OUTPUT_RESERVE_TOKENS = 1024
@@ -613,6 +617,20 @@ class _LargeChunk:
     tokens: int
 
 
+@dataclass
+class _WorkItem:
+    """One ordered unit of pending large-context work."""
+
+    uid: int
+    order: tuple[int, ...]
+    units: tuple[str, ...]
+    message_ids: tuple[int, ...]
+    tokens: int
+    split_depth: int = 0
+    attempts: int = 0
+    tried: set[tuple[str, str]] = field(default_factory=set)
+
+
 @dataclass(frozen=True)
 class _ContextModel:
     provider: str
@@ -755,33 +773,63 @@ def _select_context_models(models: Sequence[_ContextModel]) -> list[_ContextMode
     return sorted(models, key=_model_selection_key)[:LARGE_CONTEXT_MAX_MODELS]
 
 
-def _assign_payload_tokens(
-    payload_tokens: Sequence[int], models: Sequence[_ContextModel],
-) -> list[_ContextModel]:
-    """Deterministic bounded distribution: one model per chunk, balanced."""
-    counts: dict[tuple[str, str], int] = {model.pair: 0 for model in models}
-    assignment: list[_ContextModel] = []
-    max_safe = max((model.safe_input_tokens for model in models), default=0)
-    for index, tokens in enumerate(payload_tokens):
-        suitable = [m for m in models if m.safe_input_tokens >= tokens]
-        if not suitable:
-            raise HistoryAIError(
-                f"part {index + 1} needs {tokens} input tokens, more than the "
-                f"largest eligible model safe budget ({max_safe}); it was not "
-                "split, truncated or omitted.",
-                code=ERROR_TOO_LARGE,
-                metadata={"chunks_failed": 1},
-            )
-        chosen = min(
-            suitable,
-            key=lambda m: (
-                counts[m.pair],
-                _model_selection_key(m),
-            ),
-        )
-        counts[chosen.pair] += 1
-        assignment.append(chosen)
-    return assignment
+def _classify_provider_failure(metadata: Any, text: str = "") -> str:
+    """Normalize a provider failure into one recovery category."""
+    meta = metadata if isinstance(metadata, dict) else {}
+    ftype = str(meta.get("failure_type") or "").strip().lower()
+    try:
+        status = int(meta.get("http_status") or 0)
+    except (TypeError, ValueError):
+        status = 0
+    matrix_categories: list[str] = []
+    matrix_texts: list[str] = []
+    matrix = meta.get("provider_matrix")
+    if isinstance(matrix, list):
+        for entry in matrix:
+            if not isinstance(entry, dict) or entry.get("outcome") != "failed":
+                continue
+            category = str(entry.get("category") or "").strip().lower()
+            if category:
+                matrix_categories.append(category)
+            if entry.get("reason"):
+                matrix_texts.append(str(entry.get("reason")))
+    parts = [str(text or ""), *matrix_texts]
+    for key in (
+        "provider_error_message", "provider_error_code", "provider_error_type",
+        "provider_error_reasons", "error",
+    ):
+        if meta.get(key):
+            parts.append(str(meta.get(key)))
+    parts.extend(matrix_categories)
+    blob = " ".join(parts).lower()
+    context_markers = (
+        "context length", "context window", "maximum context", "max context",
+        "context_length", "too many tokens", "token limit", "input length",
+        "prompt is too long", "reduce the length", "maximum number of tokens",
+        "exceeds the maximum", "request too large", "input too long",
+        "context limit", "too long for",
+    )
+    if ftype in ("rate_limited", "rate_limit") or status == 429 or "rate_limited" in matrix_categories:
+        return "rate_limit"
+    if ftype in ("model_not_found", "model_lookup") or status == 404 or "model_not_found" in matrix_categories:
+        return "model_not_found"
+    if status == 413 or ftype == "context_length" or any(marker in blob for marker in context_markers):
+        return "context_length"
+    if ftype in ("auth", "billing") or status in (401, 402, 403) or any(
+        category in ("auth", "billing") for category in matrix_categories
+    ):
+        return "auth"
+    if ftype == "timeout" or "timeout" in matrix_categories:
+        return "timeout"
+    if ftype in ("server", "network") or (500 <= status < 600) or any(
+        category in ("server", "network") for category in matrix_categories
+    ):
+        return "transient"
+    if ftype == "empty_response":
+        return "empty"
+    if ftype == "request" or "request" in matrix_categories:
+        return "invalid_request"
+    return "provider"
 
 
 def _model_currently_eligible(manager: Any, model: _ContextModel) -> bool:
@@ -842,30 +890,29 @@ def _maybe_large_context_plan(
         )
         return None
     raw_models = pool.get("models") if isinstance(pool, dict) else None
-    if not isinstance(raw_models, list) or not raw_models:
-        return None
     models: list[_ContextModel] = []
-    for item in raw_models:
-        if not isinstance(item, dict):
-            continue
-        provider = str(item.get("provider") or "").strip()
-        model_id = str(item.get("model") or "").strip()
-        if not provider or not model_id:
-            continue
-        models.append(_ContextModel(
-            provider=provider,
-            model=model_id,
-            source=str(item.get("source") or "tested_pool"),
-            context_limit=int(item.get("context_limit") or 0),
-            safe_input_tokens=_model_safe_input_tokens(item, operation=operation),
-            average_latency_s=float(item.get("average_latency_s") or 0.0),
-            requests=int(item.get("requests") or 0),
-            success_rate=float(item.get("success_rate") or 1.0),
-        ))
-    if not models:
-        return None
+    if isinstance(raw_models, list):
+        for item in raw_models:
+            if not isinstance(item, dict):
+                continue
+            provider = str(item.get("provider") or "").strip()
+            model_id = str(item.get("model") or "").strip()
+            if not provider or not model_id:
+                continue
+            models.append(_ContextModel(
+                provider=provider,
+                model=model_id,
+                source=str(item.get("source") or "tested_pool"),
+                context_limit=int(item.get("context_limit") or 0),
+                safe_input_tokens=_model_safe_input_tokens(item, operation=operation),
+                average_latency_s=float(item.get("average_latency_s") or 0.0),
+                requests=int(item.get("requests") or 0),
+                success_rate=float(item.get("success_rate") or 1.0),
+            ))
     primary_raw = pool.get("primary") if isinstance(pool, dict) else None
     if not isinstance(primary_raw, dict) or not primary_raw.get("provider"):
+        if not models:
+            return None
         primary_raw = {
             "provider": models[0].provider,
             "model": models[0].model,
@@ -892,6 +939,16 @@ def _maybe_large_context_plan(
     existing_over_capacity = len(existing_chunks) > existing_capacity
     if not context_over_budget and not existing_over_capacity:
         return None
+    if not models:
+        if not context_over_budget:
+            # The normal path still owns its capacity refusal; no untested
+            # model is dispatched to make that decision.
+            return None
+        raise HistoryAIError(
+            "No currently eligible Model Testing model can process this large history.",
+            code=ERROR_PROVIDER,
+            metadata={"failure_category": "no_eligible_models"},
+        )
     reason = (
         "context_exceeds_safe_input_budget"
         if context_over_budget else "existing_path_capacity_exceeded"
@@ -910,7 +967,6 @@ def _maybe_large_context_plan(
         # The context fits ONE model safely and needs no parallel chunks: keep
         # the existing path's own capacity decision (and its honest refusal).
         return None
-    assignment = _assign_payload_tokens([chunk.tokens for chunk in chunks], selected)
     synthesis_reserve = (
         LARGE_CONTEXT_SYNTHESIS_RESERVE_S
         if operation == SUMMARIZE and len(chunks) > 1 else 0.0
@@ -933,7 +989,7 @@ def _maybe_large_context_plan(
         primary_safe_input_tokens=primary_safe,
         chunks=tuple(chunks),
         models=tuple(selected),
-        assignment=tuple(assignment),
+        assignment=tuple(selected),
         concurrency=concurrency,
         budget_s=budget,
         chunk_budget=chunk_budget,
@@ -948,6 +1004,9 @@ def _record_large_context_activation(
         activation_reason=plan.reason,
         estimated_input_tokens=plan.estimated_input_tokens,
         chunk_count=len(plan.chunks),
+        chunks_total=len(plan.chunks),
+        chunks_pending=len(plan.chunks),
+        chunks_split=0,
         chunk_budget=plan.chunk_budget,
         model_count=len(plan.models),
         model_assignment=assignment,
@@ -977,21 +1036,40 @@ def _log_large_context_trace(
     error_code: str = "",
 ) -> None:
     values = dict(stats or {})
+    assignment = _safe_token(
+        values.get("model_assignment") or _assignment_token(plan.assignment), 240,
+    )
+    reasons = values.get("reassignment_reasons")
+    if isinstance(reasons, dict) and reasons:
+        reason_token = _safe_token(
+            ",".join(f"{key}:{int(value)}" for key, value in sorted(reasons.items())),
+            240,
+        )
+    else:
+        reason_token = _safe_token(reasons, 240) if reasons else "-"
     logger.info(
         "AI_LARGE_CONTEXT_TRACE request_id=%s operation=%s outcome=%s "
         "error=%s activation_reason=%s estimated_input_tokens=%d chunk_count=%d "
+        "chunks_total=%d chunks_pending=%d chunks_in_flight=%d chunks_split=%d "
         "chunk_budget=%d model_count=%d model_assignment=%s concurrency=%d "
         "retries=%d failures=%d chunks_completed=%d chunks_failed=%d "
+        "reassignment_reasons=%s provider_limits=%s synthesis_status=%s "
         "synthesis_ms=%.1f synthesis_levels=%d hierarchical=%s total_ms=%.1f",
         request_id or "-", plan.operation, "ok" if success else "failed",
         _safe_token(error_code, 48) if error_code else "-",
         plan.reason, plan.estimated_input_tokens, len(plan.chunks),
-        plan.chunk_budget, len(plan.models), _assignment_token(plan.assignment),
-        plan.concurrency,
+        int(values.get("chunks_total", len(plan.chunks)) or 0),
+        int(values.get("chunks_pending", 0) or 0),
+        int(values.get("chunks_in_flight", 0) or 0),
+        int(values.get("chunks_split", 0) or 0),
+        plan.chunk_budget, len(plan.models), assignment, plan.concurrency,
         int(values.get("retries", 0) or 0),
         int(values.get("failures", 0) or 0),
         int(values.get("chunks_completed", 0) or 0),
         int(values.get("chunks_failed", 0) or 0),
+        reason_token,
+        _safe_token(values.get("provider_limits") or "-", 240),
+        _safe_token(values.get("synthesis_status") or "not_run", 48),
         float(values.get("synthesis_ms", 0.0) or 0.0),
         int(values.get("levels", 0) or 0),
         str(bool(values.get("hierarchical", False))).lower(),
@@ -999,11 +1077,20 @@ def _log_large_context_trace(
     )
 
 
+def _failure_category_of(exc: BaseException) -> str:
+    if isinstance(exc, HistoryAIError):
+        category = str((exc.metadata or {}).get("failure_category") or "").strip()
+        if category:
+            return category[:48]
+        if exc.code == ERROR_TOO_LARGE:
+            return "context_length"
+    return "provider"
+
+
 async def _execute_large_batches(
     manager: Any,
     payloads: Sequence[str],
     payload_tokens: Sequence[int],
-    assignment: Sequence[_ContextModel],
     models: Sequence[_ContextModel],
     *,
     system: str,
@@ -1013,180 +1100,545 @@ async def _execute_large_batches(
     budget_s: float,
     stage_name: str = "large_context_chunk",
     parser: Any = None,
+    payload_units: Sequence[Sequence[str]] | None = None,
+    payload_message_ids: Sequence[Sequence[int]] | None = None,
 ) -> tuple[list[Any], dict[str, Any]]:
-    """Run independent batches on ONE assigned model each; retry only a failed
-    batch on another currently eligible model, preserving completed batches."""
+    """Run a bounded, work-conserving shared queue of large-context work.
+
+    Any eligible model with capacity takes the next compatible pending item;
+    a failed item is requeued or split, while completed items are preserved.
+    Global, per-provider and per-model concurrency are enforced together.
+    """
     loop = asyncio.get_running_loop()
     stats: dict[str, Any] = {
-        "calls": 0, "retries": 0, "failures": 0,
-        "chunks_completed": 0, "chunks_failed": 0,
+        "calls": 0, "total_attempts": 0, "retries": 0, "failures": 0,
+        "chunks_total": len(payloads), "chunks_pending": len(payloads),
+        "chunks_in_flight": 0, "chunks_completed": 0, "chunks_failed": 0,
+        "chunks_split": 0, "reassignment_reasons": {},
     }
     if not payloads:
+        stats["chunks_pending"] = 0
         return [], stats
-    global_sem = asyncio.Semaphore(
-        max(1, min(LARGE_CONTEXT_MAX_CONCURRENCY, max(1, len(models))))
-    )
-    model_sems = {
-        model.pair: asyncio.Semaphore(LARGE_CONTEXT_PER_MODEL_CONCURRENCY)
-        for model in models
-    }
-
-    def _next_model(tokens: int, tried: set[tuple[str, str]]) -> _ContextModel | None:
-        candidates = [
-            model for model in models
-            if model.pair not in tried
-            and model.safe_input_tokens >= tokens
-            and _model_currently_eligible(manager, model)
-        ]
-        if not candidates:
-            return None
-        return sorted(candidates, key=_model_selection_key)[0]
-
-    async def _one(index: int, payload: str, tokens: int, initial: _ContextModel) -> Any:
-        current = initial if _model_currently_eligible(manager, initial) else None
-        if current is None:
-            current = _next_model(tokens, set())
-        if current is None:
-            stats["chunks_failed"] += 1
-            raise HistoryAIError(
-                f"part {index + 1} has no currently eligible model with enough input capacity",
-                code=ERROR_PROVIDER,
-            )
-        attempts = 0
-        tried: set[tuple[str, str]] = set()
-        last_error: HistoryAIError | None = None
-        while True:
-            if not _model_currently_eligible(manager, current):
-                tried.add(current.pair)
-                replacement = _next_model(tokens, tried)
-                if replacement is None:
-                    break
-                current = replacement
-            attempts += 1
-            tried.add(current.pair)
-            stats["calls"] += 1
-            started = loop.time()
-            try:
-                async with global_sem:
-                    async with model_sems.get(
-                        current.pair, asyncio.Semaphore(1)
-                    ):
-                        raw = await _call(
-                            manager,
-                            system=system,
-                            payload=payload,
-                            request_id=request_id,
-                            deadline=deadline,
-                            routing=current.routing(),
-                        )
-                value = parser(raw, index) if parser is not None else raw
-                duration_ms = (loop.time() - started) * 1000.0
-                ai_latency.record_stage(
-                    stage_name, duration_ms, ai_latency.OUTCOME_OK,
-                    chunk_index=index,
-                    provider=_safe_token(current.provider, 40),
-                    model=_safe_token(current.model, 80),
-                    attempt=attempts,
-                    success=True,
-                )
-                logger.info(
-                    "AI_LARGE_CONTEXT_CALL request_id=%s stage=%s operation=%s "
-                    "item=%d provider=%s model=%s attempt=%d duration_ms=%.1f outcome=ok",
-                    request_id or "-", stage_name, operation, index + 1,
-                    _safe_token(current.provider, 40),
-                    _safe_token(current.model, 80), attempts, duration_ms,
-                )
-                return value
-            except asyncio.CancelledError:
-                raise
-            except HistoryAIError as exc:
-                duration_ms = (loop.time() - started) * 1000.0
-                stats["failures"] += 1
-                ai_latency.record_stage(
-                    stage_name, duration_ms, ai_latency.OUTCOME_FAILED,
-                    chunk_index=index,
-                    provider=_safe_token(current.provider, 40),
-                    model=_safe_token(current.model, 80),
-                    attempt=attempts,
-                    success=False,
-                    failure_type=_safe_token(exc.code, 48),
-                )
-                logger.warning(
-                    "AI_LARGE_CONTEXT_CALL request_id=%s stage=%s operation=%s "
-                    "item=%d provider=%s model=%s attempt=%d duration_ms=%.1f "
-                    "outcome=failed error=%s",
-                    request_id or "-", stage_name, operation, index + 1,
-                    _safe_token(current.provider, 40),
-                    _safe_token(current.model, 80), attempts, duration_ms,
-                    _safe_token(exc.code, 48),
-                )
-                last_error = exc
-            if attempts >= LARGE_CONTEXT_MAX_ATTEMPTS:
-                break
-            replacement = _next_model(tokens, tried)
-            if replacement is None:
-                break
-            stats["retries"] += 1
-            current = replacement
-        stats["chunks_failed"] += 1
-        code = last_error.code if isinstance(last_error, HistoryAIError) else ERROR_PROVIDER
+    models_list = list(models)
+    if not models_list:
         raise HistoryAIError(
-            f"part {index + 1} of {len(payloads)} failed after {attempts} bounded model attempt(s)",
-            code=code,
-            metadata={
-                "chunks_failed": 1,
-                "chunks": len(payloads),
-                "retries": stats["retries"],
-                "failures": stats["failures"],
-            },
-        ) from last_error
-
-    tasks = [
-        asyncio.create_task(_one(index, payload, int(payload_tokens[index]), assignment[index]))
-        for index, payload in enumerate(payloads)
-    ]
-    try:
-        results = await asyncio.wait_for(
-            asyncio.gather(*tasks, return_exceptions=True),
-            timeout=max(MIN_PROVIDER_CALL_TIMEOUT_S, float(budget_s)),
-        )
-    except asyncio.TimeoutError as exc:
-        raise HistoryAIError(
-            f"the large-context work did not finish within {budget_s:.0f}s",
+            "No eligible model is available for this large-context work.",
             code=ERROR_PROVIDER,
-            metadata={
-                "chunks_failed": len(payloads),
-                "chunks": len(payloads),
-                "retries": stats["retries"],
-                "failures": stats["failures"],
-            },
-        ) from exc
-    for result in results:
-        if isinstance(result, asyncio.CancelledError):
-            raise result
-    failures = [item for item in results if isinstance(item, BaseException)]
-    stats["chunks_completed"] = len(results) - len(failures)
-    if failures:
-        first = failures[0]
-        code = first.code if isinstance(first, HistoryAIError) else ERROR_PROVIDER
-        stats["chunks_failed"] = max(stats["chunks_failed"], len(failures))
-        detail = (
-            str(first) if isinstance(first, HistoryAIError)
-            else type(first).__name__
+            metadata={**stats, "failure_category": "no_eligible_models"},
         )
-        raise HistoryAIError(
-            f"{len(failures)} of {len(payloads)} part(s) failed after bounded retries; "
-            f"no partial result was returned ({detail})",
-            code=code,
-            metadata={
-                "chunks_failed": stats["chunks_failed"],
-                "chunks": len(payloads),
-                "chunks_completed": stats["chunks_completed"],
-                "retries": stats["retries"],
-                "failures": stats["failures"],
-            },
-        ) from first
-    return results, stats
+    global_limit = max(1, min(LARGE_CONTEXT_MAX_CONCURRENCY, len(models_list)))
+
+    def _provider_limit(name: str) -> int:
+        getter = getattr(manager, "provider_concurrency_limit", None)
+        if callable(getter):
+            try:
+                return max(1, min(
+                    LARGE_CONTEXT_PER_PROVIDER_CONCURRENCY, int(getter(name)),
+                ))
+            except Exception:  # noqa: BLE001
+                pass
+        return LARGE_CONTEXT_PER_PROVIDER_CONCURRENCY
+
+    provider_limits = {
+        model.provider: _provider_limit(model.provider) for model in models_list
+    }
+    provider_active = {provider: 0 for provider in provider_limits}
+    model_active = {model.pair: 0 for model in models_list}
+    model_budget = {model.pair: model.safe_input_tokens for model in models_list}
+    assigned_counts = {model.pair: 0 for model in models_list}
+    excluded_models: set[tuple[str, str]] = set()
+    excluded_providers: set[str] = set()
+    total_calls_limit = max(1, len(payloads)) * (
+        LARGE_CONTEXT_MAX_ATTEMPTS + LARGE_CONTEXT_MAX_SPLIT_DEPTH + 2
+    )
+    uid = 0
+    pending: list[_WorkItem] = []
+    for index, payload in enumerate(payloads):
+        if payload_units is not None and index < len(payload_units):
+            units = tuple(str(unit) for unit in payload_units[index])
+        else:
+            units = (str(payload),) if str(payload) else ()
+        mids = (
+            tuple(int(mid) for mid in payload_message_ids[index])
+            if payload_message_ids is not None and index < len(payload_message_ids)
+            else ()
+        )
+        pending.append(_WorkItem(
+            uid=uid, order=(index,), units=units, message_ids=mids,
+            tokens=int(payload_tokens[index]), split_depth=0,
+        ))
+        uid += 1
+    in_flight: dict[asyncio.Task[Any], tuple[_WorkItem, _ContextModel]] = {}
+    completed: list[tuple[tuple[int, ...], Any]] = []
+    active_total = 0
+    total_calls = 0
+    splits_total = 0
+    reasons: dict[str, int] = stats["reassignment_reasons"]
+
+    def _note_reason(reason: str) -> None:
+        reasons[reason] = int(reasons.get(reason, 0)) + 1
+
+    def _provider_limits_token() -> str:
+        return ",".join(
+            f"{_safe_token(name, 40)}:{limit}"
+            for name, limit in sorted(provider_limits.items())
+        )
+
+    def _usage_token() -> str:
+        return ",".join(
+            f"{_safe_token(model.provider, 40)}:{_safe_token(model.model, 80)}:{count}"
+            for model in models_list for count in [assigned_counts.get(model.pair, 0)]
+            if count
+        )[:240] or "-"
+
+    def _stats_meta(failed_count: int | None = None) -> dict[str, Any]:
+        stats["calls"] = total_calls
+        stats["total_attempts"] = total_calls
+        stats["chunks_pending"] = len(pending)
+        stats["chunks_in_flight"] = len(in_flight)
+        stats["chunks_completed"] = len(completed)
+        if failed_count is not None:
+            stats["chunks_failed"] = int(failed_count)
+        stats["reassignment_reasons"] = dict(reasons)
+        stats["provider_limits"] = _provider_limits_token()
+        stats["model_assignment"] = _usage_token()
+        return stats
+
+    def _wait_for_pair(model: _ContextModel) -> float | None:
+        if model.pair in excluded_models or model.provider in excluded_providers:
+            return None
+        getter = getattr(manager, "context_model_wait_seconds", None)
+        if callable(getter):
+            try:
+                wait = getter(model.provider, model.model)
+            except Exception:  # noqa: BLE001
+                return None
+            if wait is None:
+                return None
+            try:
+                return max(0.0, float(wait))
+            except (TypeError, ValueError):
+                return None
+        return 0.0 if _model_currently_eligible(manager, model) else None
+
+    def _split_item(item: _WorkItem, target_override: int | None = None) -> list[tuple[tuple[str, ...], tuple[int, ...], int]]:
+        if item.split_depth >= LARGE_CONTEXT_MAX_SPLIT_DEPTH:
+            return []
+        if item.tokens <= LARGE_CONTEXT_MIN_CHUNK_TOKENS:
+            return []
+        if splits_total >= LARGE_CONTEXT_MAX_SPLIT_EVENTS:
+            return []
+        budgets = [
+            model_budget.get(model.pair, 0)
+            for model in models_list
+            if _wait_for_pair(model) is not None
+        ]
+        max_budget = max(budgets or [LARGE_CONTEXT_MIN_CHUNK_TOKENS])
+        target = item.tokens // 2 if target_override is None else int(target_override)
+        target = max(LARGE_CONTEXT_MIN_CHUNK_TOKENS, min(target, max_budget))
+        if target >= item.tokens:
+            target = max(LARGE_CONTEXT_MIN_CHUNK_TOKENS, item.tokens // 2)
+        if target >= item.tokens:
+            return []
+        return _split_work_item(item, target)
+
+    def _replace_with_subitems(
+        item: _WorkItem,
+        pieces: Sequence[tuple[tuple[str, ...], tuple[int, ...], int]],
+    ) -> None:
+        nonlocal uid, splits_total
+        if item in pending:
+            pending.remove(item)
+        for sub_index, (units, mids, tokens) in enumerate(pieces):
+            pending.append(_WorkItem(
+                uid=uid, order=item.order + (sub_index,), units=units,
+                message_ids=mids, tokens=tokens,
+                split_depth=item.split_depth + 1,
+            ))
+            uid += 1
+        pending.sort(key=lambda entry: entry.order)
+        splits_total += 1
+        stats["chunks_split"] = int(stats.get("chunks_split", 0)) + 1
+        _note_reason("context_length_split")
+
+    async def _run_item(model: _ContextModel, item: _WorkItem) -> Any:
+        started = loop.time()
+        attempt = item.attempts
+        index = item.order[0]
+        try:
+            raw = await _call(
+                manager,
+                system=system,
+                payload="\n".join(item.units),
+                request_id=request_id,
+                deadline=deadline,
+                routing=model.routing(),
+            )
+            if parser is not None:
+                try:
+                    value = parser(raw, item)
+                except HistoryAIError as exc:
+                    exc.metadata.setdefault("failure_category", "invalid_output")
+                    raise
+            else:
+                value = raw
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            duration_ms = (loop.time() - started) * 1000.0
+            category = _failure_category_of(exc)
+            ai_latency.record_stage(
+                stage_name, duration_ms, ai_latency.OUTCOME_FAILED,
+                chunk_index=index,
+                provider=_safe_token(model.provider, 40),
+                model=_safe_token(model.model, 80),
+                attempt=attempt, split_depth=item.split_depth,
+                success=False, failure_type=_safe_token(category, 48),
+            )
+            logger.warning(
+                "AI_LARGE_CONTEXT_CALL request_id=%s stage=%s operation=%s "
+                "item=%d provider=%s model=%s attempt=%d split_depth=%d "
+                "duration_ms=%.1f outcome=failed error=%s",
+                request_id or "-", stage_name, operation, index + 1,
+                _safe_token(model.provider, 40),
+                _safe_token(model.model, 80), attempt, item.split_depth,
+                duration_ms, _safe_token(category, 48),
+            )
+            raise
+        duration_ms = (loop.time() - started) * 1000.0
+        ai_latency.record_stage(
+            stage_name, duration_ms, ai_latency.OUTCOME_OK,
+            chunk_index=index,
+            provider=_safe_token(model.provider, 40),
+            model=_safe_token(model.model, 80),
+            attempt=attempt, split_depth=item.split_depth,
+            success=True,
+        )
+        logger.info(
+            "AI_LARGE_CONTEXT_CALL request_id=%s stage=%s operation=%s "
+            "item=%d provider=%s model=%s attempt=%d split_depth=%d "
+            "duration_ms=%.1f outcome=ok",
+            request_id or "-", stage_name, operation, index + 1,
+            _safe_token(model.provider, 40),
+            _safe_token(model.model, 80), attempt, item.split_depth,
+            duration_ms,
+        )
+        return value
+
+    async def _cancel_in_flight() -> None:
+        tasks = list(in_flight)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        in_flight.clear()
+        stats["chunks_in_flight"] = 0
+
+    def _deadline_error(detail: str) -> HistoryAIError:
+        return HistoryAIError(
+            detail,
+            code=ERROR_PROVIDER,
+            metadata={**_stats_meta(max(1, len(pending))),
+                      "failure_category": "deadline"},
+        )
+
+    def _try_split_unfit_pending() -> bool:
+        if not pending:
+            return False
+        for item in sorted(pending, key=lambda entry: entry.order):
+            viable = [
+                model for model in models_list
+                if model.pair not in excluded_models
+                and model.provider not in excluded_providers
+                and model.pair not in item.tried
+                and _wait_for_pair(model) is not None
+            ]
+            if accessible_model(item, viable):
+                continue
+            if not viable:
+                return False
+            pieces = _split_item(item)
+            if not pieces:
+                raise HistoryAIError(
+                    f"part {item.order[0] + 1} needs {item.tokens} input tokens, "
+                    "more than every remaining eligible model can accept; it "
+                    "could not be split further.",
+                    code=ERROR_TOO_LARGE,
+                    metadata={**_stats_meta(1),
+                              "failure_category": "context_length"},
+                )
+            _replace_with_subitems(item, pieces)
+            return True
+        return False
+
+    def accessible_model(item: _WorkItem, candidates: Sequence[_ContextModel]) -> bool:
+        for model in candidates:
+            if (
+                model.pair not in item.tried
+                and model_budget.get(model.pair, 0) >= item.tokens
+            ):
+                return True
+        return False
+
+    try:
+        while pending or in_flight:
+            if loop.time() >= deadline:
+                await _cancel_in_flight()
+                raise _deadline_error(
+                    f"the large-context work for {len(payloads)} part(s) did not "
+                    f"finish within the remaining request budget",
+                )
+            _stats_meta()
+            if _try_split_unfit_pending():
+                continue
+
+            while (
+                pending and active_total < global_limit
+                and total_calls < total_calls_limit
+            ):
+                available: list[_ContextModel] = []
+                for model in models_list:
+                    if model.pair in excluded_models or model.provider in excluded_providers:
+                        continue
+                    if model_active.get(model.pair, 0) >= LARGE_CONTEXT_PER_MODEL_CONCURRENCY:
+                        continue
+                    if provider_active.get(model.provider, 0) >= provider_limits.get(model.provider, 1):
+                        continue
+                    if not _model_currently_eligible(manager, model):
+                        continue
+                    available.append(model)
+                if not available:
+                    break
+                available.sort(key=lambda model: (
+                    assigned_counts.get(model.pair, 0), _model_selection_key(model),
+                ))
+                progressed = False
+                for model in available:
+                    if active_total >= global_limit or total_calls >= total_calls_limit:
+                        break
+                    if model_active.get(model.pair, 0) >= LARGE_CONTEXT_PER_MODEL_CONCURRENCY:
+                        continue
+                    if provider_active.get(model.provider, 0) >= provider_limits.get(model.provider, 1):
+                        continue
+                    chosen_index = None
+                    for index, item in enumerate(pending):
+                        if (
+                            item.tokens <= model_budget.get(model.pair, 0)
+                            and model.pair not in item.tried
+                        ):
+                            chosen_index = index
+                            break
+                    if chosen_index is None:
+                        continue
+                    item = pending.pop(chosen_index)
+                    item.attempts += 1
+                    item.tried.add(model.pair)
+                    total_calls += 1
+                    assigned_counts[model.pair] = assigned_counts.get(model.pair, 0) + 1
+                    model_active[model.pair] = model_active.get(model.pair, 0) + 1
+                    provider_active[model.provider] = provider_active.get(model.provider, 0) + 1
+                    active_total += 1
+                    stats["calls"] = total_calls
+                    stats["total_attempts"] = total_calls
+                    task = asyncio.create_task(_run_item(model, item))
+                    in_flight[task] = (item, model)
+                    progressed = True
+                if not progressed:
+                    break
+
+            if pending and total_calls >= total_calls_limit:
+                await _cancel_in_flight()
+                raise HistoryAIError(
+                    "the large-context work reached its bounded total attempt limit",
+                    code=ERROR_PROVIDER,
+                    metadata={**_stats_meta(1),
+                              "failure_category": "attempt_limit"},
+                )
+
+            if not in_flight:
+                if not pending:
+                    break
+                # No model can run right now: wait only for a recoverable
+                # cooldown/quarantine that fits both the wait bound and deadline.
+                remaining = max(0.0, deadline - loop.time())
+                wait_cap = min(remaining, LARGE_CONTEXT_MAX_RECOVERY_WAIT_S)
+                waits: list[float] = []
+                for item in pending:
+                    for model in models_list:
+                        if model.pair in excluded_models or model.provider in excluded_providers:
+                            continue
+                        if model.pair in item.tried:
+                            continue
+                        if model_budget.get(model.pair, 0) < item.tokens:
+                            continue
+                        wait = _wait_for_pair(model)
+                        if wait is not None and wait <= wait_cap:
+                            waits.append(wait)
+                if waits:
+                    delay = min(waits)
+                    await asyncio.sleep(min(
+                        max(0.01, delay + 0.01), max(0.01, remaining),
+                    ))
+                    continue
+                await _cancel_in_flight()
+                raise HistoryAIError(
+                    "no eligible model can complete the remaining parts within "
+                    "the request deadline",
+                    code=ERROR_PROVIDER,
+                    metadata={**_stats_meta(max(1, len(pending))),
+                              "failure_category": "no_eligible_model"},
+                )
+
+            timeout = max(0.0, deadline - loop.time())
+            done, _ = await asyncio.wait(
+                set(in_flight), timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                await _cancel_in_flight()
+                raise _deadline_error(
+                    "the large-context work did not finish before the request deadline",
+                )
+            for task in done:
+                item, model = in_flight.pop(task)
+                model_active[model.pair] = max(0, model_active.get(model.pair, 0) - 1)
+                provider_active[model.provider] = max(
+                    0, provider_active.get(model.provider, 0) - 1,
+                )
+                active_total = max(0, active_total - 1)
+                try:
+                    value = task.result()
+                except asyncio.CancelledError:
+                    await _cancel_in_flight()
+                    raise
+                except Exception as exc:
+                    stats["failures"] = int(stats.get("failures", 0)) + 1
+                    category = _failure_category_of(exc)
+                    if category == "model_not_found":
+                        excluded_models.add(model.pair)
+                    elif category == "auth":
+                        excluded_providers.add(model.provider)
+                    if category == "context_length":
+                        old = model_budget.get(model.pair, model.safe_input_tokens)
+                        reduced = max(LARGE_CONTEXT_MIN_CHUNK_TOKENS, item.tokens // 2)
+                        if reduced < old:
+                            model_budget[model.pair] = reduced
+                    remaining = max(0.0, deadline - loop.time())
+                    wait_cap = min(remaining, LARGE_CONTEXT_MAX_RECOVERY_WAIT_S)
+                    offers: list[_ContextModel] = []
+                    for candidate in models_list:
+                        if candidate.pair in excluded_models or candidate.provider in excluded_providers:
+                            continue
+                        if candidate.pair in item.tried:
+                            continue
+                        if model_budget.get(candidate.pair, 0) < item.tokens:
+                            continue
+                        wait = _wait_for_pair(candidate)
+                        if wait is not None and wait <= wait_cap:
+                            offers.append(candidate)
+                    if category == "context_length":
+                        if (
+                            offers
+                            and item.attempts < LARGE_CONTEXT_MAX_ATTEMPTS
+                            and total_calls < total_calls_limit
+                        ):
+                            pending.append(item)
+                            pending.sort(key=lambda entry: entry.order)
+                            stats["retries"] = int(stats.get("retries", 0)) + 1
+                            _note_reason("context_length")
+                            logger.info(
+                                "AI_LARGE_CONTEXT_REQUEUE request_id=%s item=%d reason=context_length "
+                                "provider=%s model=%s attempt=%d",
+                                request_id or "-", item.order[0] + 1,
+                                _safe_token(model.provider, 40),
+                                _safe_token(model.model, 80), item.attempts,
+                            )
+                        else:
+                            pieces = _split_item(item, target_override=(
+                                max(LARGE_CONTEXT_MIN_CHUNK_TOKENS, item.tokens // 2)
+                            ))
+                            if pieces:
+                                stats["retries"] = int(stats.get("retries", 0)) + 1
+                                _replace_with_subitems(item, pieces)
+                                logger.info(
+                                    "AI_LARGE_CONTEXT_SPLIT request_id=%s item=%d "
+                                    "chunks=%d depth=%d reason=context_length",
+                                    request_id or "-", item.order[0] + 1,
+                                    len(pieces), item.split_depth + 1,
+                                )
+                            elif item.attempts < LARGE_CONTEXT_MAX_ATTEMPTS and offers:
+                                pending.append(item)
+                                pending.sort(key=lambda entry: entry.order)
+                                stats["retries"] = int(stats.get("retries", 0)) + 1
+                                _note_reason("context_length")
+                            else:
+                                await _cancel_in_flight()
+                                raise HistoryAIError(
+                                    f"part {item.order[0] + 1} failed with a context-length "
+                                    "error and could not be recovered by bounded splitting",
+                                    code=ERROR_PROVIDER,
+                                    metadata={**_stats_meta(1),
+                                              "failure_category": "context_length"},
+                                ) from exc
+                    else:
+                        same_model_retry = False
+                        if (
+                            not offers
+                            and item.attempts < LARGE_CONTEXT_MAX_ATTEMPTS
+                            and total_calls < total_calls_limit
+                            and category in (
+                                "rate_limit", "timeout", "transient", "empty",
+                                "invalid_output", "provider",
+                            )
+                        ):
+                            wait = _wait_for_pair(model)
+                            if wait is not None and wait <= wait_cap:
+                                offers = [model]
+                                item.tried.discard(model.pair)
+                                same_model_retry = True
+                        if (
+                            offers
+                            and item.attempts < LARGE_CONTEXT_MAX_ATTEMPTS
+                            and total_calls < total_calls_limit
+                        ):
+                            pending.append(item)
+                            pending.sort(key=lambda entry: entry.order)
+                            stats["retries"] = int(stats.get("retries", 0)) + 1
+                            _note_reason(category)
+                            logger.info(
+                                "AI_LARGE_CONTEXT_REQUEUE request_id=%s item=%d reason=%s "
+                                "provider=%s model=%s attempt=%d same_model=%s",
+                                request_id or "-", item.order[0] + 1,
+                                _safe_token(category, 48),
+                                _safe_token(model.provider, 40),
+                                _safe_token(model.model, 80), item.attempts,
+                                str(same_model_retry).lower(),
+                            )
+                        else:
+                            await _cancel_in_flight()
+                            raise HistoryAIError(
+                                f"part {item.order[0] + 1} of {len(payloads)} failed after "
+                                f"{item.attempts} bounded attempt(s) ({category}); "
+                                "no partial result was returned",
+                                code=ERROR_PROVIDER,
+                                metadata={**_stats_meta(1),
+                                          "failure_category": category},
+                            ) from exc
+                    continue
+                completed.append((item.order, value))
+                stats["chunks_completed"] = len(completed)
+    except asyncio.CancelledError:
+        await _cancel_in_flight()
+        raise
+    except Exception:
+        await _cancel_in_flight()
+        raise
+
+    completed.sort(key=lambda entry: entry[0])
+    stats["chunks_completed"] = len(completed)
+    stats["chunks_failed"] = 0
+    _stats_meta(0)
+    return [value for _order, value in completed], stats
 
 
 def _split_text_by_tokens(text: str, max_tokens: int) -> list[str]:
@@ -1218,6 +1670,72 @@ def _split_text_by_tokens(text: str, max_tokens: int) -> list[str]:
     return [piece for piece in pieces if piece.strip()]
 
 
+def _split_rendered_line(line: str, max_tokens: int) -> list[str]:
+    """Split one oversized message line without dropping text, id or reply info."""
+    budget = max(1, int(max_tokens))
+    if _estimate_tokens(line) <= budget:
+        return [line]
+    prefix = ""
+    rest = line
+    match = re.match(r"^(\[\d+\] )(.*)$", line, re.S)
+    if match:
+        prefix, rest = match.group(1), match.group(2)
+    suffix = ""
+    reply = re.search(r"( \(reply to message \d+\))$", rest)
+    if reply:
+        rest = rest[:reply.start()]
+        suffix = reply.group(1)
+    overhead = _estimate_tokens(prefix) + _estimate_tokens(suffix) + 1
+    text_budget = max(1, budget - overhead)
+    pieces = _split_text_by_tokens(rest, text_budget)
+    if not pieces:
+        return [line]
+    rendered = [f"{prefix}{piece}{suffix}" for piece in pieces if piece.strip()]
+    return rendered or [line]
+
+
+def _split_work_item(
+    item: _WorkItem, target_tokens: int,
+) -> list[tuple[tuple[str, ...], tuple[int, ...], int]]:
+    """Split one work item into ordered token-bounded subitems (no loss)."""
+    budget = max(1, int(target_tokens))
+    expanded: list[tuple[str, int | None]] = []
+    for index, unit in enumerate(item.units):
+        mid = item.message_ids[index] if index < len(item.message_ids) else None
+        if _estimate_tokens(unit) + 1 <= budget:
+            expanded.append((unit, mid))
+        else:
+            for piece in _split_rendered_line(unit, budget):
+                expanded.append((piece, mid))
+    if len(expanded) <= 1:
+        return []
+    grouped: list[tuple[tuple[str, ...], tuple[int, ...], int]] = []
+    cur_units: list[str] = []
+    cur_ids: list[int] = []
+    cur_tokens = 0
+
+    def _flush() -> None:
+        nonlocal cur_units, cur_ids, cur_tokens
+        if cur_units:
+            grouped.append((tuple(cur_units), tuple(cur_ids), cur_tokens))
+        cur_units, cur_ids, cur_tokens = [], [], 0
+
+    for unit, mid in expanded:
+        cost = _estimate_tokens(unit) + 1
+        if cur_units and cur_tokens + cost > budget:
+            _flush()
+        cur_units.append(unit)
+        if mid is not None:
+            cur_ids.append(mid)
+        cur_tokens += cost
+    _flush()
+    if len(grouped) <= 1:
+        return []
+    if tuple(cur_units for cur_units, _ids, _tokens in grouped) == (item.units,):
+        return []
+    return grouped
+
+
 async def _synthesize_large(
     manager: Any,
     models: Sequence[_ContextModel],
@@ -1239,6 +1757,7 @@ async def _synthesize_large(
     calls = 0
     retries = 0
     failures = 0
+    chunks_split = 0
     hierarchical = False
     while True:
         if levels >= LARGE_CONTEXT_MAX_SYNTHESIS_LEVELS:
@@ -1246,60 +1765,85 @@ async def _synthesize_large(
                 "intermediate summaries still exceeded the final model budget "
                 f"after {LARGE_CONTEXT_MAX_SYNTHESIS_LEVELS} merge levels",
                 code=ERROR_TOO_LARGE,
-                metadata={"levels": levels, "hierarchical": True},
+                metadata={
+                    "levels": levels, "hierarchical": True,
+                    "synthesis_status": "failed",
+                    "synthesis_ms": (loop.time() - started) * 1000.0,
+                },
             )
         remaining = remaining_s(deadline)
         if remaining is not None and remaining < MIN_PROVIDER_CALL_TIMEOUT_S:
             raise HistoryAIError(
                 "the request's time budget ran out before final synthesis",
                 code=ERROR_PROVIDER,
-                metadata={"levels": levels, "hierarchical": hierarchical},
+                metadata={
+                    "levels": levels, "hierarchical": hierarchical,
+                    "synthesis_status": "failed",
+                    "synthesis_ms": (loop.time() - started) * 1000.0,
+                },
             )
         payload = _summarize_payload(current, instruction)
         payload_tokens = _estimate_tokens(payload)
-        suitable = [
-            model for model in models
-            if model.safe_input_tokens >= payload_tokens
-            and _model_currently_eligible(manager, model)
-        ]
-        if suitable:
-            chosen = sorted(suitable, key=_model_selection_key)[0]
+        max_budget = max(model.safe_input_tokens for model in models)
+        if payload_tokens <= max_budget:
             budget_left = remaining_s(deadline)
-            results, stats = await _execute_large_batches(
-                manager, [payload], [payload_tokens], [chosen], list(models),
-                system=system, operation="synthesis", request_id=request_id,
-                deadline=deadline,
-                budget_s=budget_left if budget_left is not None else MIN_LLM_BUDGET_S,
-                stage_name="large_context_merge",
-            )
+            try:
+                results, stats = await _execute_large_batches(
+                    manager, [payload], [payload_tokens], list(models),
+                    system=system, operation="synthesis", request_id=request_id,
+                    deadline=deadline,
+                    budget_s=budget_left if budget_left is not None else MIN_LLM_BUDGET_S,
+                    stage_name="large_context_merge",
+                    payload_units=[(payload,)],
+                    payload_message_ids=[()],
+                )
+            except HistoryAIError as exc:
+                exc.metadata.setdefault("synthesis_status", "failed")
+                exc.metadata.setdefault("levels", levels)
+                exc.metadata.setdefault("hierarchical", hierarchical)
+                exc.metadata.setdefault("synthesis_ms", (loop.time() - started) * 1000.0)
+                ai_latency.record_stage(
+                    "large_context_synthesis",
+                    (loop.time() - started) * 1000.0,
+                    ai_latency.OUTCOME_FAILED,
+                    levels=levels + 1,
+                    hierarchical=hierarchical,
+                    chunks=len(current),
+                    failure_type=_safe_token(exc.code or "provider", 48),
+                )
+                raise
             calls += int(stats.get("calls", 0) or 0)
             retries += int(stats.get("retries", 0) or 0)
             failures += int(stats.get("failures", 0) or 0)
-            ai_latency.record_stage(
-                "large_context_synthesis",
-                (loop.time() - started) * 1000.0,
-                ai_latency.OUTCOME_OK,
-                provider=_safe_token(chosen.provider, 40),
-                model=_safe_token(chosen.model, 80),
-                calls=calls,
-                retries=retries,
-                failures=failures,
-                levels=levels + 1,
-                hierarchical=hierarchical,
-                chunks=len(current),
-            )
-            return str(results[0]), {
-                "calls": calls,
-                "retries": retries,
-                "failures": failures,
-                "levels": levels + 1,
-                "hierarchical": hierarchical,
-                "synthesis_ms": (loop.time() - started) * 1000.0,
-            }
+            chunks_split += int(stats.get("chunks_split", 0) or 0)
+            if len(results) == 1:
+                elapsed = (loop.time() - started) * 1000.0
+                ai_latency.record_stage(
+                    "large_context_synthesis", elapsed,
+                    ai_latency.OUTCOME_OK,
+                    calls=calls, retries=retries, failures=failures,
+                    levels=levels + 1, hierarchical=hierarchical,
+                    chunks=len(current),
+                    model_assignment=_safe_token(
+                        stats.get("model_assignment") or "-", 240,
+                    ),
+                )
+                return str(results[0]), {
+                    "calls": calls,
+                    "retries": retries,
+                    "failures": failures,
+                    "chunks_split": chunks_split,
+                    "levels": levels + 1,
+                    "hierarchical": hierarchical,
+                    "synthesis_ms": elapsed,
+                    "synthesis_status": "ok",
+                }
+            current = [str(item) for item in results]
+            levels += 1
+            continue
         # Oversized intermediate summaries: batch and merge hierarchically.
         hierarchical = True
         levels += 1
-        max_budget = max(model.safe_input_tokens for model in models)
         batch_budget = max(LARGE_CONTEXT_MIN_CHUNK_TOKENS, max_budget)
         pieces: list[str] = []
         for text in current:
@@ -1311,7 +1855,10 @@ async def _synthesize_large(
             raise HistoryAIError(
                 "there was no intermediate summary text to merge",
                 code=ERROR_PROVIDER,
-                metadata={"levels": levels, "hierarchical": True},
+                metadata={
+                    "levels": levels, "hierarchical": True,
+                    "synthesis_status": "failed",
+                },
             )
         batches: list[str] = []
         pending: list[str] = []
@@ -1326,18 +1873,34 @@ async def _synthesize_large(
             batches.append(_summarize_payload(pending, instruction))
         batch_tokens = [_estimate_tokens(batch) for batch in batches]
         selected = _select_context_models(models)
-        assignment = _assign_payload_tokens(batch_tokens, selected)
         budget_left = remaining_s(deadline)
-        results, stats = await _execute_large_batches(
-            manager, batches, batch_tokens, assignment, selected,
-            system=system, operation="synthesis", request_id=request_id,
-            deadline=deadline,
-            budget_s=budget_left if budget_left is not None else MIN_LLM_BUDGET_S,
-            stage_name="large_context_merge",
-        )
+        try:
+            results, stats = await _execute_large_batches(
+                manager, batches, batch_tokens, selected,
+                system=system, operation="synthesis", request_id=request_id,
+                deadline=deadline,
+                budget_s=budget_left if budget_left is not None else MIN_LLM_BUDGET_S,
+                stage_name="large_context_merge",
+                payload_units=[(batch,) for batch in batches],
+                payload_message_ids=[() for _ in batches],
+            )
+        except HistoryAIError as exc:
+            exc.metadata.setdefault("synthesis_status", "failed")
+            exc.metadata.setdefault("levels", levels)
+            exc.metadata.setdefault("hierarchical", hierarchical)
+            exc.metadata.setdefault("synthesis_ms", (loop.time() - started) * 1000.0)
+            ai_latency.record_stage(
+                "large_context_synthesis",
+                (loop.time() - started) * 1000.0,
+                ai_latency.OUTCOME_FAILED,
+                levels=levels, hierarchical=hierarchical, chunks=len(batches),
+                failure_type=_safe_token(exc.code or "provider", 48),
+            )
+            raise
         calls += int(stats.get("calls", 0) or 0)
         retries += int(stats.get("retries", 0) or 0)
         failures += int(stats.get("failures", 0) or 0)
+        chunks_split += int(stats.get("chunks_split", 0) or 0)
         current = [str(item) for item in results]
 
 
@@ -1362,30 +1925,60 @@ async def _summarize_large(
     payloads = ["\n".join(chunk.lines) for chunk in large.chunks]
     tokens = [chunk.tokens for chunk in large.chunks]
     partials, stats = await _execute_large_batches(
-        manager, payloads, tokens, large.assignment, large.models,
+        manager, payloads, tokens, large.models,
         system=system, operation=SUMMARIZE, request_id=request_id,
         deadline=map_deadline, budget_s=map_budget,
         stage_name="large_context_chunk",
+        payload_units=[chunk.lines for chunk in large.chunks],
+        payload_message_ids=[chunk.message_ids for chunk in large.chunks],
     )
     if len(partials) == 1:
         final = str(partials[0])
         synthesis = {
-            "calls": 0, "retries": 0, "failures": 0,
+            "calls": 0, "retries": 0, "failures": 0, "chunks_split": 0,
             "levels": 0, "hierarchical": False, "synthesis_ms": 0.0,
+            "synthesis_status": "skipped",
         }
         ai_latency.mark_skipped("large_context_synthesis", "single_chunk")
     else:
-        final, synthesis = await _synthesize_large(
-            manager, large.models, [str(part) for part in partials],
-            decision=decision, instruction=plan.instruction,
-            request_id=request_id, deadline=deadline,
-        )
+        try:
+            final, synthesis = await _synthesize_large(
+                manager, large.models, [str(part) for part in partials],
+                decision=decision, instruction=plan.instruction,
+                request_id=request_id, deadline=deadline,
+            )
+        except HistoryAIError as exc:
+            meta = exc.metadata
+            meta["retries"] = int(stats.get("retries", 0) or 0) + int(meta.get("retries", 0) or 0)
+            meta["failures"] = int(stats.get("failures", 0) or 0) + int(meta.get("failures", 0) or 0)
+            meta["total_attempts"] = (
+                int(stats.get("total_attempts", 0) or 0)
+                + int(meta.get("total_attempts", 0) or 0)
+            )
+            meta["chunks_split"] = (
+                int(stats.get("chunks_split", 0) or 0)
+                + int(meta.get("chunks_split", 0) or 0)
+            )
+            meta.setdefault("chunks_total", int(stats.get("chunks_total", len(large.chunks)) or 0))
+            meta.setdefault("chunks_completed", len(partials))
+            meta.setdefault("model_assignment", stats.get("model_assignment") or "-")
+            meta.setdefault("provider_limits", stats.get("provider_limits") or "-")
+            meta.setdefault("synthesis_status", "failed")
+            meta.setdefault("total_ms", (asyncio.get_running_loop().time() - started) * 1000.0)
+            raise
     final = final.strip()
     if not final:
         raise HistoryAIError(
             "the AI provider returned an empty summary", code=ERROR_PROVIDER,
         )
-    stats.update(synthesis)
+    stats["calls"] = int(stats.get("calls", 0) or 0) + int(synthesis.get("calls", 0) or 0)
+    stats["retries"] = int(stats.get("retries", 0) or 0) + int(synthesis.get("retries", 0) or 0)
+    stats["failures"] = int(stats.get("failures", 0) or 0) + int(synthesis.get("failures", 0) or 0)
+    stats["chunks_split"] = int(stats.get("chunks_split", 0) or 0) + int(synthesis.get("chunks_split", 0) or 0)
+    stats["levels"] = int(synthesis.get("levels", 0) or 0)
+    stats["hierarchical"] = bool(synthesis.get("hierarchical", False))
+    stats["synthesis_ms"] = float(synthesis.get("synthesis_ms", 0.0) or 0.0)
+    stats["synthesis_status"] = str(synthesis.get("synthesis_status") or "ok")
     stats["chunks_completed"] = len(partials)
     stats["total_ms"] = (asyncio.get_running_loop().time() - started) * 1000.0
     return final, stats
@@ -1406,23 +1999,32 @@ async def _translate_large(
     payloads = ["\n".join(chunk.lines) for chunk in large.chunks]
     tokens = [chunk.tokens for chunk in large.chunks]
 
-    def _parse(raw: str, index: int) -> dict[int, str]:
-        return _parse_translation(raw, large.chunks[index].message_ids)
+    def _parse(raw: str, item: _WorkItem) -> dict[int, str]:
+        expected = tuple(dict.fromkeys(item.message_ids))
+        return _parse_translation(raw, expected)
 
     results, stats = await _execute_large_batches(
-        manager, payloads, tokens, large.assignment, large.models,
+        manager, payloads, tokens, large.models,
         system=system, operation=TRANSLATE, request_id=request_id,
         deadline=deadline, budget_s=large.budget_s,
         stage_name="large_context_chunk", parser=_parse,
+        payload_units=[chunk.lines for chunk in large.chunks],
+        payload_message_ids=[chunk.message_ids for chunk in large.chunks],
     )
     translated: dict[int, str] = {}
     for result in results:
-        if isinstance(result, dict):
-            translated.update(result)
+        if not isinstance(result, dict):
+            continue
+        for message_id, text in result.items():
+            if message_id in translated:
+                translated[message_id] = f"{translated[message_id]} {text}".strip()
+            else:
+                translated[message_id] = text
     stats["chunks_completed"] = len(results)
     stats["levels"] = 0
     stats["hierarchical"] = False
     stats["synthesis_ms"] = 0.0
+    stats["synthesis_status"] = "not_applicable"
     stats["total_ms"] = (asyncio.get_running_loop().time() - started) * 1000.0
     return translated, stats
 
@@ -1567,6 +2169,7 @@ async def _call(
             "the AI work did not finish: the request's time budget ran out "
             "before this AI provider call",
             code=ERROR_PROVIDER,
+            metadata={"failure_category": "deadline"},
         )
     messages = [
         {"role": "system", "content": system},
@@ -1601,6 +2204,7 @@ async def _call(
         raise HistoryAIError(
             f"the AI provider did not respond within {timeout:g}s",
             code=ERROR_PROVIDER,
+            metadata={"failure_category": "timeout"},
         ) from exc
     except Exception as exc:  # noqa: BLE001 — provider mesh boundary
         logger.warning(
@@ -1614,6 +2218,7 @@ async def _call(
         raise HistoryAIError(
             f"the AI provider call failed: {type(exc).__name__}: {exc}",
             code=ERROR_PROVIDER,
+            metadata={"failure_category": "provider"},
         ) from exc
 
     metadata = getattr(response, "metadata", None) or {}
@@ -1624,16 +2229,20 @@ async def _call(
             request_id or "-", _failure_reason(response),
         )
         diagnostics = _provider_diagnostics(metadata)
+        failure_category = _classify_provider_failure(
+            metadata, str(getattr(response, "text", "") or ""),
+        )
         occurrence_trace(
             "provider_call_result", outcome="provider_failed",
             provider=provider, failure_origin=_safe_failure_origin(metadata),
             fallback_exhausted=_safe_fallback_exhausted(metadata),
-            category="provider_response_failure", **diagnostics,
+            category=f"provider_response_failure:{failure_category}",
+            **diagnostics,
         )
         raise HistoryAIError(
             f"the AI provider failed ({_failure_reason(response)})",
             code=ERROR_PROVIDER,
-            metadata=diagnostics,
+            metadata={**diagnostics, "failure_category": failure_category},
         )
     text = str(getattr(response, "text", "") or "").strip()
     if not text:
@@ -1647,7 +2256,9 @@ async def _call(
             finish_reason=_safe_finish_reason(metadata),
         )
         raise HistoryAIError(
-            "the AI provider returned an empty response", code=ERROR_PROVIDER,
+            "the AI provider returned an empty response",
+            code=ERROR_PROVIDER,
+            metadata={"failure_category": "empty"},
         )
     logger.info(
         "AI_EXEC_TRACE request_id=%s stage=provider_call_completed chars=%s",
@@ -1826,8 +2437,11 @@ def _parse_translation(raw: str, expected_ids: Sequence[int]) -> dict[int, str]:
             continue
         message_id = int(match.group(1))
         body = match.group(2).strip()
-        if message_id in expected and body and message_id not in parsed:
-            parsed[message_id] = body
+        if message_id in expected and body:
+            if message_id in parsed:
+                parsed[message_id] = f"{parsed[message_id]} {body}".strip()
+            else:
+                parsed[message_id] = body
     missing = sorted(expected - set(parsed))
     if missing:
         raise HistoryAIError(
@@ -2016,24 +2630,30 @@ async def translate_history(
                     large_plan, request_id=request_id, success=True,
                     stats=large_stats,
                 )
-                ai_latency.set_meta(
+                extra_meta = dict(
                     retries=int(large_stats.get("retries", 0) or 0),
                     failures=int(large_stats.get("failures", 0) or 0),
+                    chunks_total=int(large_stats.get("chunks_total", len(large_plan.chunks)) or 0),
+                    chunks_pending=int(large_stats.get("chunks_pending", 0) or 0),
+                    chunks_in_flight=int(large_stats.get("chunks_in_flight", 0) or 0),
+                    chunks_split=int(large_stats.get("chunks_split", 0) or 0),
                     chunks_completed=int(large_stats.get("chunks_completed", 0) or 0),
                     chunks_failed=0,
+                    total_attempts=int(large_stats.get("total_attempts", 0) or 0),
+                    provider_limits=str(large_stats.get("provider_limits") or "-"),
+                    synthesis_status=str(large_stats.get("synthesis_status") or "not_applicable"),
                     synthesis_ms=0.0,
                     levels=0,
                     hierarchical=False,
                     total_latency_ms=round(total_ms, 3),
                 )
-                large_span.add_meta(
-                    retries=int(large_stats.get("retries", 0) or 0),
-                    failures=int(large_stats.get("failures", 0) or 0),
-                    chunks_completed=int(large_stats.get("chunks_completed", 0) or 0),
-                    chunks_failed=0,
-                    synthesis_ms=0.0,
-                    total_latency_ms=round(total_ms, 3),
-                )
+                reasons = large_stats.get("reassignment_reasons")
+                if isinstance(reasons, dict) and reasons:
+                    extra_meta["reassignment_reasons"] = ",".join(
+                        f"{key}:{int(value)}" for key, value in sorted(reasons.items())
+                    )
+                ai_latency.set_meta(**extra_meta)
+                large_span.add_meta(**extra_meta)
         except asyncio.CancelledError:
             raise
         except HistoryAIError as exc:
@@ -2047,8 +2667,13 @@ async def translate_history(
             ai_latency.set_meta(
                 retries=int(large_stats.get("retries", 0) or 0),
                 failures=int(large_stats.get("failures", 0) or 0),
+                chunks_total=int(large_stats.get("chunks_total", len(large_plan.chunks)) or 0),
+                chunks_pending=int(large_stats.get("chunks_pending", 0) or 0),
+                chunks_in_flight=int(large_stats.get("chunks_in_flight", 0) or 0),
+                chunks_split=int(large_stats.get("chunks_split", 0) or 0),
                 chunks_completed=int(large_stats.get("chunks_completed", 0) or 0),
                 chunks_failed=int(large_stats.get("chunks_failed", 0) or 0),
+                synthesis_status=str(large_stats.get("synthesis_status") or "not_applicable"),
                 total_latency_ms=round(total_ms, 3),
             )
             return False, f"{sym.STATE_FAILED} Translation failed: {exc}", {
@@ -2349,26 +2974,30 @@ async def summarize_history(
                     large_plan, request_id=request_id, success=True,
                     stats=large_stats,
                 )
-                ai_latency.set_meta(
+                extra_meta = dict(
                     retries=int(large_stats.get("retries", 0) or 0),
                     failures=int(large_stats.get("failures", 0) or 0),
+                    chunks_total=int(large_stats.get("chunks_total", len(large_plan.chunks)) or 0),
+                    chunks_pending=int(large_stats.get("chunks_pending", 0) or 0),
+                    chunks_in_flight=int(large_stats.get("chunks_in_flight", 0) or 0),
+                    chunks_split=int(large_stats.get("chunks_split", 0) or 0),
                     chunks_completed=int(large_stats.get("chunks_completed", 0) or 0),
                     chunks_failed=0,
+                    total_attempts=int(large_stats.get("total_attempts", 0) or 0),
+                    provider_limits=str(large_stats.get("provider_limits") or "-"),
+                    synthesis_status=str(large_stats.get("synthesis_status") or "ok"),
                     synthesis_ms=round(float(large_stats.get("synthesis_ms", 0.0) or 0.0), 3),
                     levels=int(large_stats.get("levels", 0) or 0),
                     hierarchical=bool(large_stats.get("hierarchical", False)),
                     total_latency_ms=round(total_ms, 3),
                 )
-                large_span.add_meta(
-                    retries=int(large_stats.get("retries", 0) or 0),
-                    failures=int(large_stats.get("failures", 0) or 0),
-                    chunks_completed=int(large_stats.get("chunks_completed", 0) or 0),
-                    chunks_failed=0,
-                    synthesis_ms=round(float(large_stats.get("synthesis_ms", 0.0) or 0.0), 3),
-                    levels=int(large_stats.get("levels", 0) or 0),
-                    hierarchical=bool(large_stats.get("hierarchical", False)),
-                    total_latency_ms=round(total_ms, 3),
-                )
+                reasons = large_stats.get("reassignment_reasons")
+                if isinstance(reasons, dict) and reasons:
+                    extra_meta["reassignment_reasons"] = ",".join(
+                        f"{key}:{int(value)}" for key, value in sorted(reasons.items())
+                    )
+                ai_latency.set_meta(**extra_meta)
+                large_span.add_meta(**extra_meta)
         except asyncio.CancelledError:
             raise
         except HistoryAIError as exc:
@@ -2382,8 +3011,13 @@ async def summarize_history(
             ai_latency.set_meta(
                 retries=int(large_stats.get("retries", 0) or 0),
                 failures=int(large_stats.get("failures", 0) or 0),
+                chunks_total=int(large_stats.get("chunks_total", len(large_plan.chunks)) or 0),
+                chunks_pending=int(large_stats.get("chunks_pending", 0) or 0),
+                chunks_in_flight=int(large_stats.get("chunks_in_flight", 0) or 0),
+                chunks_split=int(large_stats.get("chunks_split", 0) or 0),
                 chunks_completed=int(large_stats.get("chunks_completed", 0) or 0),
                 chunks_failed=int(large_stats.get("chunks_failed", 0) or 0),
+                synthesis_status=str(large_stats.get("synthesis_status") or "failed"),
                 synthesis_ms=round(float(large_stats.get("synthesis_ms", 0.0) or 0.0), 3),
                 levels=int(large_stats.get("levels", 0) or 0),
                 hierarchical=bool(large_stats.get("hierarchical", False)),

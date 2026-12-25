@@ -1260,6 +1260,56 @@ summarization/translation only. Normal AI requests keep the existing path.
 
 ---
 
+## Delivered: Dynamic multi-model large-context scheduling (2026-12-25)
+
+Status: **Implemented and offline-tested. Live Telegram/provider verification not performed.**
+
+Forward fix on `e63a339` for production request `233b79b9abb0` (~52,506 tokens,
+11 chunks, 8 success / 3 failed after ~60.5s, no synthesis, unconfirmed delivery).
+
+- Proven causes: static per-chunk reservation/up-front tasks meant failed/slow
+  models held chunks while idle eligible models could not take them; provider
+  failures were collapsed to one generic error with no 429/404/context-length/
+  timeout classification; no per-provider concurrency bound allowed same-
+  provider model fan-out; production Model Testing feed excluded the configured
+  default model while the pool required it; `shared_enabled=false` was a
+  per-manual-call log label and did not itself prevent multi-model selection in
+  the history service.
+- Strict Model Testing eligibility: complete AVAILABLE evidence (including a
+  tested configured primary) is published as `tested_available` and reused by
+  `context_model_pool`; every dispatch rechecks existing manager eligibility.
+  Global fallback disabled remains primary-only; no untested model is used.
+- Dynamic shared queue replaces static assignment: all pending chunks share one
+  work-conserving queue; eligible models with capacity take compatible work,
+  fast models naturally take more chunks, failed chunks requeue/split without
+  restarting successes, and completion order does not affect chronological
+  synthesis. Global concurrency, per-provider concurrency (1 unless the existing
+  manager limit is lower) and per-model concurrency (1) are enforced together.
+- Error-specific recovery: 429 uses existing cooldown and other providers keep
+  working; 404 excludes that model for the request and requeues the chunk;
+  context-length reduces that model's learned budget then uses a compatible
+  model or ordered bounded splitting (depth 3, split-event cap 32, safe split of
+  single oversized messages without dropping id/reply/content); auth excludes
+  the provider; timeout/transient/empty errors have bounded retry/reassignment.
+  Attempts, total calls, recovery wait (10s cap) and request deadline are bounded;
+  cancellation/deadline/terminal failure cancels in-flight child tasks.
+- Final synthesis is chronological and runs only after all required chunks have
+  valid results; hierarchical synthesis uses the same eligibility/queue rules
+  and never reruns successful chunks. Translation shares the queue and preserves
+  ids/chronology/reply metadata. Incomplete work fails honestly; provider success
+  remains distinct from confirmed Telegram delivery.
+- Diagnostics add chunks total/pending/in-flight/completed/failed/split, total
+  attempts, model/provider assignment, durations, reassignment/retry reasons,
+  provider limits, synthesis status/timing and total elapsed under the existing
+  correlation/request trace without logging message content, prompts or
+  credentials.
+- `tests/test_large_context_processing.py` expanded from 18 to **34 tests**
+  covering all 15 required dynamic-queue/error/eligibility/delivery/cancellation/
+  regression scenarios; history AI tools and focused regression suites pass.
+  No production speedup or live delivery is claimed from mocked tests.
+
+---
+
 ## Future roadmap: General AI Execution Orchestrator
 
 **Status: APPROVED DIRECTION / DESIGN REQUIRED / NOT IMPLEMENTED.**

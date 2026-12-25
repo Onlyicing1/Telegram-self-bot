@@ -190,11 +190,25 @@ class _ScriptedProvider(BaseProvider):
         try:
             if self.delay:
                 await asyncio.sleep(self.delay)
-            failed = bool(
-                callable(self.fail_when)
-                and self.fail_when(self, model, kind, payload, call_index)
+            failure = (
+                self.fail_when(self, model, kind, payload, call_index)
+                if callable(self.fail_when) else None
             )
-            if failed:
+            if isinstance(failure, ProviderResponse):
+                return failure
+            if isinstance(failure, dict):
+                meta = {"failure_type": "request", "requested_model": model}
+                meta.update(failure)
+                return ProviderResponse(
+                    text=str(
+                        meta.get("text") or meta.get("provider_error_message")
+                        or meta.get("error") or ""
+                    ),
+                    provider_name=self.name,
+                    success=False,
+                    metadata=meta,
+                )
+            if failure:
                 return ProviderResponse(
                     text="",
                     provider_name=self.name,
@@ -914,3 +928,510 @@ async def test_concurrent_large_requests_keep_chat_and_trace_isolation():
     assert snap_b["id"] == "iso-b"
     assert snap_a["meta"]["chunk_count"] == result_a.data["chunks"]
     assert snap_b["meta"]["chunk_count"] == result_b.data["chunks"]
+
+
+# ── 10. Dynamic shared queue and error-specific recovery ─────────────────
+
+
+def _context_model(provider: _ScriptedProvider, index: int = 0) -> history_ai_service._ContextModel:
+    return history_ai_service._ContextModel(
+        provider=provider.name,
+        model=provider.config.default_model,
+        source="primary" if index == 0 else "tested_pool",
+        context_limit=16000,
+        safe_input_tokens=6000,
+        average_latency_s=0.0,
+        requests=0,
+        success_rate=1.0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_dynamic_queue_only_uses_tested_available_models():
+    p1 = _ScriptedProvider("p1", model="m1")
+    p2 = _ScriptedProvider("p2", model="m2")
+    untested = _ScriptedProvider("p3", model="m3")
+    manager = _make_manager(
+        [p1, p2, untested],
+        candidates={"p1": [], "p2": [], "p3": []},
+        active="p1",
+    )
+    manager.replace_tested_models({"p1": ["m1"], "p2": ["m2"]})
+    pool = manager.context_model_pool(max_models=4)
+    assert {(m["provider"], m["model"]) for m in pool["models"]} == {
+        ("p1", "m1"), ("p2", "m2"),
+    }
+    result = await _summarize(manager, _FakeClient(_conversation(24)), 24)
+    assert result.success is True
+    assert untested.calls == []
+    used = {(c["provider"], c["model"]) for p in (p1, p2) for c in p.calls}
+    assert used and used <= {("p1", "m1"), ("p2", "m2")}
+
+    # The configured primary is NOT eligible until Model Testing proves it.
+    untested_primary = _ScriptedProvider("pu", model="mu")
+    tested_other = _ScriptedProvider("pt", model="mt")
+    manager2 = _make_manager(
+        [untested_primary, tested_other],
+        candidates={"pu": [], "pt": []},
+        active="pu",
+    )
+    manager2.replace_tested_models({"pt": ["mt"]})
+    result2 = await _summarize(manager2, _FakeClient(_conversation(20)), 20)
+    assert result2.success is True
+    assert untested_primary.calls == []
+    assert tested_other.calls
+
+
+@pytest.mark.asyncio
+async def test_fast_model_takes_additional_pending_chunks():
+    slow = _ScriptedProvider("slow", model="ms", delay=0.12)
+    fast = _ScriptedProvider("fast", model="mf", delay=0.005)
+    manager = _make_manager([slow, fast])
+    result = await _summarize(manager, _FakeClient(_conversation(24)), 24)
+
+    assert result.success is True
+    slow_maps = _map_calls(slow)
+    fast_maps = _map_calls(fast)
+    assert slow_maps and fast_maps
+    assert len(fast_maps) > len(slow_maps)
+    assert any(
+        call["started"] < slow_maps[0]["ended"] for call in fast_maps
+    ), "fast model must take pending work while the slow model is busy"
+
+
+@pytest.mark.asyncio
+async def test_slow_model_does_not_block_other_available_models():
+    slow = _ScriptedProvider("slow", model="ms", delay=0.12)
+    fast = _ScriptedProvider("fast", model="mf", delay=0.005)
+    manager = _make_manager([slow, fast])
+    result = await _summarize(manager, _FakeClient(_conversation(24)), 24)
+
+    assert result.success is True
+    slow_maps = _map_calls(slow)
+    fast_maps = _map_calls(fast)
+    assert len(fast_maps) >= 2
+    assert fast_maps[-1]["ended"] < slow_maps[0]["ended"]
+    assert slow.max_active <= 1 and fast.max_active <= 1
+
+
+@pytest.mark.asyncio
+async def test_same_provider_models_respect_provider_concurrency_limit():
+    p1 = _ScriptedProvider("p1", model="m1", delay=0.01)
+    p2 = _ScriptedProvider("p2", model="m2", delay=0.01)
+    manager = _make_manager(
+        [p1, p2], candidates={"p1": ["m1", "m2"], "p2": ["m2"]},
+    )
+    result = await _summarize(manager, _FakeClient(_conversation(60)), 60)
+
+    assert result.success is True
+    assert p1.max_active <= history_ai_service.LARGE_CONTEXT_PER_PROVIDER_CONCURRENCY
+    p1_models = {call["model"] for call in _map_calls(p1)}
+    assert p1_models <= {"m1", "m2"}
+    assert len(p1_models) >= 2, "both same-provider models can share work, one at a time"
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_cools_model_and_work_continues_on_another_provider():
+    failed = {"done": False}
+
+    def _rate_limit(p, model, kind, payload, index):
+        if p.name == "p1" and kind == "map" and not failed["done"]:
+            failed["done"] = True
+            return {
+                "failure_type": "rate_limited", "http_status": 429,
+                "retry_after": 60, "error": "429 rate limit exceeded",
+            }
+        return False
+
+    p1 = _ScriptedProvider("p1", model="m1", fail_when=_rate_limit)
+    p2 = _ScriptedProvider("p2", model="m2", delay=0.005)
+    manager = _make_manager([p1, p2])
+    result = await _summarize(manager, _FakeClient(_conversation(24)), 24)
+
+    assert result.success is True
+    p1_maps = _map_calls(p1)
+    assert len(p1_maps) == 1
+    failed_ids = set(p1_maps[0]["ids"])
+    p2_ids = {mid for call in _map_calls(p2) for mid in call["ids"]}
+    assert failed_ids <= p2_ids
+    assert p2_ids == set(range(1, 25))
+    assert not manager.context_model_eligible("p1", "m1")
+
+
+@pytest.mark.asyncio
+async def test_model_not_found_is_excluded_and_chunk_is_requeued():
+    failed = {"done": False}
+
+    def _not_found(p, model, kind, payload, index):
+        if p.name == "p1" and kind == "map" and not failed["done"]:
+            failed["done"] = True
+            return {
+                "failure_type": "model_not_found", "http_status": 404,
+                "error": "model not found",
+            }
+        return False
+
+    p1 = _ScriptedProvider("p1", model="m1", fail_when=_not_found)
+    p2 = _ScriptedProvider("p2", model="m2")
+    manager = _make_manager([p1, p2])
+    result = await _summarize(manager, _FakeClient(_conversation(24)), 24)
+
+    assert result.success is True
+    p1_maps = _map_calls(p1)
+    assert len(p1_maps) == 1
+    failed_ids = set(p1_maps[0]["ids"])
+    p2_success = [set(call["ids"]) for call in _map_calls(p2)]
+    assert failed_ids in p2_success
+    assert {mid for call in p2_success for mid in call} == set(range(1, 25))
+    assert not manager.context_model_eligible("p1", "m1")
+
+
+@pytest.mark.asyncio
+async def test_context_length_failure_splits_boundedly_and_recovers(caplog):
+    failed = {"done": False}
+
+    def _too_long(p, model, kind, payload, index):
+        if p.name == "p1" and kind == "map" and not failed["done"]:
+            failed["done"] = True
+            return {
+                "failure_type": "request", "http_status": 400,
+                "error": "input length exceeds maximum context length",
+            }
+        return False
+
+    p1 = _ScriptedProvider("p1", model="m1", fail_when=_too_long)
+    manager = _make_manager([p1])
+    caplog.set_level(logging.INFO, logger="backend.services.history_ai_service")
+    result = await _summarize(manager, _FakeClient(_conversation(20)), 20)
+
+    assert result.success is True
+    assert result.message == "FINAL"
+    initial_chunks = result.data["chunks"]
+    assert initial_chunks > 1
+    assert len(_map_calls(p1)) > initial_chunks
+    assert any(
+        "AI_LARGE_CONTEXT_SPLIT" in rec.getMessage() for rec in caplog.records
+    )
+
+
+def test_oversized_single_message_split_preserves_id_reply_and_content():
+    body = "x" * 2000
+    line = f"[42] {body} (reply to message 7)"
+    pieces = history_ai_service._split_rendered_line(line, 120)
+    assert len(pieces) > 1
+    assert all(
+        piece.startswith("[42] ") and piece.endswith(" (reply to message 7)")
+        for piece in pieces
+    )
+    inner = "".join(
+        piece[len("[42] "):-len(" (reply to message 7)")] for piece in pieces
+    )
+    assert inner == body
+    parsed = history_ai_service._parse_translation("[42] A\n[42] B", (42,))
+    assert parsed[42] == "A B"
+
+
+@pytest.mark.asyncio
+async def test_successful_chunks_are_never_reprocessed_after_failure():
+    failed = {"done": False}
+
+    def _fail_once(p, model, kind, payload, index):
+        if p.name == "p1" and kind == "map" and not failed["done"]:
+            failed["done"] = True
+            return {
+                "failure_type": "rate_limited", "http_status": 429,
+                "retry_after": 60, "error": "429 rate limit",
+            }
+        return False
+
+    p1 = _ScriptedProvider("p1", model="m1", fail_when=_fail_once)
+    p2 = _ScriptedProvider("p2", model="m2")
+    manager = _make_manager([p1, p2])
+    result = await _summarize(manager, _FakeClient(_conversation(24)), 24)
+
+    assert result.success is True
+    p1_failed_ids = set(_map_calls(p1)[0]["ids"])
+    p2_calls = _map_calls(p2)
+    p2_sets = [set(call["ids"]) for call in p2_calls]
+    assert all(a.isdisjoint(b) for i, a in enumerate(p2_sets) for b in p2_sets[i + 1:])
+    assert {mid for ids in p2_sets for mid in ids} == set(range(1, 25))
+    count = sum(1 for ids in p2_sets if ids == p1_failed_ids)
+    assert count == 1, "the failed chunk is retried once; completed chunks are kept"
+    assert len(p1.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_out_of_order_completion_keeps_chronological_synthesis():
+    captured: list[str] = []
+
+    def _merge(messages, payload):
+        captured.append(payload)
+        return "FINAL"
+
+    def _map(messages, payload):
+        ids = _ids_in(payload)
+        return "SUM" + "".join(f"[{mid}]" for mid in ids)
+
+    p1 = _ScriptedProvider("p1", model="m1", delay=0.10, map_reply=_map, merge_reply=_merge)
+    p2 = _ScriptedProvider("p2", model="m2", delay=0.001, map_reply=_map, merge_reply=_merge)
+    manager = _make_manager([p1, p2])
+    result = await _summarize(manager, _FakeClient(_conversation(24)), 24)
+
+    assert result.success is True
+    assert result.message == "FINAL"
+    assert len(captured) == 1
+    p1_maps = _map_calls(p1)
+    p2_maps = _map_calls(p2)
+    assert p1_maps and p2_maps
+    assert min(call["ended"] for call in p2_maps) < p1_maps[0]["ended"]
+    merge_ids = _ids_in(captured[0])
+    assert merge_ids
+    assert merge_ids == sorted(merge_ids), "synthesis must be chronological"
+
+
+@pytest.mark.asyncio
+async def test_all_providers_unavailable_terminates_within_bounded_limits():
+    p1 = _ScriptedProvider(
+        "p1", model="m1",
+        fail_when=lambda *_: {
+            "failure_type": "rate_limited", "http_status": 429,
+            "retry_after": 60, "error": "429 rate limit",
+        },
+    )
+    p2 = _ScriptedProvider(
+        "p2", model="m2",
+        fail_when=lambda *_: {
+            "failure_type": "auth", "http_status": 401, "error": "invalid api key",
+        },
+    )
+    manager = _make_manager([p1, p2])
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    result = await _summarize(manager, _FakeClient(_conversation(20)), 20)
+    elapsed = loop.time() - started
+
+    assert result.success is False
+    assert result.data["error"] == history_ai_service.ERROR_PROVIDER
+    assert "no partial result" in result.message
+    assert elapsed < 2.0
+    assert len(p1.calls) + len(p2.calls) <= 2
+
+
+@pytest.mark.asyncio
+async def test_fallback_disabled_and_shared_enabled_semantics_remain_correct(
+    caplog,
+):
+    p1 = _ScriptedProvider("p1", model="m1")
+    p2 = _ScriptedProvider("p2", model="m2")
+    manager = _make_manager([p1, p2])
+    manager.apply_fallback_settings({"enabled": False})
+    pool = manager.context_model_pool(max_models=4)
+    assert pool["fallback_enabled"] is False
+    assert [(m["provider"], m["model"]) for m in pool["models"]] == [("p1", "m1")]
+
+    caplog.set_level(logging.INFO)
+    result = await _summarize(manager, _FakeClient(_conversation(20)), 20)
+
+    assert result.success is True
+    assert p1.calls and p2.calls == []
+    routing_logs = [
+        rec.getMessage() for rec in caplog.records
+        if "TASK_MODEL_ROUTING_POOL" in rec.getMessage()
+    ]
+    assert routing_logs
+    assert all("fallback=false" in line for line in routing_logs)
+    assert all("shared_enabled=false" in line for line in routing_logs)
+
+    p1b = _ScriptedProvider("p1b", model="m1b")
+    p2b = _ScriptedProvider("p2b", model="m2b")
+    manager_b = _make_manager([p1b, p2b])
+    result_b = await _summarize(manager_b, _FakeClient(_conversation(24)), 24)
+    assert result_b.success is True
+    assert p1b.calls and p2b.calls, "enabled shared pool keeps multi-model routing"
+
+
+@pytest.mark.asyncio
+async def test_large_context_synthesis_has_no_duplicate_tool_calls():
+    p1 = _ScriptedProvider("p1", model="m1")
+    p2 = _ScriptedProvider("p2", model="m2")
+    manager = _make_manager([p1, p2])
+    summary = await _summarize(manager, _FakeClient(_conversation(24)), 24)
+    assert summary.success is True
+    merges = [
+        call for p in (p1, p2) for call in p.calls if call["kind"] == "merge"
+    ]
+    assert len(merges) == 1
+
+    provider = _SequenceProvider([
+        ProviderResponse(
+            text="", provider_name="seq", success=True,
+            tool_calls=[_tool_call("c1", 24)],
+        ),
+        ProviderResponse(
+            text="", provider_name="seq", success=True,
+            tool_calls=[_tool_call("c2", 24)],
+        ),
+    ])
+    executor = _StubExecutor()
+    dispatcher = _dispatcher_with(provider, executor)
+    result = await dispatcher.dispatch(_ai_request())
+    assert result.success is True
+    assert result.response == "SUMMARY-24"
+    assert len(executor.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_delivery_failure_is_not_confirmed_success(monkeypatch):
+    from backend.bot.handlers import ai_unified
+    from backend.ai.tools.delivery import DeliveryResult
+
+    class _Engine:
+        provider_manager = MagicMock()
+
+        async def execute(self, request, status_callback=None):
+            return EngineResult(
+                success=True, provider="test", model="m", latency=0.01,
+                response="large final answer",
+                metadata={
+                    "provider_call_count": 1, "retry_count": 0,
+                    "tool_call_count": 0, "finish_state": "text",
+                    "request_id": request.request_id,
+                },
+            )
+
+    monkeypatch.setattr(ai_unified, "_get_engine", lambda: _Engine())
+    monkeypatch.setattr(ai_unified, "_restore_config", AsyncMock())
+    monkeypatch.setattr(ai_unified, "_load_telegram_chat_context", AsyncMock(return_value=None))
+    deliver = AsyncMock(return_value=DeliveryResult(False, 0, 1, error="telegram failed"))
+    monkeypatch.setattr("backend.ai.tools.delivery.deliver_response", deliver)
+
+    event = MagicMock()
+    event.chat_id = -100
+    event.message.id = 5
+    event.edit = AsyncMock()
+    event.reply = AsyncMock()
+    await ai_unified._execute_ai(event, OWNER, "summarize", "Nova", "UTC")
+    snapshot = ai_latency.recent(1)[0]
+    assert snapshot["meta"]["provider_success"] is True
+    assert snapshot["meta"]["delivery_confirmed"] is False
+    assert snapshot["meta"]["delivery_outcome"] == "failed"
+    assert deliver.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_cancellation_and_deadline_clean_up_inflight_tasks(monkeypatch):
+    monkeypatch.setattr(history_ai_service, "call_timeout", lambda deadline: 5.0)
+    loop = asyncio.get_running_loop()
+
+    p_deadline = _ScriptedProvider("pd", model="md", delay=10.0)
+    manager_deadline = _make_manager([p_deadline])
+    with pytest.raises(history_ai_service.HistoryAIError):
+        await history_ai_service._execute_large_batches(
+            manager_deadline, ["payload"], [100], [_context_model(p_deadline)],
+            system="sys", operation=history_ai_service.SUMMARIZE,
+            request_id="deadline-cleanup", deadline=loop.time() + 0.15,
+            budget_s=0.15, stage_name="large_context_chunk",
+        )
+    await asyncio.sleep(0)
+    assert p_deadline.active == 0
+    assert p_deadline.calls and p_deadline.calls[-1].get("ended") is not None
+
+    p_cancel = _ScriptedProvider("pc", model="mc", delay=10.0)
+    manager_cancel = _make_manager([p_cancel])
+
+    async def _work():
+        return await history_ai_service._execute_large_batches(
+            manager_cancel, ["payload"], [100], [_context_model(p_cancel)],
+            system="sys", operation=history_ai_service.SUMMARIZE,
+            request_id="cancel-cleanup", deadline=loop.time() + 10.0,
+            budget_s=10.0, stage_name="large_context_chunk",
+        )
+
+    task = asyncio.create_task(_work())
+    for _ in range(100):
+        if p_cancel.active:
+            break
+        await asyncio.sleep(0.005)
+    assert p_cancel.active == 1
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0)
+    assert p_cancel.active == 0
+    assert p_cancel.calls and p_cancel.calls[-1].get("ended") is not None
+
+
+@pytest.mark.asyncio
+async def test_regression_52k_tokens_11_chunks_mixed_failures_recovers():
+    def _failure_once(name: str, response: dict[str, Any]):
+        flag = {"done": False}
+
+        def _callback(p, model, kind, payload, index):
+            if p.name == name and not flag["done"]:
+                flag["done"] = True
+                return response
+            return False
+
+        return _callback
+
+    healthy = _ScriptedProvider(
+        "p0", model="m0", delay=0.001,
+        map_reply=lambda messages, payload: payload[:8],
+    )
+    echo = lambda messages, payload: payload[:8]
+    rate_limited = _ScriptedProvider(
+        "p1", model="m1", delay=0.001, map_reply=echo,
+        fail_when=_failure_once("p1", {
+            "failure_type": "rate_limited", "http_status": 429,
+            "retry_after": 60, "error": "429 rate limit",
+        }),
+    )
+    not_found = _ScriptedProvider(
+        "p2", model="m2", delay=0.001, map_reply=echo,
+        fail_when=_failure_once("p2", {
+            "failure_type": "model_not_found", "http_status": 404,
+            "error": "model not found",
+        }),
+    )
+    too_long = _ScriptedProvider(
+        "p3", model="m3", delay=0.001, map_reply=echo,
+        fail_when=_failure_once("p3", {
+            "failure_type": "request", "http_status": 400,
+            "error": "input length exceeds maximum context length",
+        }),
+    )
+    providers = [healthy, rate_limited, not_found, too_long]
+    manager = _make_manager(providers)
+    models = [_context_model(provider, index) for index, provider in enumerate(providers)]
+    payloads = [
+        f"CHUNK{index:02d} " + "x" * (19093 - len(f"CHUNK{index:02d} "))
+        for index in range(11)
+    ]
+    tokens = [history_ai_service._estimate_tokens(payload) for payload in payloads]
+    assert len(payloads) == 11
+    assert 52_000 <= sum(tokens) <= 53_000, sum(tokens)
+    loop = asyncio.get_running_loop()
+    results, stats = await history_ai_service._execute_large_batches(
+        manager, payloads, tokens, models,
+        system="sys", operation=history_ai_service.SUMMARIZE,
+        request_id="233b79b9abb0-regression", deadline=loop.time() + 10.0,
+        budget_s=10.0, stage_name="large_context_chunk",
+    )
+
+    assert len(results) == 11
+    assert [str(item)[:8] for item in results] == [
+        f"CHUNK{index:02d}" for index in range(11)
+    ]
+    assert stats["chunks_total"] == 11
+    assert stats["chunks_completed"] == 11
+    assert stats["chunks_failed"] == 0
+    assert stats["failures"] >= 3
+    assert stats["retries"] >= 3
+    reasons = stats["reassignment_reasons"]
+    assert reasons.get("rate_limit", 0) >= 1
+    assert reasons.get("model_not_found", 0) >= 1
+    assert reasons.get("context_length", 0) >= 1
+    assert len(healthy.calls) > 1
+    assert len(rate_limited.calls) == 1
+    assert len(not_found.calls) == 1
+    assert len(too_long.calls) == 1

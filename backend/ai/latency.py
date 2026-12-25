@@ -57,7 +57,10 @@ MAX_META_KEYS = 32
 MAX_META_VALUE_CHARS = 48
 #: Machine-shaped keys that legitimately need a longer single token (e.g. a
 #: bounded list of assigned provider/model pairs). Still no whitespace.
-LONG_TOKEN_KEYS = frozenset({"model_assignment"})
+LONG_TOKEN_KEYS = frozenset({
+    "model_assignment", "reassignment_reasons", "provider_limits",
+    "retry_reasons",
+})
 LONG_TOKEN_CHARS = 256
 
 #: Outcomes an instrumentation caller may report.
@@ -117,6 +120,16 @@ ALLOWED_META_KEYS = frozenset({
     "chunks_completed",
     "chunks_failed",
     "chunks_retried",
+    "chunks_total",
+    "chunks_pending",
+    "chunks_in_flight",
+    "chunks_split",
+    "total_attempts",
+    "reassignment_reasons",
+    "retry_reasons",
+    "provider_limits",
+    "synthesis_status",
+    "split_depth",
 })
 
 _current: contextvars.ContextVar["LatencyTrace | None"] = contextvars.ContextVar(
