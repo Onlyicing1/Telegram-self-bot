@@ -7,6 +7,7 @@ chat-bound idempotent callbacks through the existing registries.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -15,6 +16,7 @@ import pytest
 
 from backend.ai import chat_interaction, chat_modes
 from backend.ai.engine.result import EngineResult
+from backend.ai.tools import delivery as delivery_mod
 from backend.bot.handlers import ai_chat_mode
 from backend.db import client as db_client
 from backend.helper import inline_engine, panels as panels_mod
@@ -130,17 +132,64 @@ class _SelfClient:
         self._next_id = 8000
         self.deleted: list[tuple[int, list[int]]] = []
         self.sent: list[dict] = []
+        self.edits: list[dict] = []
+        self.fail_edit = False
         self.events = events if events is not None else []
 
     async def delete_messages(self, chat_id, ids):
         self.events.append("delete_original")
         self.deleted.append((chat_id, list(ids)))
 
-    async def send_message(self, chat_id, text):
+    async def edit_message(self, chat_id, msg_id, text, buttons=None, **kwargs):
+        if self.fail_edit:
+            raise RuntimeError("self edit failed")
+        self.events.append("self_edit")
+        item = {
+            "chat_id": chat_id, "message_id": msg_id,
+            "text": text, "buttons": buttons,
+        }
+        self.edits.append(item)
+        return SimpleNamespace(id=msg_id)
+
+    async def send_message(self, chat_id, text, reply_to=None):
         self._next_id += 1
-        item = {"id": self._next_id, "chat_id": chat_id, "text": text}
+        item = {
+            "id": self._next_id, "chat_id": chat_id, "text": text,
+            "reply_to": reply_to,
+        }
         self.sent.append(item)
+        self.events.append("self_send")
         return SimpleNamespace(id=item["id"])
+
+
+class _InlineFlow:
+    """Simulates the existing helper inline-query flow with the real builder."""
+
+    def __init__(self, client: _SelfClient, events: list[str] | None = None):
+        self.client = client
+        self.sent: list[dict] = []
+        self.fail = False
+        self.events = events if events is not None else []
+
+    async def trigger(self, self_client, chat_id, query):
+        if self.fail:
+            return False, chat_id, 0, ""
+        panel_id, _sep, extra = str(query).partition(":")
+        if panel_id != chat_interaction.INLINE_QUERY_PREFIX:
+            return False, chat_id, 0, ""
+        results = await ai_chat_mode._ai_reply_inline_builder(None, extra)
+        if not results:
+            return False, chat_id, 0, ""
+        message = results[0].send_message
+        rows = getattr(getattr(message, "reply_markup", None), "rows", None) or []
+        self.events.append("inline_send")
+        self.client._next_id += 1
+        msg_id = self.client._next_id
+        self.sent.append({
+            "id": msg_id, "chat_id": chat_id,
+            "text": message.message, "rows": rows,
+        })
+        return True, chat_id, msg_id, ""
 
 
 class _Event:
@@ -149,6 +198,7 @@ class _Event:
         self.message = SimpleNamespace(id=message_id)
         self.chat = SimpleNamespace(title="Test Chat", username="")
         self.edits: list = []
+        self.edit_buttons: list = []
         self.replies: list = []
         self.reply_ids: list[int] = []
         self.deleted = 0
@@ -157,6 +207,7 @@ class _Event:
 
     async def edit(self, text=None, buttons=None, **kwargs):
         self.edits.append(text)
+        self.edit_buttons.append(buttons)
         if text and isinstance(text, str):
             self.events.append("original_edit")
 
@@ -192,7 +243,9 @@ def _state(monkeypatch):
     monkeypatch.setattr(db_client, "settings_document_state", store.read)
     monkeypatch.setattr(db_client, "settings_document_write", store.write)
     old_owner = inline_engine.get_owner_id()
+    old_self_client = inline_engine.get_self_client()
     inline_engine.set_owner_id(OWNER)
+    inline_engine.set_self_client(None)
     chat_modes.reset_for_tests()
     chat_interaction.reset_for_tests()
     lifecycle_mod.get_lifecycle().sessions.clear_all()
@@ -204,6 +257,7 @@ def _state(monkeypatch):
         pass
     yield store
     inline_engine.set_owner_id(old_owner)
+    inline_engine.set_self_client(old_self_client)
     chat_modes.reset_for_tests()
     chat_interaction.reset_for_tests()
     lifecycle_mod.get_lifecycle().sessions.clear_all()
@@ -212,6 +266,13 @@ def _state(monkeypatch):
 
 def _install_helper(monkeypatch, helper):
     monkeypatch.setattr(helper_client_mod, "get_client", lambda: helper)
+
+
+def _install_inline(monkeypatch, client, events=None) -> _InlineFlow:
+    flow = _InlineFlow(client, events)
+    inline_engine.set_self_client(client)
+    monkeypatch.setattr(inline_engine, "trigger", flow.trigger)
+    return flow
 
 
 def _web_result(text="Answer body", **metadata):
@@ -246,7 +307,7 @@ def _web_result(text="Answer body", **metadata):
 
 
 async def _drive_execute(monkeypatch, result, *, mode, helper=None, event=None,
-                         client=None, prompt=PROMPT):
+                         client=None, prompt=PROMPT, inline_fail=False):
     import backend.bot.handlers.ai_unified as ai_unified
 
     store = _Store()
@@ -264,6 +325,8 @@ async def _drive_execute(monkeypatch, result, *, mode, helper=None, event=None,
     _install_helper(monkeypatch, helper)
     event = event or _Event()
     client = client or _SelfClient()
+    store.flow = _install_inline(monkeypatch, client, store.events)
+    store.flow.fail = inline_fail
     fake_engine = _Engine(result)
     monkeypatch.setattr(ai_unified, "_engine", fake_engine)
     monkeypatch.setattr(ai_unified, "_restore_config", AsyncMock(return_value=None))
@@ -368,6 +431,7 @@ async def test_register_persists_before_helper_send_and_original_delete(
     helper = _HelperClient(_state.events)
     client = _SelfClient(_state.events)
     _install_helper(monkeypatch, helper)
+    flow = _install_inline(monkeypatch, client, _state.events)
     event = _Event(events=_state.events)
 
     handle = await chat_interaction.begin_replace_request(
@@ -378,18 +442,24 @@ async def test_register_persists_before_helper_send_and_original_delete(
     assert handle is not None
     events = _state.events
     first_register_write = events.index(f"write:{chat_interaction.DOCUMENT_KEY}")
-    helper_send = events.index("helper_send")
+    inline_send = events.index("inline_send")
     delete_original = events.index("delete_original")
-    assert first_register_write < helper_send < delete_original
+    assert first_register_write < inline_send < delete_original
     assert client.deleted == [(CHAT, [MSG])]
     assert handle.original_deleted is True
-    assert helper.sent[0]["chat_id"] == CHAT
-    assert PROMPT.split("\n")[0] in helper.sent[0]["text"]
+    assert flow.sent[0]["chat_id"] == CHAT
+    assert PROMPT.split("\n")[0] in flow.sent[0]["text"]
+    assert helper.sent == []
     record = await chat_interaction.get_request(handle.request_id)
     assert record["prompt"] == PROMPT
     assert record["message_id"] == MSG
     assert record["original_deleted"] is True
-    assert record["helper_message_ids"] == [helper.sent[0]["id"]]
+    assert record["transport"] == "inline"
+    assert record["helper_message_ids"] == [flow.sent[0]["id"]]
+    rows = flow.sent[0]["rows"]
+    assert len(rows) == 2
+    assert len(rows[0].buttons) == 3
+    assert len(rows[1].buttons) == 2
 
 
 @pytest.mark.asyncio
@@ -399,6 +469,7 @@ async def test_replace_registration_failure_keeps_original_prompt(
     helper = _HelperClient(_state.events)
     client = _SelfClient(_state.events)
     _install_helper(monkeypatch, helper)
+    flow = _install_inline(monkeypatch, client, _state.events)
     _state.write_ok = False
     handle = await chat_interaction.begin_replace_request(
         owner_id=OWNER, chat_id=CHAT, message_id=MSG,
@@ -406,6 +477,7 @@ async def test_replace_registration_failure_keeps_original_prompt(
         event=_Event(), client=client,
     )
     assert handle is None
+    assert flow.sent == []
     assert helper.sent == []
     assert client.deleted == []
     assert chat_interaction.DOCUMENT_KEY not in _state.docs
@@ -418,6 +490,7 @@ async def test_replace_helper_handoff_persist_failure_keeps_original(
     helper = _HelperClient(_state.events)
     client = _SelfClient(_state.events)
     _install_helper(monkeypatch, helper)
+    flow = _install_inline(monkeypatch, client, _state.events)
 
     # Registration write succeeds; the next write (helper handoff) fails.
     real_write = _state.write
@@ -436,9 +509,9 @@ async def test_replace_helper_handoff_persist_failure_keeps_original(
         event=_Event(), client=client,
     )
     assert handle is None
-    assert client.deleted == []
-    assert len(helper.sent) == 1
-    assert helper.deleted and helper.deleted[0][1] == [helper.sent[0]["id"]]
+    assert len(flow.sent) == 1
+    assert client.deleted == [(CHAT, [flow.sent[0]["id"]])]
+    assert helper.deleted == []
     # The registered record still holds the full prompt.
     parsed = json.loads(_state.docs[chat_interaction.DOCUMENT_KEY])
     records = list(parsed["requests"].values())
@@ -451,14 +524,14 @@ async def test_replace_helper_send_failure_falls_back_to_edit_and_keeps_prompt(
     monkeypatch, _state,
 ):
     helper = _HelperClient(_state.events)
-    helper.fail_send = True
     client = _SelfClient(_state.events)
     event, client, _engine, store = await _drive_execute(
         monkeypatch, EngineResult(success=True, response="Edit fallback answer"),
-        mode="replace", helper=helper, client=client,
+        mode="replace", helper=helper, client=client, inline_fail=True,
     )
     assert client.deleted == []
     assert event.deleted == 0
+    assert store.flow.sent == []
     assert helper.sent == []
     assert any("Edit fallback answer" in str(text) for text in event.edits)
     parsed = json.loads(store.docs[chat_interaction.DOCUMENT_KEY])
@@ -472,6 +545,7 @@ async def test_replace_success_uses_helper_and_source_buttons(monkeypatch, _stat
     helper = _HelperClient(_state.events)
     client = _SelfClient(_state.events)
     _install_helper(monkeypatch, helper)
+    flow = _install_inline(monkeypatch, client, _state.events)
     handle = await chat_interaction.begin_replace_request(
         owner_id=OWNER, chat_id=CHAT, message_id=MSG,
         prompt=PROMPT, display_prompt=PROMPT, show_question=False,
@@ -485,19 +559,28 @@ async def test_replace_success_uses_helper_and_source_buttons(monkeypatch, _stat
     )
     assert delivery.success is True
     assert delivery.message_ids == (handle.helper_message_id,)
-    assert helper.edits, "placeholder must be edited in place"
-    last = helper.edits[-1]
+    assert client.edits, "Working message must be edited in place"
+    last = client.edits[-1]
     assert last["message_id"] == handle.helper_message_id
     assert "Final" in last["text"] and "answer" in last["text"]
-    # URL buttons come from the real result records only.
-    urls = _button_urls(last["buttons"])
+    # Sources are inside the same final message text AND stored from real
+    # result records; no separate Helper/self message is sent.
+    for url in (
+        "https://example.com/a", "https://example.org/b",
+        "https://fetched.example/final",
+    ):
+        assert url in last["text"]
+    assert helper.sent == []
+    assert helper.edits == []
+    assert client.sent == []
+    record = await chat_interaction.get_request(handle.request_id)
+    urls = [s["url"] for s in record["sources"]]
     assert urls == [
         "https://example.com/a",
         "https://example.org/b",
         "https://fetched.example/final",
     ]
-    record = await chat_interaction.get_request(handle.request_id)
-    assert [s["url"] for s in record["sources"]] == urls
+    assert record["rendered_chunks"] == [last["text"]]
     assert record["status"] == "completed"
     assert record["prompt"] == PROMPT
     session = lifecycle_mod.get_lifecycle().sessions.get(
@@ -513,13 +596,14 @@ async def test_replace_final_helper_failure_uses_self_fallback_and_keeps_prompt(
     helper = _HelperClient(_state.events)
     client = _SelfClient(_state.events)
     _install_helper(monkeypatch, helper)
+    _install_inline(monkeypatch, client, _state.events)
     handle = await chat_interaction.begin_replace_request(
         owner_id=OWNER, chat_id=CHAT, message_id=MSG,
         prompt=PROMPT, display_prompt=PROMPT, show_question=False,
         event=_Event(), client=client,
     )
-    helper.fail_edit = True
-    helper.fail_send = True
+    assert handle is not None
+    client.fail_edit = True
     delivery = await handle.deliver_success(
         user_message=PROMPT, response_text="Must not be lost",
         result=_web_result("Must not be lost"), event=_Event(), client=client,
@@ -534,6 +618,7 @@ async def test_replace_final_helper_failure_uses_self_fallback_and_keeps_prompt(
     assert record["status"] == "failed"
     # The placeholder prompt is still there, never deleted on failure.
     assert helper.deleted == []
+    assert client.deleted == [(CHAT, [MSG])]  # only the original was deleted
 
 
 @pytest.mark.asyncio
@@ -548,14 +633,22 @@ async def test_replace_begin_via_execute_ai_happy_path(monkeypatch, _state):
     # Original message was never edited in Replace mode.
     assert event.edits == []
     assert event.replies == []
-    assert helper.sent and "Request" in helper.sent[0]["text"]
-    assert helper.edits and "Hello from replacement" in helper.edits[-1]["text"]
+    flow = store.flow
+    assert flow.sent and PROMPT.split("\n")[0] in flow.sent[0]["text"]
+    placeholder_id = flow.sent[0]["id"]
+    assert client.edits and client.edits[-1]["message_id"] == placeholder_id
+    assert "Hello from replacement" in client.edits[-1]["text"]
+    assert client.sent == []
+    assert helper.sent == []
+    assert helper.edits == []
     parsed = json.loads(store.docs[chat_interaction.DOCUMENT_KEY])
     record = list(parsed["requests"].values())[-1]
     assert record["status"] == "completed"
     assert record["prompt"] == PROMPT
     assert record["message_id"] == MSG
-    assert record["helper_message_ids"] == [helper.sent[0]["id"]]
+    assert record["transport"] == "inline"
+    assert record["helper_message_ids"] == [placeholder_id]
+    assert record["answer_message_id"] == placeholder_id
 
 
 @pytest.mark.asyncio
@@ -574,8 +667,9 @@ async def test_replace_failure_path_edits_helper_not_original(monkeypatch, _stat
     )
     assert client.deleted == [(CHAT, [MSG])]
     assert event.edits == []
-    assert helper.edits and helper.edits[-1]["message_id"] == helper.sent[0]["id"]
-    assert "provider exploded" in helper.edits[-1]["text"]
+    flow = _store.flow
+    assert client.edits and client.edits[-1]["message_id"] == flow.sent[0]["id"]
+    assert "provider exploded" in client.edits[-1]["text"]
 
 
 # ── hybrid and edit behavior ────────────────────────────────────────────────
@@ -599,12 +693,19 @@ async def test_hybrid_preserves_original_delivers_reply_and_companion(
     companion = helper.sent[0]
     assert companion["chat_id"] == CHAT
     assert "Request" in companion["text"]
-    urls = _button_urls(companion["buttons"])
-    assert "https://example.com/a" in urls
+    rows = companion["buttons"]
+    assert len(rows) == 2 and len(rows[0]) == 3 and len(rows[1]) == 2
+    datas = _button_data(rows)
+    assert any("ai_reply_sources:" in d for d in datas)
+    assert any("ai_reply_continue:" in d for d in datas)
+    assert any("ai_reply_wrong:" in d for d in datas)
     parsed = json.loads(store.docs[chat_interaction.DOCUMENT_KEY])
     record = list(parsed["requests"].values())[-1]
     assert record["mode"] == "hybrid"
+    assert record["transport"] == "helper"
     assert record["helper_message_ids"] == [companion["id"]]
+    assert record["answer_message_id"] == event.reply_ids[0]
+    assert [s["url"] for s in record["sources"]][0] == "https://example.com/a"
     assert record["prompt"] == PROMPT
     # ReplyResolver is registered with the actual new reply message, not the original.
     from backend.ai.context.reply_resolver import get_resolver
@@ -651,6 +752,7 @@ async def test_snapshot_mode_is_used_even_if_changed_during_request(
     await chat_modes.set_default(chat_modes.MODE_EDIT)
     await chat_modes.set_chat_mode(CHAT, "replace")
     _install_helper(monkeypatch, helper)
+    flow = _install_inline(monkeypatch, client, _state.events)
 
     class _ChangingEngine(_Engine):
         async def execute(self, request, status_callback=None):
@@ -674,7 +776,9 @@ async def test_snapshot_mode_is_used_even_if_changed_during_request(
     # helper delivered the answer even though chat mode is now Hybrid.
     assert client.deleted == [(CHAT, [MSG])]
     assert event.replies == []
-    assert helper.edits and "Snapshot answer" in helper.edits[-1]["text"]
+    assert flow.sent
+    assert client.edits and "Snapshot answer" in client.edits[-1]["text"]
+    assert helper.sent == []
     assert (await chat_modes.resolve_mode(CHAT))["mode"] == "hybrid"
 
 
@@ -685,6 +789,7 @@ async def _completed_replace(monkeypatch, _state):
     helper = _HelperClient(_state.events)
     client = _SelfClient(_state.events)
     _install_helper(monkeypatch, helper)
+    flow = _install_inline(monkeypatch, client, _state.events)
     handle = await chat_interaction.begin_replace_request(
         owner_id=OWNER, chat_id=CHAT, message_id=MSG,
         prompt=PROMPT, display_prompt=PROMPT, show_question=False,
@@ -695,31 +800,31 @@ async def _completed_replace(monkeypatch, _state):
         user_message=PROMPT, response_text="Callback answer",
         result=result, event=_Event(), client=client,
     )
-    return handle, helper, client
+    return handle, flow, client, helper
 
 
 @pytest.mark.asyncio
 async def test_helper_callbacks_are_chat_bound_validated_and_idempotent(
     monkeypatch, _state,
 ):
-    handle, helper, _client = await _completed_replace(monkeypatch, _state)
+    handle, _flow, client, _helper = await _completed_replace(monkeypatch, _state)
     rid = handle.request_id
     helper_msg = handle.helper_message_id
     callback_event = _Event(chat_id=CHAT, message_id=helper_msg)
     callback_event.message_id = helper_msg
 
-    # Wrong chat cannot change the mode or edit the helper message.
-    edits_before = len(helper.edits)
+    # Wrong chat cannot change the mode or edit the response message.
+    edits_before = len(client.edits)
     ok, _detail, _text, _rows = await chat_interaction.set_reply_mode(
         rid, OTHER_CHAT, helper_msg, "hybrid",
     )
     assert ok is False
-    assert len(helper.edits) == edits_before
+    assert len(client.edits) == edits_before
     assert (await chat_modes.resolve_mode(CHAT))["mode"] == "edit"
     assert (await chat_interaction.edit_reply_view(
         rid, OTHER_CHAT, helper_msg, "modes",
     )) is False
-    assert len(helper.edits) == edits_before
+    assert len(client.edits) == edits_before
 
     # Correct chat via the handler action switches the chat's mode.
     await ai_chat_mode._ai_reply_set_mode_action(
@@ -729,7 +834,8 @@ async def test_helper_callbacks_are_chat_bound_validated_and_idempotent(
     # The active response keeps its own mode snapshot.
     record = await chat_interaction.get_request(rid)
     assert record["mode"] == "replace"
-    assert "Chat interaction mode" in helper.edits[-1]["text"]
+    assert "Chat interaction mode" in callback_event.edits[-1]
+    assert callback_event.edit_buttons[-1] is not None
     writes_after_first = len(_state.writes)
     # Repeated same-mode callback is a no-op for storage.
     await ai_chat_mode._ai_reply_set_mode_action(
@@ -739,22 +845,23 @@ async def test_helper_callbacks_are_chat_bound_validated_and_idempotent(
 
     # Mode view then answer view via handler actions.
     await ai_chat_mode._ai_reply_view_action(callback_event, f"{rid}:modes", CHAT)
-    assert "Chat interaction mode" in helper.edits[-1]["text"]
+    assert "Chat interaction mode" in callback_event.edits[-1]
     await ai_chat_mode._ai_reply_view_action(callback_event, f"{rid}:answer", CHAT)
-    assert "Callback answer" in helper.edits[-1]["text"]
+    assert "Callback answer" in callback_event.edits[-1]
 
     # Sources subview uses stored real records and paginates.
     await ai_chat_mode._ai_reply_sources_action(callback_event, f"{rid}:0", CHAT)
-    assert "Stored source records: 3" in helper.edits[-1]["text"]
+    assert "Stored source records: 3" in callback_event.edits[-1]
 
-    # Dismiss is chat-bound and idempotent.
+    # Dismiss is chat-bound and idempotent (inline message is owned by self).
+    deleted_before = list(client.deleted)
     await ai_chat_mode._ai_reply_close_action(callback_event, f"{rid}:", OTHER_CHAT)
-    assert helper.deleted == []
+    assert client.deleted == deleted_before
     await ai_chat_mode._ai_reply_close_action(callback_event, f"{rid}:", CHAT)
-    assert helper.deleted == [(CHAT, [helper_msg])]
+    assert client.deleted == deleted_before + [(CHAT, [helper_msg])]
     assert lifecycle_mod.get_lifecycle().sessions.get(CHAT, helper_msg) is None
     await ai_chat_mode._ai_reply_close_action(callback_event, f"{rid}:", CHAT)
-    assert len(helper.deleted) == 1
+    assert len(client.deleted) == len(deleted_before) + 1
     assert (await chat_interaction.edit_reply_view(
         rid, CHAT, helper_msg, "answer",
     )) is False
@@ -762,7 +869,7 @@ async def test_helper_callbacks_are_chat_bound_validated_and_idempotent(
 
 @pytest.mark.asyncio
 async def test_sources_survive_reload_and_keep_real_urls(monkeypatch, _state):
-    handle, helper, _client = await _completed_replace(monkeypatch, _state)
+    handle, _flow, client, _helper = await _completed_replace(monkeypatch, _state)
     rid = handle.request_id
     chat_interaction.reset_for_tests()
     loaded = await chat_interaction.get_request(rid)
@@ -774,7 +881,15 @@ async def test_sources_survive_reload_and_keep_real_urls(monkeypatch, _state):
     ]
     text, rows = chat_interaction.reply_answer_text(loaded), chat_interaction.reply_answer_rows(loaded)
     assert "Callback answer" in text
-    urls = _button_urls(rows)
+    assert all(
+        url in text for url in (
+            "https://example.com/a", "https://example.org/b",
+            "https://fetched.example/final",
+        )
+    )
+    assert f"action:ai_reply_sources:{rid}:0" in _button_data(rows)
+    _src_text, src_rows = chat_interaction.reply_sources_view(loaded, 0)
+    urls = _button_urls(src_rows)
     assert urls == [
         "https://example.com/a",
         "https://example.org/b",
@@ -784,12 +899,13 @@ async def test_sources_survive_reload_and_keep_real_urls(monkeypatch, _state):
     assert await chat_interaction.edit_reply_view(
         rid, CHAT, handle.helper_message_id, "answer",
     ) is True
-    assert helper.edits[-1]["message_id"] == handle.helper_message_id
+    assert client.edits[-1]["message_id"] == handle.helper_message_id
 
 
 @pytest.mark.asyncio
 async def test_record_owner_mismatch_is_rejected(monkeypatch, _state):
-    handle, helper, _client = await _completed_replace(monkeypatch, _state)
+    handle, _flow, client, _helper = await _completed_replace(monkeypatch, _state)
+    deleted_before = list(client.deleted)
     inline_engine.set_owner_id(OWNER + 1)
     try:
         assert await chat_interaction.edit_reply_view(
@@ -799,7 +915,7 @@ async def test_record_owner_mismatch_is_rejected(monkeypatch, _state):
             handle.request_id, CHAT, handle.helper_message_id,
         )
         assert ok is False and "does not belong" in detail
-        assert helper.deleted == []
+        assert client.deleted == deleted_before
     finally:
         inline_engine.set_owner_id(OWNER)
 
@@ -947,11 +1063,13 @@ def test_registration_uses_existing_panel_and_action_registries(monkeypatch):
     assert {name for name, _kw in registered["panels"]} == {
         "ai_chat_modes", "ai_chat_mode",
     }
-    assert set(registered["builders"]) == {"ai_chat_modes", "ai_chat_mode"}
+    assert set(registered["builders"]) == {
+        "ai_chat_modes", "ai_chat_mode", "ai_reply",
+    }
     assert set(registered["actions"]) == {
         "ai_chat_modes_current", "ai_chat_set_default", "ai_chat_set_mode",
-        "ai_reply_view", "ai_reply_sources", "ai_reply_set_mode",
-        "ai_reply_close",
+        "ai_reply_view", "ai_reply_sources", "ai_reply_continue",
+        "ai_reply_wrong", "ai_reply_set_mode", "ai_reply_close",
     }
 
 
@@ -977,3 +1095,255 @@ async def test_render_answer_chunks_and_preserve_request_delivery():
     )
     assert result.success and result.message_ids == (1234,)
     assert replies and "Answer" in replies[0]
+
+
+# ── presentation fixes: inline Working, compact keyboard, single message ────
+
+
+@pytest.mark.asyncio
+async def test_replace_working_message_is_edited_in_place_not_replaced(
+    monkeypatch, _state,
+):
+    helper = _HelperClient(_state.events)
+    client = _SelfClient(_state.events)
+    _install_helper(monkeypatch, helper)
+    flow = _install_inline(monkeypatch, client, _state.events)
+    handle = await chat_interaction.begin_replace_request(
+        owner_id=OWNER, chat_id=CHAT, message_id=MSG,
+        prompt=PROMPT, display_prompt=PROMPT, show_question=False,
+        event=_Event(), client=client,
+    )
+    assert handle is not None
+    working_id = flow.sent[0]["id"]
+    delivery = await handle.deliver_success(
+        user_message=PROMPT, response_text="Same-message answer",
+        result=_web_result("Same-message answer"), event=_Event(), client=client,
+    )
+    assert delivery.success is True
+    assert delivery.message_ids == (working_id,)
+    # Every edit targets the exact Working message; no separate final message.
+    assert client.edits
+    assert {edit["message_id"] for edit in client.edits} == {working_id}
+    assert client.sent == []
+    assert helper.sent == []
+    assert helper.edits == []
+    record = await chat_interaction.get_request(handle.request_id)
+    assert record["helper_message_ids"] == [working_id]
+    assert record["answer_message_id"] == working_id
+    assert len(record["rendered_chunks"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_keyboard_rows_are_compact_and_horizontal(_state):
+    record = {
+        "id": "abcdef1234", "chat_id": CHAT, "mode": "replace",
+        "sources": [{"title": "A", "url": "https://example.com/a"}],
+    }
+    rows = chat_interaction.reply_answer_rows(record)
+    datas = [_button_data([row]) for row in rows]
+    texts = [
+        str(getattr(button, "text", "") or "")
+        for row in rows for button in row
+    ]
+    assert len(rows) == 2
+    assert len(rows[0]) == 3
+    assert len(rows[1]) == 2
+    assert all(len(row) >= 2 for row in rows)
+    assert datas[0] == [
+        "action:ai_reply_sources:abcdef1234:0",
+        "action:ai_reply_continue:abcdef1234",
+        "action:ai_reply_wrong:abcdef1234",
+    ]
+    assert datas[1] == [
+        "action:ai_reply_view:abcdef1234:modes",
+        "action:ai_reply_close:abcdef1234",
+    ]
+    assert any("Sources" in text for text in texts)
+    assert any("Continue Search" in text for text in texts)
+    assert any("Answer Is Wrong" in text for text in texts)
+    assert any("Chat mode" in text for text in texts)
+    assert any("Dismiss" in text for text in texts)
+
+
+@pytest.mark.asyncio
+async def test_replace_preserves_rtl_question_answer_connector_and_sources(
+    monkeypatch, _state,
+):
+    from backend.ai.context.provenance import AI_PROVENANCE_MARKER
+
+    helper = _HelperClient(_state.events)
+    client = _SelfClient(_state.events)
+    _install_helper(monkeypatch, helper)
+    _install_inline(monkeypatch, client, _state.events)
+    persian_prompt = "این موضوع را جستجو کن و خلاصه بده"
+    handle = await chat_interaction.begin_replace_request(
+        owner_id=OWNER, chat_id=CHAT, message_id=MSG,
+        prompt=persian_prompt, display_prompt=persian_prompt, show_question=True,
+        event=_Event(), client=client,
+    )
+    assert handle is not None
+    await handle.deliver_success(
+        user_message=persian_prompt,
+        response_text="پاسخ نهایی درباره موضوع جستجو شده است.",
+        result=_web_result("پاسخ نهایی درباره موضوع جستجو شده است."),
+        event=_Event(), client=client,
+    )
+    final_text = client.edits[-1]["text"]
+    assert "\u2502" in final_text  # RTL question bar
+    assert "\u2518\u2500" in final_text  # RTL elbow connector
+    assert "https://example.com/a" in final_text
+    assert "Sources" in final_text
+    assert AI_PROVENANCE_MARKER in final_text
+    # Same layout as the shared answer renderer (no new connector format).
+    expected_prefix = delivery_mod.render_answer_message(
+        persian_prompt,
+        "پاسخ نهایی درباره موضوع جستجو شده است.\n\nSources\n"
+        "1. Source A — https://example.com/a\n"
+        "2. Source B — https://example.org/b\n"
+        "3. Fetched Page — https://fetched.example/final",
+        True,
+    )
+    assert final_text[:40] == expected_prefix[:40]
+
+
+@pytest.mark.asyncio
+async def test_long_response_is_summarized_into_the_same_message(
+    monkeypatch, _state,
+):
+    helper = _HelperClient(_state.events)
+    client = _SelfClient(_state.events)
+    _install_helper(monkeypatch, helper)
+    flow = _install_inline(monkeypatch, client, _state.events)
+    handle = await chat_interaction.begin_replace_request(
+        owner_id=OWNER, chat_id=CHAT, message_id=MSG,
+        prompt=PROMPT, display_prompt=PROMPT, show_question=False,
+        event=_Event(), client=client,
+    )
+    assert handle is not None
+    working_id = flow.sent[0]["id"]
+    long_answer = "Main answer finding about the search result. " + (
+        "Detailed supporting evidence sentence with more content. " * 160
+    )
+    calls: list = []
+
+    async def chat(messages):
+        calls.append(messages)
+        return SimpleNamespace(
+            success=True,
+            text="Main answer finding about the search result. Short summary.",
+        )
+
+    engine = SimpleNamespace(provider_manager=SimpleNamespace(chat=chat))
+    delivery = await handle.deliver_success(
+        user_message=PROMPT, response_text=long_answer,
+        result=_web_result(long_answer), event=_Event(), client=client,
+        engine=engine,
+    )
+    assert delivery.success is True
+    assert delivery.message_ids == (working_id,)
+    final_text = client.edits[-1]["text"]
+    assert chat_interaction._utf16_units(final_text) <= chat_interaction.SINGLE_MESSAGE_LIMIT
+    assert "Main answer finding about the search result." in final_text
+    assert "Short summary." in final_text
+    assert "https://example.com/a" in final_text
+    assert calls, "provider summarizer must be used for an oversized answer"
+    assert client.sent == []
+    assert helper.sent == []
+    assert len(client.edits) >= 1
+    assert all(edit["message_id"] == working_id for edit in client.edits)
+
+
+@pytest.mark.asyncio
+async def test_long_response_deterministic_summary_fallback_keeps_sources(
+    monkeypatch, _state,
+):
+    helper = _HelperClient(_state.events)
+    client = _SelfClient(_state.events)
+    _install_helper(monkeypatch, helper)
+    _install_inline(monkeypatch, client, _state.events)
+    handle = await chat_interaction.begin_replace_request(
+        owner_id=OWNER, chat_id=CHAT, message_id=MSG,
+        prompt=PROMPT, display_prompt=PROMPT, show_question=False,
+        event=_Event(), client=client,
+    )
+    assert handle is not None
+    long_answer = "Main answer starts here.\n- Finding one\n- Finding two\n" + (
+        "Extra paragraph sentence with details. " * 200
+    )
+    delivery = await handle.deliver_success(
+        user_message=PROMPT, response_text=long_answer,
+        result=_web_result(long_answer), event=_Event(), client=client,
+    )
+    assert delivery.success is True
+    final_text = client.edits[-1]["text"]
+    assert chat_interaction._utf16_units(final_text) <= chat_interaction.SINGLE_MESSAGE_LIMIT
+    assert "Main answer starts here." in final_text
+    assert "Finding one" in final_text
+    assert "https://example.com/a" in final_text
+    assert client.sent == []
+
+
+def test_inline_working_result_uses_registered_builder_and_compact_rows(_state):
+    async def build():
+        record, _error = await chat_interaction.register_request(
+            owner_id=OWNER, chat_id=CHAT, message_id=MSG,
+            mode=chat_modes.MODE_REPLACE, prompt=PROMPT,
+            display_prompt=PROMPT, show_question=False,
+            transport=chat_interaction.TRANSPORT_INLINE,
+        )
+        results = await ai_chat_mode._ai_reply_inline_builder(None, record["id"])
+        assert len(results) == 1
+        message = results[0].send_message
+        assert PROMPT.split("\n")[0] in message.message
+        rows = message.reply_markup.rows
+        assert len(rows) == 2 and len(rows[0].buttons) == 3 and len(rows[1].buttons) == 2
+        datas = [
+            button.data.decode("utf-8")
+            for row in rows for button in row.buttons
+        ]
+        assert f"action:ai_reply_sources:{record['id']}:0" in datas
+        assert f"action:ai_reply_continue:{record['id']}" in datas
+        assert f"action:ai_reply_wrong:{record['id']}" in datas
+        return record["id"]
+
+    asyncio.run(build())
+
+
+@pytest.mark.asyncio
+async def test_continue_search_and_wrong_are_validated_and_idempotent(
+    monkeypatch, _state,
+):
+    handle, _flow, client, _helper = await _completed_replace(monkeypatch, _state)
+    rid = handle.request_id
+    helper_msg = handle.helper_message_id
+    callback_event = _Event(chat_id=CHAT, message_id=helper_msg)
+
+    # Wrong chat cannot trigger a follow-up.
+    await ai_chat_mode._ai_reply_continue_action(callback_event, rid, OTHER_CHAT)
+    assert client.sent == []
+
+    await ai_chat_mode._ai_reply_continue_action(callback_event, rid, CHAT)
+    assert len(client.sent) == 1
+    assert client.sent[0]["reply_to"] == helper_msg
+    assert "Continue searching" in client.sent[0]["text"]
+    record = await chat_interaction.get_request(rid)
+    assert record["followup_kind"] == "continue"
+
+    # A repeated click cannot send a second follow-up.
+    await ai_chat_mode._ai_reply_continue_action(callback_event, rid, CHAT)
+    assert len(client.sent) == 1
+    # The other action on this resolved request is refused as well.
+    await ai_chat_mode._ai_reply_wrong_action(callback_event, rid, CHAT)
+    assert len(client.sent) == 1
+
+    # A fresh response can be marked as wrong from its own request identity.
+    handle2, _flow2, client2, _helper2 = await _completed_replace(
+        monkeypatch, _state,
+    )
+    event2 = _Event(chat_id=CHAT, message_id=handle2.helper_message_id)
+    await ai_chat_mode._ai_reply_wrong_action(
+        event2, handle2.request_id, CHAT,
+    )
+    assert len(client2.sent) == 1
+    assert client2.sent[0]["reply_to"] == handle2.helper_message_id
+    assert "wrong" in client2.sent[0]["text"].lower()

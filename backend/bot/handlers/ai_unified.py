@@ -1181,6 +1181,7 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                         result=result,
                         event=event,
                         client=client,
+                        engine=engine,
                     )
                     delivery_span.add_meta(
                         chunks=delivery_result.chunks_delivered
@@ -1206,6 +1207,9 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                 if delivery_result.success:
                     try:
                         from backend.ai import chat_interaction
+                        delivered_ids = tuple(
+                            getattr(delivery_result, "message_ids", ()) or ()
+                        )
                         await chat_interaction.send_hybrid_companion(
                             owner_id=owner_id,
                             chat_id=request_chat_id,
@@ -1214,6 +1218,9 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                             display_prompt=display_prompt,
                             show_question=show_question,
                             result=result,
+                            answer_message_id=(
+                                int(delivered_ids[0]) if delivered_ids else 0
+                            ),
                         )
                     except Exception as exc:  # noqa: BLE001
                         logger.warning(

@@ -271,6 +271,22 @@ def render_answer_chunks(
         for message in _format_chunks(user_message, rendered_text, show_question)
     ]
 
+
+def render_answer_message(
+    user_message: str, response_text: str, show_question: bool = False,
+) -> str:
+    """Render one answer as a single presentation message (no chunking).
+
+    Uses the exact normalization, RTL-aware question/answer connector layout
+    and durable provenance of the normal answer renderer. The caller owns the
+    Telegram size budget, so this function never splits or truncates.
+    """
+    processed = process_output(response_text)
+    presentation = format_presentation(
+        user_message, processed.text, show_question,
+    )
+    return apply_presentation_provenance(presentation, user_message, show_question)
+
 @dataclass(frozen=True)
 class DeliveryResult:
     success: bool

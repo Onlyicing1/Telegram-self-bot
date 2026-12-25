@@ -42,6 +42,20 @@ MAX_SOURCES = 16
 MAX_HELPER_MESSAGES = 8
 HELPER_RPC_TIMEOUT_S = 15.0
 
+#: One Telegram message may not exceed 4096 UTF-16 units; the shared delivery
+#: renderer reserves a safe margin (SAFE_LIMIT) including the provenance mark.
+SINGLE_MESSAGE_LIMIT = delivery_mod.SAFE_LIMIT
+SOURCE_BLOCK_MAX_UNITS = 1500
+QUESTION_LAYOUT_MAX_UNITS = 1800
+INLINE_QUERY_PREFIX = "ai_reply"
+TRANSPORT_INLINE = "inline"
+TRANSPORT_HELPER = "helper"
+TRANSPORTS = (TRANSPORT_INLINE, TRANSPORT_HELPER)
+FOLLOWUP_CONTINUE = "continue"
+FOLLOWUP_WRONG = "wrong"
+FOLLOWUP_KINDS = (FOLLOWUP_CONTINUE, FOLLOWUP_WRONG)
+SUMMARIZER_TIMEOUT_S = 25.0
+
 _REQUEST_ID_RE = re.compile(r"^[0-9a-f]{10}$")
 
 _lock = asyncio.Lock()
@@ -239,6 +253,12 @@ def _sanitize_record(raw: Any) -> dict[str, Any] | None:
         "response_text": _bounded_text(raw.get("response_text"), MAX_RESPONSE_CHARS),
         "companion_text": _bounded_text(raw.get("companion_text"), 4096),
         "sources": normalize_sources(raw.get("sources")),
+        "transport": (
+            str(raw.get("transport"))
+            if str(raw.get("transport")) in TRANSPORTS else TRANSPORT_HELPER
+        ),
+        "answer_message_id": _safe_int(raw.get("answer_message_id")),
+        "followup_kind": _bounded_text(str(raw.get("followup_kind") or ""), 16),
         "closed": bool(raw.get("closed", False)),
         "created_at": _bounded_text(str(raw.get("created_at") or ""), 64),
         "updated_at": _bounded_text(str(raw.get("updated_at") or ""), 64),
@@ -348,6 +368,7 @@ async def register_request(
     prompt: str,
     display_prompt: str,
     show_question: bool,
+    transport: str = TRANSPORT_HELPER,
 ) -> tuple[dict[str, Any] | None, str]:
     """Persist one request record BEFORE any original-message deletion."""
     global _loaded, _readable, _cache
@@ -356,6 +377,8 @@ async def register_request(
     normalized = chat_modes.normalize_mode(mode)
     if normalized not in chat_modes.MODES:
         return None, "Unknown interaction mode."
+    if transport not in TRANSPORTS:
+        transport = TRANSPORT_HELPER
     async with _lock:
         if not _loaded:
             await _load_locked()
@@ -381,6 +404,9 @@ async def register_request(
             "response_text": "",
             "companion_text": "",
             "sources": [],
+            "transport": transport,
+            "answer_message_id": 0,
+            "followup_kind": "",
             "closed": False,
             "created_at": now,
             "updated_at": now,
@@ -452,6 +478,12 @@ def _apply_updates(record: dict[str, Any], fields: dict[str, Any]) -> None:
         )
     if "show_question" in fields:
         record["show_question"] = bool(fields["show_question"])
+    if "answer_message_id" in fields:
+        record["answer_message_id"] = _safe_int(fields["answer_message_id"])
+    if "followup_kind" in fields:
+        record["followup_kind"] = _bounded_text(
+            str(fields["followup_kind"] or ""), 16
+        )
     record["updated_at"] = _now()
 
 
@@ -612,6 +644,8 @@ async def _send_self_fallback(
     event: Any, client: Any, chat_id: int, text: str,
 ) -> int:
     target = client if client is not None else getattr(event, "client", None)
+    if target is None:
+        target = _default_self_client()
     if target is not None and hasattr(target, "send_message"):
         try:
             sent = await _rpc(
@@ -628,6 +662,468 @@ async def _send_self_fallback(
     return 0
 
 
+def _default_self_client() -> Any:
+    try:
+        from backend.helper import inline_engine
+        return inline_engine.get_self_client()
+    except Exception:
+        return None
+
+
+async def _edit_self_message(
+    client: Any, chat_id: int, message_id: int, text: str,
+    buttons: list | None = None,
+) -> bool:
+    target = client if client is not None else _default_self_client()
+    if target is None or not chat_id or not message_id:
+        return False
+    kwargs: dict[str, Any] = {}
+    if buttons is not None:
+        built = _built_buttons(buttons) if buttons else []
+        if built:
+            kwargs["buttons"] = built
+    try:
+        await _rpc(
+            target.edit_message(chat_id, message_id, text, **kwargs),
+            label="ai_interaction.self_edit",
+        )
+        return True
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        if "not modified" in str(exc).lower():
+            return True
+        logger.warning(
+            "[AI_INTERACTION] self edit failed chat=%s msg=%s: %s",
+            chat_id, message_id, type(exc).__name__,
+        )
+        return False
+
+
+async def _delete_self_messages(
+    client: Any, chat_id: int, message_ids: list[int],
+) -> bool:
+    target = client if client is not None else _default_self_client()
+    if target is None:
+        return False
+    ids = [int(mid) for mid in message_ids if _safe_int(mid) > 0]
+    if not ids:
+        return True
+    try:
+        await _rpc(
+            target.delete_messages(chat_id, ids),
+            label="ai_interaction.self_delete",
+        )
+        return True
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[AI_INTERACTION] self delete failed: %s", type(exc).__name__
+        )
+        return False
+
+
+async def _send_inline_working(
+    self_client: Any, chat_id: int, request_id: str,
+) -> tuple[int, int] | None:
+    """Send the Working message through the existing inline-query flow."""
+    if self_client is None:
+        return None
+    from backend.helper import inline_engine
+    try:
+        success, msg_chat, msg_id, _inline_id = await _rpc(
+            inline_engine.trigger(
+                self_client, chat_id,
+                f"{INLINE_QUERY_PREFIX}:{request_id}",
+            ),
+            label="ai_interaction.inline_send",
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[AI_INTERACTION] inline working send failed: %s", type(exc).__name__
+        )
+        return None
+    if not success or _safe_int(msg_id) <= 0:
+        logger.warning("[AI_INTERACTION] inline working send returned no message")
+        return None
+    return _safe_int(msg_chat) or _safe_int(chat_id), _safe_int(msg_id)
+
+
+def _utf16_units(text: str) -> int:
+    return len((text or "").encode("utf-16-le")) // 2
+
+
+def _trim_text(text: str, max_units: int, ellipsis: str = "…") -> str:
+    value = str(text or "")
+    budget = max(1, int(max_units))
+    if _utf16_units(value) <= budget:
+        return value
+    target = max(1, budget - _utf16_units(ellipsis))
+    out: list[str] = []
+    used = 0
+    for char in value:
+        width = _utf16_units(char)
+        if used + width > target:
+            break
+        out.append(char)
+        used += width
+    trimmed = "".join(out)
+    if " " in trimmed or "\n" in trimmed:
+        cut = max(trimmed.rfind("\n"), trimmed.rfind(" "))
+        if cut > len(trimmed) // 2:
+            trimmed = trimmed[:cut]
+    return trimmed.rstrip() + ellipsis
+
+
+def _question_layout_units(prompt: str) -> int:
+    try:
+        rendered = delivery_mod.render_answer_message(prompt, "x", True)
+        return _utf16_units(rendered)
+    except Exception:
+        return _utf16_units(prompt)
+
+
+def _fitted_question(
+    prompt: Any, show_question: bool,
+    max_units: int = QUESTION_LAYOUT_MAX_UNITS,
+) -> str:
+    """Preserve the full question when it fits; trim only an oversized question."""
+    text = str(prompt or "")
+    if not show_question or not text:
+        return text
+    budget = max(80, int(max_units))
+    if _question_layout_units(text) <= budget:
+        return text
+    current = _utf16_units(text)
+    while current > 20:
+        candidate = _trim_text(text, current)
+        if _question_layout_units(candidate) <= budget:
+            return candidate
+        current = int(current * 0.75)
+    return _trim_text(text, 40)
+
+
+def _source_block(sources: Any, max_units: int) -> str:
+    items = normalize_sources(sources)
+    if not items:
+        return ""
+    limit = max(0, int(max_units))
+    lines: list[str] = []
+    omitted = 0
+    total = len(items)
+    for index, source in enumerate(items, 1):
+        title = " ".join(str(source.get("title") or "").split())[:70]
+        url = str(source.get("url") or "")
+        line = f"{index}. {title} — {url}" if title else f"{index}. {url}"
+        candidate = "Sources\n" + "\n".join(lines + [line])
+        if _utf16_units(candidate) > limit:
+            omitted = total - (index - 1)
+            break
+        lines.append(line)
+    else:
+        omitted = 0
+    if not lines:
+        return ""
+    if omitted > 0:
+        note = f"+{omitted} more in Sources"
+        candidate = "Sources\n" + "\n".join(lines + [note])
+        if _utf16_units(candidate) <= limit:
+            lines.append(note)
+    return "Sources\n" + "\n".join(lines)
+
+
+def _summary_units(text: str) -> list[str]:
+    units: list[str] = []
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if len(line) <= 240:
+            units.append(line)
+            continue
+        parts = [
+            part.strip()
+            for part in re.split(r"(?<=[.!?؟۔])\s+", line)
+            if part.strip()
+        ]
+        units.extend(parts or [line])
+    return units
+
+
+def _extractive_summary(text: str, max_chars: int) -> str:
+    """Deterministic summary that keeps the main answer and key findings.
+
+    Whole lines/sentences are selected (never a blind character slice). The
+    first units carry the main answer, bullet/list lines are prioritized as
+    findings, and original order is preserved.
+    """
+    units = _summary_units(text)
+    if not units:
+        return ""
+    budget = max(40, int(max_chars))
+    bullet_markers = ("- ", "• ", "* ", "1.", "2.", "3.", "4.", "5.",
+                      "6.", "7.", "8.", "9.", "#")
+    ranked: list[tuple[int, int, str]] = []
+    for index, unit in enumerate(units):
+        if index < 2:
+            priority = 0
+        elif unit.startswith(bullet_markers):
+            priority = 1
+        else:
+            priority = 2
+        ranked.append((priority, index, unit))
+    chosen: list[tuple[int, str]] = []
+    used = 0
+    for _priority, index, unit in sorted(ranked, key=lambda item: (item[0], item[1])):
+        separator = 1 if chosen else 0
+        if used + len(unit) + separator <= budget:
+            chosen.append((index, unit))
+            used += len(unit) + separator
+        elif not chosen:
+            chosen.append((index, _trim_text(unit, budget)))
+            used = budget
+            break
+        if used >= budget:
+            break
+    chosen.sort(key=lambda item: item[0])
+    result = "\n".join(unit for _index, unit in chosen).strip()
+    if len(chosen) < len(units) and _utf16_units(result) + 2 <= budget:
+        result += "\n…"
+    return result
+
+
+def _make_provider_summarizer(engine: Any):
+    if engine is None:
+        return None
+    manager = getattr(engine, "provider_manager", None)
+    if manager is None:
+        return None
+
+    async def _summarize(text: str, target_chars: int, sources: Any) -> str:
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You compress one AI answer so it fits one Telegram "
+                    "message. Preserve the main answer and important "
+                    "findings. Do not invent facts or add a separate source "
+                    "list. Return only the compressed text."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"Rewrite the answer below in at most "
+                    f"{max(80, int(target_chars))} characters.\n\n{text}"
+                ),
+            },
+        ]
+        try:
+            response = await asyncio.wait_for(
+                manager.chat(messages), timeout=SUMMARIZER_TIMEOUT_S,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[AI_INTERACTION] summary provider failed: %s",
+                type(exc).__name__,
+            )
+            return ""
+        if getattr(response, "success", False):
+            return str(getattr(response, "text", "") or "").strip()
+        return ""
+
+    return _summarize
+
+
+async def build_single_message_text(
+    *,
+    user_message: str,
+    answer_text: str,
+    sources: Any = (),
+    show_question: bool = False,
+    limit: int = SINGLE_MESSAGE_LIMIT,
+    summarizer: Any = None,
+) -> str:
+    """Render answer + sources into ONE message within the Telegram limit.
+
+    Preserves the exact presentation/connector layout. When the complete text
+    does not fit, it is summarized (provider first, deterministic extractive
+    fallback second) so the main answer, important findings and source
+    references stay in the same message.
+    """
+    limit = max(600, int(limit or SINGLE_MESSAGE_LIMIT))
+    answer = str(answer_text or "").strip() or "Response delivered."
+    question = _fitted_question(
+        user_message, show_question,
+        max_units=max(400, min(QUESTION_LAYOUT_MAX_UNITS, limit // 2)),
+    )
+
+    def render(raw: str) -> str:
+        return delivery_mod.render_answer_message(question, raw, show_question)
+
+    try:
+        overhead = max(0, _utf16_units(render("x")) - 1)
+    except Exception:
+        overhead = 0
+    available = max(80, limit - overhead - 80)
+    source_block = _source_block(
+        sources, min(SOURCE_BLOCK_MAX_UNITS, max(0, available // 3)),
+    )
+    full_raw = answer + (f"\n\n{source_block}" if source_block else "")
+    try:
+        rendered = render(full_raw)
+    except Exception:
+        rendered = ""
+    if rendered and _utf16_units(rendered) <= limit:
+        return rendered
+
+    answer_budget = max(80, available - _utf16_units(source_block) - 20)
+    if summarizer is not None:
+        for factor in (1.0, 0.75, 0.55):
+            target = max(80, int(answer_budget * factor))
+            try:
+                summary = await summarizer(answer, target, list(normalize_sources(sources)))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                summary = ""
+            summary = _extractive_summary(str(summary or ""), target) if summary else ""
+            if not summary:
+                continue
+            candidate = summary + (f"\n\n{source_block}" if source_block else "")
+            try:
+                rendered = render(candidate)
+            except Exception:
+                rendered = ""
+            if rendered and _utf16_units(rendered) <= limit:
+                return rendered
+
+    budget = answer_budget
+    while budget >= 60:
+        summary = _extractive_summary(answer, budget)
+        candidate = summary + (f"\n\n{source_block}" if source_block else "")
+        try:
+            rendered = render(candidate)
+        except Exception:
+            rendered = ""
+        if rendered and _utf16_units(rendered) <= limit:
+            return rendered
+        budget = int(budget * 0.75)
+
+    for question_factor in (0.6, 0.35, 0.2):
+        question = _fitted_question(
+            user_message, show_question,
+            max_units=max(80, int(QUESTION_LAYOUT_MAX_UNITS * question_factor)),
+        )
+        compact_sources = _source_block(
+            sources, min(SOURCE_BLOCK_MAX_UNITS, max(0, limit // 5)),
+        )
+        for candidate_budget in (max(80, available // 2), 160, 80, 40):
+            summary = _extractive_summary(answer, candidate_budget)
+            candidate = summary + (
+                f"\n\n{compact_sources}" if compact_sources else ""
+            )
+            try:
+                rendered = render(candidate)
+            except Exception:
+                rendered = ""
+            if rendered and _utf16_units(rendered) <= limit:
+                return rendered
+
+    question = _fitted_question(user_message, show_question, max_units=120)
+    fallback = _trim_text(" ".join(answer.split()), max(80, limit // 2))
+    try:
+        final = render(fallback)
+        if _utf16_units(final) <= limit:
+            return final
+    except Exception:
+        pass
+    return fallback[:_utf16_units(fallback)]
+
+
+async def _edit_reply_message(
+    record: dict[str, Any], chat_id: int, message_id: int, text: str,
+    rows: list | None = None, event: Any = None,
+) -> bool:
+    """Edit the response message in place with the right principal."""
+    if event is not None and hasattr(event, "edit"):
+        built = _built_buttons(rows or [])
+        try:
+            if built:
+                await event.edit(text, buttons=built)
+            else:
+                await event.edit(text)
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if "not modified" in str(exc).lower():
+                return True
+            logger.warning(
+                "[AI_INTERACTION] callback edit failed: %s", type(exc).__name__,
+            )
+    transport = record.get("transport") or TRANSPORT_HELPER
+    if transport == TRANSPORT_INLINE:
+        return await _edit_self_message(
+            _default_self_client(), chat_id, message_id, text,
+        )
+    return await _edit_helper_message(chat_id, message_id, text, rows)
+
+
+async def _delete_reply_messages(
+    record: dict[str, Any], chat_id: int, ids: list[int],
+) -> bool:
+    transport = record.get("transport") or TRANSPORT_HELPER
+    if transport == TRANSPORT_INLINE:
+        return await _delete_self_messages(_default_self_client(), chat_id, ids)
+    return await _delete_helper_messages(chat_id, ids)
+
+
+def followup_text(kind: str) -> str:
+    if kind == FOLLOWUP_CONTINUE:
+        return "Continue searching and expand on that answer."
+    if kind == FOLLOWUP_WRONG:
+        return "That answer is wrong. Verify the facts and give a corrected answer."
+    return ""
+
+
+async def request_followup(
+    request_id: str, chat_id: int, kind: str,
+) -> tuple[bool, str, int, int]:
+    """Validate and claim one follow-up action for a completed response."""
+    if kind not in FOLLOWUP_KINDS:
+        return False, "Unknown action.", 0, 0
+    record = await get_request(request_id)
+    if record is None or record.get("closed"):
+        return False, "This response is no longer available.", 0, 0
+    if not _record_allowed(record, chat_id):
+        return False, "This action does not belong to this chat.", 0, 0
+    if record.get("status") != "completed":
+        return False, "This response is not ready.", 0, 0
+    if record.get("followup_kind"):
+        return False, "This action was already requested.", 0, 0
+    if not await update_request(request_id, followup_kind=kind):
+        return False, "The follow-up could not be recorded.", 0, 0
+    target_chat = _safe_int(record.get("chat_id")) or _safe_int(chat_id)
+    target_message = (
+        _safe_int(record.get("answer_message_id"))
+        or _safe_int(record.get("message_id"))
+    )
+    if not target_message:
+        await update_request(request_id, followup_kind="")
+        return False, "No message is available for the follow-up.", 0, 0
+    return True, "", target_chat, target_message
+
+
+async def clear_followup(request_id: str) -> None:
+    await update_request(request_id, followup_kind="")
+
+
 # ── Prompt / view text ──────────────────────────────────────────────────────
 
 
@@ -636,14 +1132,55 @@ def _prompt_excerpt(text: Any, limit: int = 1200) -> str:
     return clean[:limit]
 
 
-def placeholder_text(prompt: str, status: str = "Working...") -> str:
+def placeholder_body(
+    prompt: str, status: str = "Working...", show_question: bool = False,
+) -> str:
+    status_line = f"{sym.OP_REFRESH} {status}"
+    if show_question:
+        question = _fitted_question(
+            prompt, True,
+            max_units=max(400, min(QUESTION_LAYOUT_MAX_UNITS, SINGLE_MESSAGE_LIMIT // 2)),
+        )
+        try:
+            return delivery_mod.format_status(question, status_line, True)
+        except Exception:
+            pass
     excerpt = _prompt_excerpt(prompt)
-    body = (
-        f"**AI · Helper Panel**\n\n"
-        f"**Request**\n{excerpt}\n\n"
-        f"{sym.OP_REFRESH} {status}"
+    return f"{excerpt}\n\n{status_line}" if excerpt else status_line
+
+
+def placeholder_text(
+    prompt: str, status: str = "Working...", show_question: bool = False,
+) -> str:
+    return _styled_body(placeholder_body(prompt, status, show_question))[0]
+
+
+async def build_working_inline_result(request_id: str) -> Any | None:
+    """Build the inline-query result for one Replace Working message."""
+    record = await get_request(request_id)
+    if record is None or record.get("closed"):
+        return None
+    if (record.get("transport") or TRANSPORT_HELPER) != TRANSPORT_INLINE:
+        return None
+    from telethon.tl import types
+    from backend.helper import inline_engine
+    from backend.helper.panel_render import render_edit
+
+    prompt = str(record.get("display_prompt") or record.get("prompt") or "")
+    body = placeholder_body(prompt, "Working...", bool(record.get("show_question")))
+    rows = reply_answer_rows(record)
+    text, built = render_edit("", body, rows)
+    keyboard_rows = inline_engine.make_button_rows(built) if built else []
+    message = types.InputBotInlineMessageText(
+        message=text,
+        reply_markup=(
+            types.ReplyInlineMarkup(rows=keyboard_rows)
+            if keyboard_rows else None
+        ),
     )
-    return _styled_body(body)[0]
+    return types.InputBotInlineResult(
+        id="0", type="article", title="AI response", send_message=message,
+    )
 
 
 def companion_text(prompt: str, mode_text: str = "") -> str:
@@ -689,22 +1226,23 @@ def reply_answer_rows(record: dict[str, Any]) -> list:
 
     rid = str(record.get("id") or "")
     builder = InlinePanelBuilder()
-    sources = record.get("sources") or []
-    for source in sources[:3]:
-        builder.add_url(_source_label(source), str(source["url"]))
-    if len(sources) > 3:
-        builder.add_row(
-            sym.label(sym.ICON_WEB, f"All sources ({len(sources)})"),
-            f"action:ai_reply_sources:{rid}:0",
-        )
-    effective = chat_modes.resolve_cached(record.get("chat_id"))
-    builder.add_row(
-        f"{sym.OP_CHAT} Chat mode: {chat_modes.mode_label(effective['mode'])}",
-        f"action:ai_reply_view:{rid}:modes",
+    builder.add_buttons(
+        (sym.label(sym.ICON_WEB, "Sources"), f"action:ai_reply_sources:{rid}:0"),
+        (
+            sym.label(sym.OP_SEARCH, "Continue Search"),
+            f"action:ai_reply_continue:{rid}",
+        ),
+        (
+            sym.label(sym.OP_EDIT, "Answer Is Wrong"),
+            f"action:ai_reply_wrong:{rid}",
+        ),
     )
-    builder.add_row(
-        sym.label(sym.OP_CLOSE, "Dismiss"),
-        f"action:ai_reply_close:{rid}",
+    builder.add_buttons(
+        (
+            sym.label(sym.OP_CHAT, "Chat mode"),
+            f"action:ai_reply_view:{rid}:modes",
+        ),
+        (sym.label(sym.OP_CLOSE, "Dismiss"), f"action:ai_reply_close:{rid}"),
     )
     return builder.build()
 
@@ -822,13 +1360,24 @@ async def _detach_helper_session(chat_id: int, message_id: int) -> None:
 class ReplaceRequestHandle:
     """One Replace-mode request bound to exact chat/message coordinates."""
 
-    def __init__(self, record: dict[str, Any]) -> None:
+    def __init__(
+        self, record: dict[str, Any], self_client: Any = None,
+    ) -> None:
         self.record = record
+        self.self_client = self_client
         self.request_id = str(record["id"])
         self.owner_id = _safe_int(record.get("owner_id"))
         self.chat_id = _safe_int(record.get("chat_id"))
         self.message_id = _safe_int(record.get("message_id"))
         self.prompt = str(record.get("prompt") or "")
+        self.display_prompt = str(
+            record.get("display_prompt") or record.get("prompt") or ""
+        )
+        self.transport = (
+            str(record.get("transport"))
+            if str(record.get("transport")) in TRANSPORTS
+            else TRANSPORT_HELPER
+        )
         self.helper_chat_id = _safe_int(record.get("helper_chat_id")) or self.chat_id
         self.helper_message_id = 0
         self.helper_message_ids: list[int] = []
@@ -837,7 +1386,17 @@ class ReplaceRequestHandle:
     async def status(self, status: str) -> None:
         if not self.helper_message_id:
             return
-        text = placeholder_text(self.prompt, status or "Working...")
+        text = placeholder_text(
+            self.display_prompt or self.prompt,
+            status or "Working...",
+            bool(self.record.get("show_question")),
+        )
+        if self.transport == TRANSPORT_INLINE:
+            await _edit_self_message(
+                self.self_client, self.helper_chat_id,
+                self.helper_message_id, text,
+            )
+            return
         await _edit_helper_message(
             self.helper_chat_id, self.helper_message_id, text, None,
         )
@@ -852,99 +1411,71 @@ class ReplaceRequestHandle:
         client: Any,
         fallback_text: str | None = None,
     ) -> delivery_mod.DeliveryResult:
-        if not chunks:
-            chunks = [fallback_text or "Response delivered."]
+        """Edit the SAME Working message in place into the complete response."""
+        text = chunks[0] if chunks else (fallback_text or "Response delivered.")
         record_for_buttons = await get_request(self.request_id) or dict(self.record)
         record_for_buttons["sources"] = sources
-        record_for_buttons["rendered_chunks"] = chunks
+        record_for_buttons["rendered_chunks"] = [text]
         record_for_buttons["mode"] = chat_modes.MODE_REPLACE
         await update_request(
             self.request_id,
             status="delivering",
             sources=sources,
-            rendered_chunks=chunks,
-            response_text="\n\n".join(chunks),
+            rendered_chunks=[text],
+            response_text=text,
+            answer_message_id=self.helper_message_id,
         )
         rows = reply_answer_rows(record_for_buttons)
         await _attach_helper_session(
             self.helper_chat_id, self.helper_message_id, self.request_id, self.owner_id,
         )
-        delivered = 0
-        ids: list[int] = []
-        first_text = chunks[0]
-        edited = await _edit_helper_message(
-            self.helper_chat_id, self.helper_message_id, first_text, rows,
-        )
-        if edited:
-            delivered = 1
-            ids.append(self.helper_message_id)
+        active_client = self.self_client or client or _default_self_client()
+        if self.transport == TRANSPORT_INLINE:
+            edited = await _edit_self_message(
+                active_client, self.helper_chat_id,
+                self.helper_message_id, text,
+            )
         else:
-            old_chat, old_id = self.helper_chat_id, self.helper_message_id
-            sent = await _send_helper_message(self.chat_id, first_text, rows)
-            if sent is not None:
-                msg_id = _safe_int(getattr(sent, "id", 0))
-                msg_chat = _safe_int(getattr(sent, "chat_id", 0)) or self.chat_id
-                if msg_id > 0:
-                    self.helper_chat_id = msg_chat
-                    self.helper_message_id = msg_id
-                    self.helper_message_ids = [msg_id]
-                    await _attach_helper_session(
-                        msg_chat, msg_id, self.request_id, self.owner_id,
-                    )
-                    delivered = 1
-                    ids.append(msg_id)
-                    # The replacement Helper message is delivered; remove the
-                    # stale placeholder only after that succeeded.
-                    if old_id and old_id != msg_id:
-                        await _delete_helper_messages(old_chat, [old_id])
-                        await _detach_helper_session(old_chat, old_id)
-            if delivered == 0:
-                # Last resort: the owner's account sends the answer so it is
-                # never lost. The prompt remains in the registry and (if it
-                # still exists) the Helper placeholder.
-                fallback_id = await _send_self_fallback(
-                    event, client, self.chat_id, first_text,
-                )
-                if fallback_id > 0:
-                    ids.append(fallback_id)
-                    delivered = 1
-                await update_request(
-                    self.request_id,
-                    status="failed",
-                    helper_message_ids=self.helper_message_ids,
-                    original_deleted=self.original_deleted,
-                )
-                return delivery_mod.DeliveryResult(
-                    bool(delivered), delivered, len(chunks),
-                    "" if delivered else "helper delivery failed",
-                    message_ids=tuple(ids),
-                )
-        for chunk in chunks[1:]:
-            sent = await _send_helper_message(self.chat_id, chunk, None)
-            if sent is not None:
-                msg_id = _safe_int(getattr(sent, "id", 0))
-                msg_chat = _safe_int(getattr(sent, "chat_id", 0)) or self.chat_id
-                if msg_id > 0:
-                    ids.append(msg_id)
-                    self.helper_message_ids.append(msg_id)
-                    delivered += 1
-                    continue
-            fallback_id = await _send_self_fallback(event, client, self.chat_id, chunk)
-            if fallback_id > 0:
-                ids.append(fallback_id)
-                delivered += 1
+            edited = await _edit_helper_message(
+                self.helper_chat_id, self.helper_message_id, text, rows,
+            )
+        if edited:
+            await update_request(
+                self.request_id,
+                status=final_status,
+                helper_chat_id=self.helper_chat_id,
+                helper_message_ids=[self.helper_message_id],
+                answer_message_id=self.helper_message_id,
+                original_deleted=self.original_deleted,
+                closed=False,
+            )
+            return delivery_mod.DeliveryResult(
+                True, 1, 1, message_ids=(self.helper_message_id,),
+            )
+        # Last-resort safety: never lose the answer when in-place editing
+        # fails. The prompt stays in the registry; this is failure-only.
+        fallback_id = await _send_self_fallback(
+            event, active_client, self.chat_id, text,
+        )
+        if fallback_id > 0:
+            await update_request(
+                self.request_id,
+                status="failed",
+                helper_message_ids=self.helper_message_ids,
+                answer_message_id=fallback_id,
+                original_deleted=self.original_deleted,
+            )
+            return delivery_mod.DeliveryResult(
+                True, 1, 1, message_ids=(fallback_id,),
+            )
         await update_request(
             self.request_id,
-            status=final_status,
-            helper_chat_id=self.helper_chat_id,
-            helper_message_ids=ids or self.helper_message_ids,
+            status="failed",
+            helper_message_ids=self.helper_message_ids,
             original_deleted=self.original_deleted,
-            closed=False,
         )
         return delivery_mod.DeliveryResult(
-            delivered == len(chunks), delivered, len(chunks),
-            "" if delivered == len(chunks) else "some chunks failed",
-            message_ids=tuple(ids),
+            False, 0, 1, "in-place edit failed", message_ids=(),
         )
 
     async def deliver_success(
@@ -955,20 +1486,27 @@ class ReplaceRequestHandle:
         result: Any = None,
         event: Any = None,
         client: Any = None,
+        engine: Any = None,
     ) -> delivery_mod.DeliveryResult:
         sources = extract_sources(result)
+        prompt = self.display_prompt or self.prompt
         try:
-            chunks = delivery_mod.render_answer_chunks(
-                user_message, response_text, bool(self.record.get("show_question")),
+            final_text = await build_single_message_text(
+                user_message=prompt,
+                answer_text=str(response_text),
+                sources=sources,
+                show_question=bool(self.record.get("show_question")),
+                limit=SINGLE_MESSAGE_LIMIT,
+                summarizer=_make_provider_summarizer(engine),
             )
         except Exception as exc:  # noqa: BLE001 — response must still reach owner
             logger.warning(
                 "[AI_INTERACTION] answer render fallback: %s", type(exc).__name__
             )
-            chunks = [str(response_text)]
+            final_text = str(response_text)
         return await self._deliver_texts(
-            chunks, sources, final_status="completed", event=event, client=client,
-            fallback_text=str(response_text),
+            [final_text], sources, final_status="completed",
+            event=event, client=client, fallback_text=final_text,
         )
 
     async def deliver_failure(
@@ -980,9 +1518,22 @@ class ReplaceRequestHandle:
         client: Any = None,
     ) -> delivery_mod.DeliveryResult:
         sources = extract_sources(result)
+        prompt = self.display_prompt or self.prompt
+        show_question = bool(self.record.get("show_question"))
+        question = _fitted_question(
+            prompt, show_question,
+            max_units=max(400, min(QUESTION_LAYOUT_MAX_UNITS, SINGLE_MESSAGE_LIMIT // 2)),
+        )
+        notice = str(notice_text or "")
+        try:
+            text = delivery_mod.format_failure(question, notice, show_question)
+        except Exception:
+            text = notice
+        if _utf16_units(text) > SINGLE_MESSAGE_LIMIT:
+            text = _trim_text(text, SINGLE_MESSAGE_LIMIT)
         return await self._deliver_texts(
-            [str(notice_text)], sources, final_status="failed",
-            event=event, client=client, fallback_text=str(notice_text),
+            [text], sources, final_status="failed",
+            event=event, client=client, fallback_text=text,
         )
 
     async def dismiss(self) -> bool:
@@ -994,7 +1545,7 @@ class ReplaceRequestHandle:
         ids = list(record.get("helper_message_ids") or [])
         if not ids:
             ids = [self.helper_message_id] if self.helper_message_id else []
-        deleted = await _delete_helper_messages(self.helper_chat_id, ids)
+        deleted = await _delete_reply_messages(record, self.helper_chat_id, ids)
         if not deleted:
             return False
         for msg_id in ids:
@@ -1006,8 +1557,9 @@ class ReplaceRequestHandle:
         ids = list(self.helper_message_ids) or (
             [self.helper_message_id] if self.helper_message_id else []
         )
+        record = await get_request(self.request_id) or dict(self.record)
         if ids:
-            await _delete_helper_messages(self.helper_chat_id, ids)
+            await _delete_reply_messages(record, self.helper_chat_id, ids)
             for msg_id in ids:
                 await _detach_helper_session(self.helper_chat_id, msg_id)
         await update_request(
@@ -1040,33 +1592,39 @@ async def begin_replace_request(
         prompt=prompt,
         display_prompt=display_prompt,
         show_question=show_question,
+        transport=TRANSPORT_INLINE,
     )
     if record is None:
         logger.warning("[AI_INTERACTION] replace fallback: %s", error)
         return None
-    handle = ReplaceRequestHandle(record)
-    sent = await _send_helper_message(
-        handle.chat_id, placeholder_text(prompt, "Working..."), None,
+    active_client = (
+        client if client is not None else getattr(event, "client", None)
+    ) or _default_self_client()
+    handle = ReplaceRequestHandle(record, self_client=active_client)
+    sent = await _send_inline_working(
+        active_client, handle.chat_id, handle.request_id,
     )
     if sent is None:
         await update_request(record["id"], status="failed")
         return None
-    handle.helper_chat_id = _safe_int(getattr(sent, "chat_id", 0)) or handle.chat_id
-    handle.helper_message_id = _safe_int(getattr(sent, "id", 0))
+    handle.helper_chat_id, handle.helper_message_id = sent
     handle.helper_message_ids = [handle.helper_message_id]
     persisted = await update_request(
         record["id"],
         status="helper_sent",
         helper_chat_id=handle.helper_chat_id,
         helper_message_ids=handle.helper_message_ids,
+        answer_message_id=handle.helper_message_id,
     )
     if not persisted:
         # Never delete the original when the helper handoff is not recorded.
-        await _delete_helper_messages(handle.helper_chat_id, handle.helper_message_ids)
+        await _delete_self_messages(
+            active_client, handle.helper_chat_id, handle.helper_message_ids,
+        )
         await update_request(record["id"], status="failed")
         return None
     handle.original_deleted = await _delete_original(
-        client, event, handle.chat_id, handle.message_id,
+        active_client, event, handle.chat_id, handle.message_id,
     )
     await update_request(
         record["id"],
@@ -1074,6 +1632,7 @@ async def begin_replace_request(
         original_deleted=handle.original_deleted,
         helper_chat_id=handle.helper_chat_id,
         helper_message_ids=handle.helper_message_ids,
+        answer_message_id=handle.helper_message_id,
     )
     return handle
 
@@ -1087,6 +1646,7 @@ async def send_hybrid_companion(
     display_prompt: str,
     show_question: bool,
     result: Any = None,
+    answer_message_id: int = 0,
 ) -> dict[str, Any] | None:
     """Send the Helper companion controls after a normal Hybrid answer.
 
@@ -1134,6 +1694,7 @@ async def send_hybrid_companion(
         status="completed",
         helper_chat_id=msg_chat,
         helper_message_ids=[msg_id],
+        answer_message_id=_safe_int(answer_message_id) or _safe_int(message_id),
     )
     return {
         "request_id": record["id"],
@@ -1144,6 +1705,7 @@ async def send_hybrid_companion(
 
 async def edit_reply_view(
     request_id: str, chat_id: int, message_id: int, view: str, page: int = 0,
+    event: Any = None,
 ) -> bool:
     """Render one validated Helper reply view in place (idempotent)."""
     record = await get_request(request_id)
@@ -1159,11 +1721,14 @@ async def edit_reply_view(
     else:
         text = reply_answer_text(record)
         rows = reply_answer_rows(record)
-    return await _edit_helper_message(chat_id, message_id, text, rows)
+    return await _edit_reply_message(
+        record, chat_id, message_id, text, rows, event=event,
+    )
 
 
 async def set_reply_mode(
     request_id: str, chat_id: int, message_id: int, mode: str,
+    event: Any = None,
 ) -> tuple[bool, str, str, list]:
     """Set the current chat's override from a helper panel callback."""
     record = await get_request(request_id)
@@ -1181,7 +1746,9 @@ async def set_reply_mode(
         else f"{sym.STATE_FAILED} {detail}"
     )
     text, rows = reply_mode_view(record, notice=notice)
-    await _edit_helper_message(chat_id, message_id, text, rows)
+    await _edit_reply_message(
+        record, chat_id, message_id, text, rows, event=event,
+    )
     return ok, detail, text, rows
 
 
@@ -1199,14 +1766,11 @@ async def close_reply_request(
     ids = list(record.get("helper_message_ids") or [])
     if not ids and message_id:
         ids = [message_id]
-    deleted = await _delete_helper_messages(
-        _safe_int(record.get("helper_chat_id")) or chat_id, ids,
-    )
+    target_chat = _safe_int(record.get("helper_chat_id")) or chat_id
+    deleted = await _delete_reply_messages(record, target_chat, ids)
     if not deleted:
         return False, "Could not dismiss the Helper message."
     for msg_id in ids:
-        await _detach_helper_session(
-            _safe_int(record.get("helper_chat_id")) or chat_id, msg_id,
-        )
+        await _detach_helper_session(target_chat, msg_id)
     await update_request(request_id, closed=True, status="closed")
     return True, "Dismissed."

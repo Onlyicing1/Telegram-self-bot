@@ -73,7 +73,7 @@ def _callback_message_id(event: Any) -> int:
 def _mode_description() -> str:
     return "\n".join([
         f"{sym.OP_EDIT} **Edit / Standard** — keep the current reply behavior.",
-        f"{sym.OP_CHAT} **Replace / Helper Panel** — register the request, remove the original message, answer through the Helper Bot.",
+        f"{sym.OP_CHAT} **Replace / Helper Panel** — register the request, send one Working inline message, remove the original message, and edit that same message into the final answer.",
         f"{sym.PANEL_HEADING} **Hybrid / Companion Panel** — keep the original message and normal answer; the Helper Bot adds source and control buttons.",
     ])
 
@@ -309,7 +309,7 @@ async def _ai_reply_view_action(event, extra: str, chat_id: int):
     if not msg_id:
         return None
     await chat_interaction.edit_reply_view(
-        request_id, int(chat_id or 0), msg_id, view,
+        request_id, int(chat_id or 0), msg_id, view, event=event,
     )
     return None
 
@@ -327,6 +327,7 @@ async def _ai_reply_sources_action(event, extra: str, chat_id: int):
         return None
     await chat_interaction.edit_reply_view(
         request_id, int(chat_id or 0), msg_id, "sources", max(0, page),
+        event=event,
     )
     return None
 
@@ -339,7 +340,7 @@ async def _ai_reply_set_mode_action(event, extra: str, chat_id: int):
     if not msg_id:
         return None
     await chat_interaction.set_reply_mode(
-        request_id, int(chat_id or 0), msg_id, mode,
+        request_id, int(chat_id or 0), msg_id, mode, event=event,
     )
     return None
 
@@ -355,6 +356,56 @@ async def _ai_reply_close_action(event, extra: str, chat_id: int):
     return None
 
 
+async def _ai_reply_followup(
+    event, extra: str, chat_id: int, kind: str,
+) -> None:
+    request_id = _parse_request_extra(extra)[0]
+    if not request_id:
+        return None
+    ok, _detail, target_chat, target_message = await chat_interaction.request_followup(
+        request_id, int(chat_id or 0), kind,
+    )
+    if not ok:
+        return None
+    from backend.helper import inline_engine
+    client = inline_engine.get_self_client()
+    if client is None:
+        await chat_interaction.clear_followup(request_id)
+        return None
+    try:
+        await client.send_message(
+            target_chat,
+            chat_interaction.followup_text(kind),
+            reply_to=target_message,
+        )
+    except Exception as exc:  # noqa: BLE001 — honest failure, no duplicate claim
+        logger.warning(
+            "[AI_INTERACTION] follow-up send failed: %s", type(exc).__name__,
+        )
+        await chat_interaction.clear_followup(request_id)
+    return None
+
+
+async def _ai_reply_continue_action(event, extra: str, chat_id: int):
+    return await _ai_reply_followup(
+        event, extra, chat_id, chat_interaction.FOLLOWUP_CONTINUE,
+    )
+
+
+async def _ai_reply_wrong_action(event, extra: str, chat_id: int):
+    return await _ai_reply_followup(
+        event, extra, chat_id, chat_interaction.FOLLOWUP_WRONG,
+    )
+
+
+async def _ai_reply_inline_builder(event, extra: str) -> list:
+    request_id = (extra or "").strip()
+    if not request_id:
+        return []
+    result = await chat_interaction.build_working_inline_result(request_id)
+    return [result] if result is not None else []
+
+
 def register(client, owner_id: int) -> None:
     try:
         register_panel(
@@ -367,11 +418,14 @@ def register(client, owner_id: int) -> None:
             parent="ai_chat_modes", title="Chat interaction mode",
         )
         register_inline_builder("ai_chat_mode", _ai_chat_mode_inline_builder)
+        register_inline_builder("ai_reply", _ai_reply_inline_builder)
         register_action("ai_chat_modes_current", _ai_chat_modes_current_action)
         register_action("ai_chat_set_default", _ai_chat_set_default_action)
         register_action("ai_chat_set_mode", _ai_chat_set_mode_action)
         register_action("ai_reply_view", _ai_reply_view_action)
         register_action("ai_reply_sources", _ai_reply_sources_action)
+        register_action("ai_reply_continue", _ai_reply_continue_action)
+        register_action("ai_reply_wrong", _ai_reply_wrong_action)
         register_action("ai_reply_set_mode", _ai_reply_set_mode_action)
         register_action("ai_reply_close", _ai_reply_close_action)
         logger.info("AI chat interaction mode panels registered OK")
