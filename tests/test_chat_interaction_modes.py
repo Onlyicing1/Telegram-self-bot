@@ -3204,9 +3204,9 @@ async def test_replace_followups_remove_model_sources_and_keep_records(
     payload = _payload_from_final_panel(helper, prefix)
     answer = (
         f"{action} answer cites https://inline.example/{action}.\n\n"
-        "منابع:\n"
-        "- منبع مدل — https://model.example/followup\n\n"
-        "+1 more in Sources"
+        "منبع: [منبع مدل](https://model.example/followup)، "
+        "[منبع دوم](https://model.example/second "
+        "[منبع سوم](https://model.example/third"
     )
     engine = _FollowupEngine([
         _web_result(
@@ -3236,8 +3236,10 @@ async def test_replace_followups_remove_model_sources_and_keep_records(
     assert f"https://inline.example/{action}" in text
     assert "Sources" not in text
     assert "منابع" not in text
+    assert "منبع:" not in text
     assert "more in Sources" not in text
     assert "model.example" not in text
+    assert "منبع مدل" not in text
     assert "https://followup.example/new" not in text
     assert "Follow Up Source" not in text
     assert "https://example.com/a" not in text
@@ -3251,3 +3253,119 @@ async def test_replace_followups_remove_model_sources_and_keep_records(
     assert "https://followup.example/new" in urls
     assert "https://example.com/a" in urls
     assert "https://fetched.example/final" in urls
+
+
+@pytest.mark.asyncio
+async def test_strip_source_sections_removes_inline_malformed_source_paragraphs():
+    from backend.ai.tools.delivery import strip_source_sections
+
+    body = "پاسخ اصلی با استناد به https://inline.example/ref و منبع [1]."
+    variants = [
+        body
+        + "\n\nمنبع: [خبرگزاری نمونه](https://model.example/one)، "
+        "[وب‌سایت دوم](https://model.example/two "
+        "[گزارش سوم](https://model.example/three",
+        body
+        + "\n\nمنابع: [خبرگزاری اول](https://model.example/a) "
+        "[خبرگزاری دوم](https://model.example/b",
+        body
+        + "\n\n**منابع برای جزئیات بیشتر:** "
+        "[خبرگزاری](https://model.example/a)",
+        body
+        + "\n\nSources: [First](https://model.example/a), "
+        "[Second](https://model.example/b",
+        body + "\n\nSources.\n- First — https://model.example/a",
+        body + "\n\nمنابع.\n- خبرگزاری — https://model.example/a",
+    ]
+    for answer in variants:
+        assert strip_source_sections(answer) == body
+
+    inline_pointer = (
+        body + "\n\nبرای جزئیات بیشتر به منبع [1] مراجعه کنید."
+    )
+    assert strip_source_sections(inline_pointer) == inline_pointer
+    trailing_citation = body + "\n\nمنبع: [1]"
+    assert strip_source_sections(trailing_citation) == trailing_citation
+
+
+@pytest.mark.asyncio
+async def test_default_edit_removes_inline_source_paragraph_with_malformed_link(
+    monkeypatch, _state,
+):
+    answer = (
+        "پاسخ اصلی با استناد مستقیم به https://inline.example/ref و منبع [1].\n\n"
+        "منبع: [خبرگزاری نمونه](https://model.example/one)، "
+        "[وب‌سایت دوم](https://model.example/two "
+        "[گزارش سوم](https://model.example/three"
+    )
+    result = _web_result(answer)
+    event, _client, _engine, _store = await _drive_execute(
+        monkeypatch, result, mode="default-edit", prompt="سؤال فارسی",
+    )
+    final_call = event.edit_calls[-1]
+    text = final_call["text"]
+    assert "پاسخ اصلی" in text
+    assert "https://inline.example/ref" in text
+    assert "منبع [1]" in text
+    assert "منبع:" not in text
+    assert "خبرگزاری نمونه" not in text
+    assert "model.example" not in text
+    assert text.count("Sources") == 1
+    assert text.count("─────────") == 1
+    assert "Source A" in text and "Source B" in text and "Fetched Page" in text
+    assert "https://example.com/a" not in text
+    assert "https://example.org/b" not in text
+    assert "https://fetched.example/final" not in text
+    assert final_call["link_preview"] is False
+    labels = ["Source A", "Source B", "Fetched Page"]
+    urls = [
+        "https://example.com/a",
+        "https://example.org/b",
+        "https://fetched.example/final",
+    ]
+    entities = final_call.get("formatting_entities") or []
+    assert len(entities) == len(urls)
+    for entity, label, url in zip(entities, labels, urls):
+        assert isinstance(entity, tl_types.MessageEntityTextUrl)
+        assert entity.url == url
+        assert _decode_utf16_slice(text, entity.offset, entity.length) == label
+
+
+@pytest.mark.asyncio
+async def test_replace_removes_inline_source_paragraph_with_malformed_link(
+    monkeypatch, _state,
+):
+    helper = _HelperClient(_state.events)
+    client = _SelfClient(_state.events)
+    answer = (
+        "Replace answer cites https://inline.example/ref.\n\n"
+        "منبع: [خبرگزاری نمونه](https://model.example/one)، "
+        "[وب‌سایت دوم](https://model.example/two "
+        "[گزارش سوم](https://model.example/three"
+    )
+    result = _web_result(answer)
+    event, client, _engine, store = await _drive_execute(
+        monkeypatch, result, mode="replace", helper=helper, client=client,
+    )
+    final = helper.inline_edits[-1]
+    text = final["text"]
+    assert "Replace answer" in text
+    assert "https://inline.example/ref" in text
+    assert "منبع:" not in text
+    assert "خبرگزاری نمونه" not in text
+    assert "Sources" not in text
+    assert "─────────" not in text
+    assert "model.example" not in text
+    assert "https://example.com/a" not in text
+    assert final["link_preview"] is False
+    parsed = json.loads(store.docs[chat_interaction.DOCUMENT_KEY])
+    record = list(parsed["requests"].values())[-1]
+    _assert_compact_answer_keyboard(final["buttons"], record["id"])
+    source_text, source_rows = chat_interaction.reply_sources_view(record, 0)
+    assert "Stored source records: 3" in source_text
+    assert _button_urls(source_rows) == [
+        "https://example.com/a",
+        "https://example.org/b",
+        "https://fetched.example/final",
+    ]
+    assert event.edits == []

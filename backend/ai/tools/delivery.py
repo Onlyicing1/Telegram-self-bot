@@ -1042,38 +1042,68 @@ _SOURCE_LIST_LIMIT = 16
 _SOURCE_LABEL_UNITS = 48
 _SOURCE_SEPARATOR = "─" * 9
 _SOURCE_HEADING = "Sources"
-_SOURCE_HEADINGS = frozenset({
-    "sources",
-    "منابع",
-    "منابع برای جزئیات بیشتر",
-})
 _SOURCE_LIST_MARKER_RE = re.compile(
     r"^(?:[-*•●▪◦–—]|\d+[.)]|[۰-۹٠-٩]+[.)])\s*"
 )
+_SOURCE_LINK_RE = re.compile(
+    r"https?://|www\.|\]\(|\[[^\]\n]*\]\(", re.IGNORECASE,
+)
 _SOURCE_URLISH_RE = re.compile(
-    r"https?://|www\.|\]\([^)]+\)|\b[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\b"
+    r"https?://|www\.|\]\(|\[[^\]\n]*\]\(|\b[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\b"
+)
+_SOURCE_MORE_RE = re.compile(
+    r"^\s*(?:\+?\d+\s+)?more in Sources\s*$", re.IGNORECASE,
+)
+_SOURCE_LABEL_RE = re.compile(
+    r"^(?:"
+    r"منابع\s+برای\s+جزئیات\s+بیشتر|"
+    r"منبع\s+برای\s+جزئیات\s+بیشتر|"
+    r"منابع[\u200c ]?ها|"
+    r"منبع[\u200c ]?ها|"
+    r"منابع|"
+    r"منبع|"
+    r"references?|"
+    r"sources?"
+    r")(?=$|[\s:：*_~`.!。])",
+    re.IGNORECASE,
 )
 
 
-def _source_heading_key(line: str) -> str:
-    value = str(line or "").strip()
-    value = re.sub(r"^#{1,6}\s*", "", value)
-    value = re.sub(r"^[\s*_~`>]+", "", value)
-    value = re.sub(r"[\s*_~`]+", " ", value).strip()
-    value = re.sub(r"\s*[:：.!。]+\s*$", "", value)
-    value = value.replace("ي", "ی").replace("ك", "ک")
-    value = value.replace("\u200c", " ")
-    value = re.sub(r"[\u064b-\u065f\u0670]", "", value)
-    return " ".join(value.split()).casefold()
-
-
-def _is_source_section_heading(line: str) -> bool:
-    key = _source_heading_key(line)
-    if not key:
+def _looks_like_inline_source_paragraph(content: str) -> bool:
+    stripped = str(content or "").strip()
+    if not stripped:
         return False
-    if key in _SOURCE_HEADINGS:
-        return True
-    return key.startswith("منابع برای جزئیات بیشتر")
+    return bool(_SOURCE_LINK_RE.search(stripped))
+
+
+def _source_paragraph_kind(line: str) -> str | None:
+    """Classify a source heading or inline source paragraph line.
+
+    Returns ``"heading"`` for a standalone source label, ``"inline"`` for a
+    label followed by source links on the same line, or ``None``.
+    """
+    raw = str(line or "").strip()
+    if not raw:
+        return None
+    raw = re.sub(r"^(?:>\s*)+", "", raw)
+    raw = re.sub(r"^#{1,6}\s*", "", raw)
+    raw = re.sub(r"^[-*+•●▪◦–—]\s+", "", raw)
+    raw = raw.lstrip("*_~` \t")
+    match = _SOURCE_LABEL_RE.match(raw)
+    if not match:
+        return None
+    rest = raw[match.end():].lstrip()
+    rest = rest.lstrip("*_~`").lstrip()
+    if rest.startswith((":", "：")):
+        rest = rest[1:].lstrip("*_~` \t")
+        if not rest.strip("*_~` \t.!。"):
+            return "heading"
+        if _looks_like_inline_source_paragraph(rest):
+            return "inline"
+        return None
+    if not rest.strip("*_~` \t.!。"):
+        return "heading"
+    return None
 
 
 def _looks_like_source_section_line(line: str) -> bool:
@@ -1084,42 +1114,53 @@ def _looks_like_source_section_line(line: str) -> bool:
         return True
     if _SOURCE_URLISH_RE.search(stripped):
         return True
-    if re.search(r"more in Sources\s*$", stripped, re.I):
+    if _SOURCE_MORE_RE.match(stripped):
         return True
     # A plain, short title line under a source heading is still a source entry.
     return len(stripped) <= 200 and not re.search(r"[.!?؟。]$", stripped)
 
 
 def strip_source_sections(text: str) -> str:
-    """Remove a trailing, model-generated duplicate source list from an answer.
+    """Remove trailing model-generated duplicate source blocks from an answer.
 
-    Only a trailing section under a recognized source heading (Sources,
-    منابع, منابع برای جزئیات بیشتر) is removed. Inline URLs, citations and
-    other answer content are never touched.
+    Handles standalone source headings (Sources, منبع, منابع, منابع برای
+    جزئیات بیشتر) and inline source paragraphs such as ``منبع: [title](url)``
+    with valid or malformed Markdown links. Only a trailing region is removed;
+    inline answer URLs, citations and prose elsewhere are preserved.
     """
     if not isinstance(text, str) or not text.strip():
         return text
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     changed = False
     while True:
-        cut: int | None = None
+        last = -1
         for index in range(len(lines) - 1, -1, -1):
-            if _is_source_section_heading(lines[index]):
+            if lines[index].strip():
+                last = index
+                break
+        if last < 0:
+            break
+        if _SOURCE_MORE_RE.match(lines[last]):
+            lines = lines[:last]
+            while lines and not lines[-1].strip():
+                lines.pop()
+            changed = True
+            continue
+        cut: int | None = None
+        for index in range(last, -1, -1):
+            kind = _source_paragraph_kind(lines[index])
+            if kind is None:
+                continue
+            tail = [
+                line for line in lines[index + 1:last + 1]
+                if line.strip()
+            ]
+            if all(_looks_like_source_section_line(line) for line in tail):
                 cut = index
                 break
         if cut is None:
             break
-        tail = lines[cut + 1:]
-        if not all(_looks_like_source_section_line(line) for line in tail):
-            break
         lines = lines[:cut]
-        while lines and not lines[-1].strip():
-            lines.pop()
-        changed = True
-    while lines and re.search(
-        r"^\s*(?:\+?\d+\s+)?more in Sources\s*$", lines[-1], re.I,
-    ):
-        lines.pop()
         while lines and not lines[-1].strip():
             lines.pop()
         changed = True

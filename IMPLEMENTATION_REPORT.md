@@ -1056,3 +1056,50 @@ AI_LATENCY_TRACE id=9f3a1c7d2e40 outcome=success total_ms=1619.8 stage_count=11 
 - Live Telegram verification (real rendered separator, text-link entities,
   preview suppression and model output) was not possible here; fake events
   validate emitted text, entities/offsets and `link_preview` flags only.
+
+## 10. Inline source paragraph and malformed link stripping (2026-12-25)
+
+### Root cause
+
+- `delivery.strip_source_sections` only matched standalone source heading
+  lines whose whole text was `Sources`, `منابع` or `منابع برای جزئیات بیشتر`.
+  The model can append a trailing
+  `منبع: [title](url)، [title](url` paragraph instead: singular `منبع`, a
+  colon, and inline Markdown links on the same line. That line was never
+  recognized, so it stayed before the renderer's compact Sources block in
+  Default/Edit and stayed in the Replace body (initial answers and
+  Continue Search / Answer Is Wrong follow-ups).
+
+### Implemented behavior
+
+- `strip_source_sections` now recognizes standalone headings and inline source
+  paragraphs in English and Persian (singular/plural forms `منبع`, `منابع`,
+  `منابع برای جزئیات بیشتر`, optional ZWNJ/plural `ها`, bold/markdown or list
+  decoration, and optional colon). Inline paragraphs require link evidence and
+  are removed only as a trailing region whose remaining tail lines are source
+  entries. Valid and malformed Markdown links (`](` with a missing closing
+  parenthesis) are accepted by the source-line detector.
+- Answer prose, meaningful inline URLs and citations (for example
+  `منبع [1]` or `منبع: [1]`) are preserved. Default/Edit still appends exactly
+  one separator and one compact stored-source Sources block with UTF-16
+  text-link entities; Replace still appends nothing and keeps stored records
+  for the existing Sources button.
+
+### Tests and validation
+
+- Added regressions in `tests/test_chat_interaction_modes.py` for the exact
+  observed malformed inline `منبع:` source paragraph, singular/plural English
+  and Persian forms, preservation of inline citations, Default/Edit compact
+  block and UTF-16 entities, Replace initial answer and both follow-up actions,
+  stored source retrieval through the Sources view, and unchanged 3+2 keyboard.
+- Focused `tests/test_chat_interaction_modes.py`: **72 passed**.
+- Focused delivery/provenance batch (`test_ai_presentation_redesign.py`,
+  `test_67_ai_output_pipeline.py`, `test_ai_provenance.py`,
+  `test_media_scope_and_delivery.py`): **216 passed**.
+- Full suite `python3 -m pytest -q`: **8,764 passed, 27 skipped, 3 warnings**
+  in **193.71s**.
+- `python3 -m compileall -q` on the changed Python files and
+  `git diff --check`: exit 0.
+- Live Telegram verification of the rendered separator, text-link entities,
+  malformed-link stripping and preview suppression was not possible here; fake
+  events validate emitted text, entities/offsets and `link_preview` flags only.
