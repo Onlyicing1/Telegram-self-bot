@@ -1222,6 +1222,44 @@ ProviderManager ownership were unchanged.
 
 ---
 
+## Delivered: Exceptional large-context processing (2026-12-25)
+
+Status: **Implemented and offline-tested. Live Telegram/provider verification not performed.**
+
+Base `890f813`: automatic bounded large-context processing for explicit History
+summarization/translation only. Normal AI requests keep the existing path.
+
+- Activation is automatic when the assembled history exceeds the selected
+  primary model's safe input budget (existing context metadata; conservative
+  8192-token fallback when metadata is missing; instruction/output reserves
+  and 15% safety margin) or the existing path's capacity is exceeded and
+  parallel chunks are needed.
+- Chunking preserves chronology, message boundaries and available reply
+  relationships. Chunks are assigned ONE model each, using only the active
+  primary (if Model Testing-tested) and the persisted Model Testing AVAILABLE
+  candidate pool, filtered by existing provider enablement, health, model
+  cooldown/quarantine/unavailable, capability and measured latency rules.
+- Bounded limits: at most 4 eligible models, global concurrency 4, per-model
+  concurrency 1, 3 attempts per failed chunk on distinct eligible models, and
+  the existing request envelope/capacity controls. No broadcast to all models,
+  no partial summary on failure, no second executor/scheduler/provider stack.
+- Final synthesis is one eligible-model merge; oversized intermediate summaries
+  merge hierarchically. Dispatcher history-tool loop prevention deduplicates
+  completed calls and caps executions, preserving a completed summary even when
+  a later continuation provider round fails.
+- Latency tracing adds activation reason/estimated input, chunk count/model
+  assignment/concurrency, per-chunk duration/attempts/retries/failures,
+  synthesis duration/levels/hierarchical flags, total latency, and separates
+  provider success from confirmed delivery. Logs carry no message content,
+  prompts or credentials.
+- Added `tests/test_large_context_processing.py` (18 tests) plus focused
+  regression run: **315 passed**; compile and diff checks passed. Controlled
+  scripted delay shows parallel overlap; no production speedup is claimed.
+- This delivery does **not** implement the General AI Execution Orchestrator or
+  Scheduled History Phase 6/7; those remain future/deferred items.
+
+---
+
 ## Future roadmap: General AI Execution Orchestrator
 
 **Status: APPROVED DIRECTION / DESIGN REQUIRED / NOT IMPLEMENTED.**

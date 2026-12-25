@@ -1101,6 +1101,11 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                     if replace_handle is not None:
                         await replace_handle.finish_silent()
                     trace_outcome = "success"
+                    ai_latency.set_meta(
+                        provider_success=True,
+                        delivery_confirmed=False,
+                        delivery_outcome="skipped",
+                    )
                     ai_latency.mark_skipped("telegram_delivery", "task_wizard")
                     ai_diag.mark_success("TASK_WIZARD")
                     logger.info(
@@ -1133,6 +1138,11 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                     rid, tools,
                 )
                 trace_outcome = "success"
+                ai_latency.set_meta(
+                    provider_success=True,
+                    delivery_confirmed=False,
+                    delivery_outcome="skipped",
+                )
                 ai_latency.mark_skipped("telegram_delivery", "silent_delete")
                 ai_diag.set_stage(rid, "DELETE_SILENT")
                 ai_diag.mark_success("DELETE_SILENT")
@@ -1189,7 +1199,8 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                         engine=engine,
                     )
                     delivery_span.add_meta(
-                        chunks=delivery_result.chunks_delivered
+                        chunks=delivery_result.chunks_delivered,
+                        success=bool(delivery_result.success),
                     )
             elif is_media_answer:
                 # A media answer is ONE logical result: delivered as ONE
@@ -1203,7 +1214,8 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                         client=client, notes=tuple(notes),
                     )
                     delivery_span.add_meta(
-                        chunks=delivery_result.chunks_delivered
+                        chunks=delivery_result.chunks_delivered,
+                        success=bool(delivery_result.success),
                     )
             else:
                 # Default/Edit keeps the compact source list in the answer
@@ -1217,8 +1229,15 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                         sources=edit_sources,
                     )
                     delivery_span.add_meta(
-                        chunks=delivery_result.chunks_delivered
+                        chunks=delivery_result.chunks_delivered,
+                        success=bool(delivery_result.success),
                     )
+            delivery_confirmed = bool(getattr(delivery_result, "success", False))
+            ai_latency.set_meta(
+                provider_success=True,
+                delivery_confirmed=delivery_confirmed,
+                delivery_outcome="confirmed" if delivery_confirmed else "failed",
+            )
             if replace_handle is None and delivery_result.success:
                 try:
                     from backend.ai import chat_interaction
@@ -1277,6 +1296,11 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
             )
         elif result.errors or result.response:
             trace_outcome = "failed"
+            ai_latency.set_meta(
+                provider_success=False,
+                delivery_confirmed=False,
+                delivery_outcome="failure_notice",
+            )
             ai_latency.mark_skipped("telegram_delivery", "provider_failure")
             logger.info(
                 "AI_PROVIDER_FAILURE id=%s provider=%s model=%s",
@@ -1300,6 +1324,11 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                         pass
         else:
             trace_outcome = "failed"
+            ai_latency.set_meta(
+                provider_success=False,
+                delivery_confirmed=False,
+                delivery_outcome="empty_result",
+            )
             ai_latency.mark_skipped("telegram_delivery", "empty_result")
             error_msg = _describe_empty_result(result)
             final_text = _format_error(display_prompt, error_msg, show_question)
@@ -1315,6 +1344,11 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
 
     except asyncio.TimeoutError:
         trace_outcome = "timeout"
+        ai_latency.set_meta(
+            provider_success=False,
+            delivery_confirmed=False,
+            delivery_outcome="timeout",
+        )
         ai_latency.mark_skipped("telegram_delivery", "timeout")
         # The module constant, never ``request.timeout_s``: an earlier bounded
         # await in this block can raise TimeoutError before the request object
@@ -1338,10 +1372,20 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
 
     except asyncio.CancelledError:
         trace_outcome = "cancelled"
+        ai_latency.set_meta(
+            provider_success=False,
+            delivery_confirmed=False,
+            delivery_outcome="cancelled",
+        )
         raise
 
     except Exception as exc:
         trace_outcome = "failed"
+        ai_latency.set_meta(
+            provider_success=False,
+            delivery_confirmed=False,
+            delivery_outcome="handler_error",
+        )
         logger.exception("AI handler error: %s (id=%s)", exc, rid)
         trace("AI_HANDLER_ERROR", error=str(exc))
         error_text = _format_error(display_prompt, _humanize_error(str(exc)), show_question)

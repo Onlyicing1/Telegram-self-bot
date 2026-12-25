@@ -1648,6 +1648,160 @@ class ProviderManager:
     def fallback_settings_snapshot(self) -> dict[str, Any]:
         return dict(self._fallback_settings)
 
+    def context_model_eligible(
+        self,
+        provider_name: str,
+        model: str,
+        *,
+        needs_tools: bool = False,
+        needs_json: bool = False,
+    ) -> bool:
+        """True when one (provider, model) pair is usable RIGHT NOW.
+
+        Reuses the manager's existing routing eligibility rules: registered,
+        enabled, healthy, model not cooling/quarantined/unavailable and the
+        requested capabilities present. No request is sent and no state
+        changes, so a caller can honor cooldowns before assigning work.
+        """
+        provider_name = str(provider_name or "").strip()
+        model = str(model or "").strip()
+        if not provider_name or not model or provider_name == "dummy":
+            return False
+        provider = self._registry.get(provider_name)
+        if provider is None:
+            return False
+        try:
+            if not bool(getattr(provider, "is_enabled", True)):
+                return False
+        except Exception:  # noqa: BLE001 — an unreadable flag is not eligibility
+            return False
+        if self._skip_reason_token(provider_name, provider, needs_tools, needs_json):
+            return False
+        return not self._model_unavailable(provider_name, model, needs_tools)
+
+    def context_model_pool(
+        self,
+        *,
+        max_models: int = 4,
+        needs_tools: bool = False,
+        needs_json: bool = False,
+    ) -> dict[str, Any]:
+        """Snapshot of eligible models for bounded large-context work.
+
+        The primary is the active provider's selected model. Alternatives are
+        ONLY the shared Model Testing AVAILABLE pool (``_model_candidates``),
+        never an untested provider default or a legacy fallback list. Every
+        entry is re-checked with the manager's existing eligibility rules.
+        Context limits come from the existing discovery cache (0 = unknown).
+        No provider call is made and no routing policy changes.
+        """
+        from backend.ai.model_discovery import get_model_context_length
+
+        try:
+            limit = max(1, min(int(max_models or 1), 8))
+        except (TypeError, ValueError):
+            limit = 4
+
+        def _context_limit(provider_name: str, model: str) -> int:
+            try:
+                return max(0, int(get_model_context_length(provider_name, model) or 0))
+            except Exception:  # noqa: BLE001 — missing metadata is a valid state
+                return 0
+
+        provider_candidates = [
+            (name, provider)
+            for name, provider in self._ordered_candidates(include_all=True)
+            if name and name != "dummy"
+        ]
+        primary: dict[str, Any] | None = None
+        primary_pair: tuple[str, str] = ("", "")
+        if provider_candidates:
+            primary_name, primary_provider = provider_candidates[0]
+            primary_model = self._effective_model(primary_provider)
+            if primary_name and primary_model:
+                primary_pair = (primary_name, primary_model)
+                primary = {
+                    "provider": primary_name,
+                    "model": primary_model,
+                    "source": "primary",
+                    "context_limit": _context_limit(primary_name, primary_model),
+                }
+
+        ordered: list[tuple[str, str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        tested_pairs = self._automatic_fallback_pairs(
+            priority_provider=primary_pair[0]
+        )
+        tested_set = set(tested_pairs)
+        if primary is not None and primary_pair in tested_set:
+            ordered.append((primary["provider"], primary["model"], "primary"))
+            seen.add(primary_pair)
+        for provider_name, model in tested_pairs:
+            pair = (provider_name, model)
+            if pair in seen:
+                continue
+            seen.add(pair)
+            ordered.append((provider_name, model, "tested_pool"))
+
+        metrics_by_provider = self._metrics.snapshot()
+        models: list[dict[str, Any]] = []
+        skipped: list[dict[str, str]] = []
+        for provider_name, model, source in ordered:
+            reason = ""
+            provider = self._registry.get(provider_name)
+            if provider is None:
+                reason = "not_registered"
+            else:
+                try:
+                    enabled = bool(getattr(provider, "is_enabled", True))
+                except Exception:  # noqa: BLE001
+                    enabled = False
+                if not enabled:
+                    reason = "disabled"
+                else:
+                    skip = self._skip_reason_token(
+                        provider_name, provider, needs_tools, needs_json,
+                    )
+                    if skip:
+                        reason = skip
+                    elif self._model_unavailable(provider_name, model, needs_tools):
+                        from backend.ai.providers.manager.health import ProviderHealthState
+
+                        state = self._health.model_state(provider_name, model)
+                        if self._model_tool_incompatible(provider_name, model):
+                            reason = "tool_incompatible"
+                        elif state == ProviderHealthState.QUARANTINED:
+                            reason = "quarantined"
+                        elif state == ProviderHealthState.COOLING_DOWN:
+                            reason = "cooling_down"
+                        else:
+                            reason = "model_unavailable"
+            if reason:
+                skipped.append({
+                    "provider": provider_name, "model": model, "reason": reason,
+                })
+                continue
+            metrics = metrics_by_provider.get(provider_name) or {}
+            requests = int(metrics.get("requests", 0) or 0)
+            models.append({
+                "provider": provider_name,
+                "model": model,
+                "source": source,
+                "context_limit": _context_limit(provider_name, model),
+                "average_latency_s": (
+                    round(float(metrics.get("average_latency", 0.0) or 0.0), 3)
+                    if requests else 0.0
+                ),
+                "success_rate": (
+                    round(float(metrics.get("success_rate", 1.0) or 1.0), 4)
+                    if requests else 1.0
+                ),
+                "requests": requests,
+            })
+            if len(models) >= limit:
+                break
+        return {"primary": primary, "models": models, "skipped": skipped[:16]}
+
     async def _call_once(
         self,
         provider: BaseProvider,

@@ -1184,3 +1184,108 @@ AI_LATENCY_TRACE id=9f3a1c7d2e40 outcome=success total_ms=1619.8 stage_count=11 
   text-link entities and RTL layout) was not possible in this environment;
   fake Telegram clients/events validate requests, emitted text, entities and
   ownership flags only.
+
+## 12. Exceptional large-context processing (2026-12-25)
+
+### Evidence, proven root causes and remaining unknowns
+
+- The observed production request (~202s, four `summarize_history` calls, two
+  successes/two failures, delivery marked successful with no visible answer)
+  was traced through the existing dispatcher/tool loop. Four calls match the
+  dispatcher's bounded tool rounds: up to `MAX_TOOL_ROUNDS = 3` continuation
+  rounds plus one round-limit salvage execution. Repeated model-emitted
+  `summarize_history` calls were therefore the source of the repeat work, not
+  provider retries or separate processing stages owned by the history service.
+- Proven code causes within the missing-response scope: (1) the dispatcher did
+  not deduplicate identical history-processing calls or cap history calls per
+  request, so a model could re-request the same history after a completed
+  summary; (2) when a continuation provider round failed after an authoritative
+  read tool (`summarize_history`/`translate_history`/other verbatim reads) had
+  already produced its result, the dispatcher substituted the completed result
+  text but kept `success=False`, so the normal successful-response delivery
+  path did not deliver the completed summary as the answer.
+- Fixed: dispatcher deduplicates completed history calls by `(tool, canonical
+  args)`, caps history-tool executions per request at 2 (including salvage),
+  suppresses duplicate/capped pending calls, preserves the completed summary
+  verbatim when a continuation fails, and marks that preserved result as a
+  success so it reaches the original chat/message delivery path.
+- Unknown without live logs: which exact provider failure categories occurred
+  in the two failed calls, and whether delivery was marked successful because
+  of a status-message edit/accepted request versus confirmed final-message
+  delivery. The new tracing separates `provider_success`, `delivery_confirmed`
+  and `delivery_outcome` so future live evidence can distinguish these.
+
+### Implementation
+
+- `backend/ai/providers/manager/manager.py`: added read-only
+  `context_model_eligible(...)` and `context_model_pool(...)`. The pool uses
+  only the active primary (when it passed Model Testing) and the persisted
+  Model Testing AVAILABLE candidate pool (`_model_candidates`), excluding
+  untested provider defaults/legacy lists. Existing health, enablement, model
+  cooldown/quarantine/unavailable, capability and measured provider-latency
+  rules are reused; no provider call or routing-policy change is made.
+- `backend/services/history_ai_service.py`: added automatic large-context
+  activation only when the assembled history exceeds the primary model's safe
+  input budget (context limit minus instruction/output reserves and a 15%
+  safety factor; unknown metadata uses a conservative 8192-token context) or
+  the existing path's capacity is exceeded and parallel chunking is needed.
+  Normal requests keep the existing single-model path unchanged. Large
+  histories are split on message boundaries, preserving chronology, message
+  ids and available reply relationships. Each chunk is pinned to ONE eligible
+  model through existing `ProviderManager.chat` manual routing with
+  `fallback=False`; work is distributed round-robin by capacity/measured
+  latency with at most 4 models, global concurrency 4 and per-model concurrency
+  1. Only failed chunks retry, on another eligible model, up to 3 attempts and
+  never re-running completed chunks. Summaries are merged by one eligible model,
+  with hierarchical batching/splitting when intermediate summaries exceed the
+  model budget. Failures return an honest error and never a partial result.
+  Translation uses the same bounded engine; no second executor/scheduler/
+  provider stack is added.
+- `backend/ai/latency.py`: allow-listed large-context trace metadata keys
+  (activation reason/estimated input, chunk count/budget/model assignment/
+  concurrency, retries/failures/completed/failed, synthesis duration/levels/
+  hierarchical, total latency, provider success vs delivery outcome) and a
+  bounded machine-token length for `model_assignment`.
+- `backend/bot/handlers/ai_unified.py`: sets `provider_success`,
+  `delivery_confirmed` and `delivery_outcome` on success/skip/failure/empty/
+  timeout/cancel/error paths; delivery spans carry their own success flag.
+- `backend/ai/engine/dispatcher.py`: history-call dedup/cap, salvage guard,
+  completed-summary preservation and success flag on continuation failure;
+  final fallback prefers the completed history result over a later failure.
+- Structured logs `AI_LARGE_CONTEXT_ACTIVATED`, `AI_LARGE_CONTEXT_CALL` and
+  `AI_LARGE_CONTEXT_TRACE` carry only bounded machine tokens/counts/model ids —
+  never message bodies, prompts or credentials.
+
+### Tests and results
+
+- Added `tests/test_large_context_processing.py` (18 tests): normal request
+  unchanged, missing-metadata conservative budget, oversized activation and
+  bounded distribution, no broadcast, untested model exclusion, reply
+  relationship preservation, failed-chunk-only retry, cooling/disabled/
+  unavailable model exclusion, exhausted fallback with no partial summary,
+  single eligible model, large translation id preservation, hierarchical
+  intermediate synthesis, controlled-delay parallel vs simulated sequential
+  sum, latency/log privacy, repeated history-call dedup, execution cap,
+  continuation-failure summary preservation, provider-vs-delivery distinction,
+  and concurrent chat/request isolation.
+- Ran focused existing regression suites together with the new file:
+  `tests/test_history_ai_tools.py`, `tests/test_language_contract.py`,
+  `tests/test_ai_latency_instrumentation.py`, `tests/test_history_capacity.py`,
+  `tests/test_automatic_fallback_contract.py`,
+  `tests/test_automatic_model_fallback.py`,
+  `tests/test_task_routing_reliability.py`, `tests/test_chat_interaction_modes.py`,
+  `tests/test_tool_calling_root_cause_fixes.py`,
+  `tests/test_ai_tool_decision_policy.py`, `tests/test_semantic_intent_boundary.py`:
+  **315 passed**. `python3 -m compileall -q backend` and `git diff --check`
+  passed.
+- The parallel-vs-sequential comparison is a controlled scripted-provider delay
+  test only; no production speedup is claimed without live measurements.
+
+### Remaining live verification gaps
+
+- No live Telegram account, real provider calls, or live Model Testing run was
+  available here; provider failure details, real latency improvement, Telegram
+  delivery confirmation and real cooldown behavior need production/live logs.
+- Existing retry/fallback behavior for normal requests is preserved by tests,
+  but live interaction between the new bounded large-context path and the
+  production provider quota/cooldown state remains unverified.

@@ -52,6 +52,7 @@ from dataclasses import dataclass
 from typing import Any, Sequence
 
 from backend.ai import language as language_ai
+from backend.ai import latency as ai_latency
 from backend.ai.prompt.budget import (
     DEFAULT_MAX_CONTEXT_TOKENS,
     estimate_tokens_script_aware,
@@ -124,6 +125,21 @@ TRANSLATE_CHUNK_TOKEN_BUDGET = min(
 #: history (which is exactly what keeps a 500/1000-message request under the
 #: provider's rate limit).
 SUMMARIZE_CHUNK_TOKEN_BUDGET = DEFAULT_MAX_CONTEXT_TOKENS
+
+# ── exceptional large-context processing ─────────────────────────────────
+# Activated only when the assembled history exceeds the selected model's safe
+# input budget or the existing single-model path cannot safely process it.
+LARGE_CONTEXT_MAX_MODELS = 4
+LARGE_CONTEXT_MAX_CONCURRENCY = 4
+LARGE_CONTEXT_PER_MODEL_CONCURRENCY = 1
+LARGE_CONTEXT_MAX_ATTEMPTS = 3
+LARGE_CONTEXT_MAX_SYNTHESIS_LEVELS = 4
+LARGE_CONTEXT_DEFAULT_MODEL_CONTEXT = 8192
+LARGE_CONTEXT_INSTRUCTION_RESERVE_TOKENS = 1024
+LARGE_CONTEXT_SUMMARY_OUTPUT_RESERVE_TOKENS = 1024
+LARGE_CONTEXT_SAFETY_FACTOR = 0.85
+LARGE_CONTEXT_MIN_CHUNK_TOKENS = 256
+LARGE_CONTEXT_SYNTHESIS_RESERVE_S = ASSUMED_CALL_LATENCY_S * 2
 
 
 # ── budget / pacing ───────────────────────────────────────────────────────
@@ -578,6 +594,839 @@ def _chunk_history(
     return chunks
 
 
+# ── exceptional large-context processing ─────────────────────────────────
+
+
+def _safe_token(value: Any, limit: int = 80) -> str:
+    """Bounded machine token for logs/traces (never message or prompt text)."""
+    text = "".join(
+        char if (char.isalnum() or char in "._:/@-+,") else "_"
+        for char in str(value or "")
+    )
+    return text[:limit] or "-"
+
+
+@dataclass(frozen=True)
+class _LargeChunk:
+    lines: tuple[str, ...]
+    message_ids: tuple[int, ...]
+    tokens: int
+
+
+@dataclass(frozen=True)
+class _ContextModel:
+    provider: str
+    model: str
+    source: str
+    context_limit: int
+    safe_input_tokens: int
+    average_latency_s: float
+    requests: int
+    success_rate: float
+
+    @property
+    def pair(self) -> tuple[str, str]:
+        return (self.provider, self.model)
+
+    def routing(self) -> dict[str, Any]:
+        # Pinned to ONE model; bounded page retries belong to this service.
+        return {
+            "mode": "manual",
+            "provider": self.provider,
+            "model": self.model,
+            "fallback": False,
+        }
+
+
+@dataclass(frozen=True)
+class _LargeContextPlan:
+    operation: str
+    reason: str
+    estimated_input_tokens: int
+    primary_safe_input_tokens: int
+    chunks: tuple[_LargeChunk, ...]
+    models: tuple[_ContextModel, ...]
+    assignment: tuple[_ContextModel, ...]
+    concurrency: int
+    budget_s: float
+    chunk_budget: int
+
+
+def _render_large_line(
+    message: HistoryMessage, *, with_attribution: bool, with_id: bool = True,
+) -> str:
+    line = _render_line(
+        message, with_attribution=with_attribution, with_id=with_id,
+    )
+    if with_id and message.reply_to_msg_id:
+        line = f"{line} (reply to message {message.reply_to_msg_id})"
+    return line
+
+
+def _estimated_history_tokens(
+    messages: Sequence[HistoryMessage],
+    *,
+    with_attribution: bool,
+    with_ids: bool = True,
+) -> int:
+    total = 0
+    for message in messages:
+        if not message.text.strip():
+            continue
+        line = _render_large_line(
+            message, with_attribution=with_attribution, with_id=with_ids,
+        )
+        total += _estimate_tokens(line) + 1
+    return total
+
+
+def _large_history_chunks(
+    messages: Sequence[HistoryMessage],
+    *,
+    with_attribution: bool,
+    token_budget: int,
+    with_ids: bool = True,
+) -> list[_LargeChunk]:
+    """Token-budgeted chunks preserving chronology, message boundaries and
+    available reply relationships. A single message is never split or dropped."""
+    budget = max(1, int(token_budget))
+    chunks: list[_LargeChunk] = []
+    lines: list[str] = []
+    ids: list[int] = []
+    used = 0
+
+    def _flush() -> None:
+        nonlocal lines, ids, used
+        if lines:
+            chunks.append(_LargeChunk(tuple(lines), tuple(ids), used))
+        lines, ids, used = [], [], 0
+
+    for message in messages:
+        if not message.text.strip():
+            continue
+        line = _render_large_line(
+            message, with_attribution=with_attribution, with_id=with_ids,
+        )
+        cost = _estimate_tokens(line) + 1
+        if lines and used + cost > budget:
+            _flush()
+        lines.append(line)
+        ids.append(message.message_id)
+        used += cost
+    _flush()
+    return chunks
+
+
+def _model_safe_input_tokens(model: Any, *, operation: str) -> int:
+    """Safe history-text budget for ONE model, reserving instructions/output."""
+    try:
+        context = int(model.get("context_limit") or 0) if isinstance(model, dict) else 0
+    except (TypeError, ValueError):
+        context = 0
+    if context <= 0:
+        context = LARGE_CONTEXT_DEFAULT_MODEL_CONTEXT
+    if operation == TRANSLATE:
+        try:
+            reserve_output = max(1, int(ProviderConfig().max_tokens))
+        except Exception:  # noqa: BLE001
+            reserve_output = 4096
+    else:
+        reserve_output = LARGE_CONTEXT_SUMMARY_OUTPUT_RESERVE_TOKENS
+    usable = context - LARGE_CONTEXT_INSTRUCTION_RESERVE_TOKENS - reserve_output
+    safe = int(usable * LARGE_CONTEXT_SAFETY_FACTOR)
+    return max(LARGE_CONTEXT_MIN_CHUNK_TOKENS, safe)
+
+
+def _model_selection_key(model: _ContextModel) -> tuple[Any, ...]:
+    latency = (
+        (0, float(model.average_latency_s or 0.0))
+        if model.requests > 0 else (1, 0.0)
+    )
+    return (
+        -model.safe_input_tokens,
+        latency,
+        0 if model.source == "primary" else 1,
+        model.provider,
+        model.model,
+    )
+
+
+def _select_context_models(models: Sequence[_ContextModel]) -> list[_ContextModel]:
+    return sorted(models, key=_model_selection_key)[:LARGE_CONTEXT_MAX_MODELS]
+
+
+def _assign_payload_tokens(
+    payload_tokens: Sequence[int], models: Sequence[_ContextModel],
+) -> list[_ContextModel]:
+    """Deterministic bounded distribution: one model per chunk, balanced."""
+    counts: dict[tuple[str, str], int] = {model.pair: 0 for model in models}
+    assignment: list[_ContextModel] = []
+    max_safe = max((model.safe_input_tokens for model in models), default=0)
+    for index, tokens in enumerate(payload_tokens):
+        suitable = [m for m in models if m.safe_input_tokens >= tokens]
+        if not suitable:
+            raise HistoryAIError(
+                f"part {index + 1} needs {tokens} input tokens, more than the "
+                f"largest eligible model safe budget ({max_safe}); it was not "
+                "split, truncated or omitted.",
+                code=ERROR_TOO_LARGE,
+                metadata={"chunks_failed": 1},
+            )
+        chosen = min(
+            suitable,
+            key=lambda m: (
+                counts[m.pair],
+                _model_selection_key(m),
+            ),
+        )
+        counts[chosen.pair] += 1
+        assignment.append(chosen)
+    return assignment
+
+
+def _model_currently_eligible(manager: Any, model: _ContextModel) -> bool:
+    checker = getattr(manager, "context_model_eligible", None)
+    if not callable(checker):
+        return True
+    try:
+        return bool(checker(
+            model.provider, model.model, needs_tools=False, needs_json=False,
+        ))
+    except Exception:  # noqa: BLE001 — an unreadable state is not eligibility
+        return False
+
+
+def _assignment_token(assignment: Sequence[_ContextModel]) -> str:
+    seen: list[str] = []
+    for model in assignment:
+        token = f"{_safe_token(model.provider, 40)}:{_safe_token(model.model, 80)}"
+        if token not in seen:
+            seen.append(token)
+    return ",".join(seen)[:240] or "-"
+
+
+def _large_context_capacity(
+    chunk_count: int,
+    model_count: int,
+    budget_s: float,
+    synthesis_reserve_s: float,
+) -> tuple[int, int]:
+    concurrency = max(1, min(LARGE_CONTEXT_MAX_CONCURRENCY, max(1, model_count)))
+    usable = max(0.0, float(budget_s) - max(0.0, float(synthesis_reserve_s)))
+    waves = max(1, int(usable // ASSUMED_CALL_LATENCY_S))
+    return concurrency, concurrency * waves
+
+
+def _maybe_large_context_plan(
+    manager: Any,
+    messages: Sequence[HistoryMessage],
+    *,
+    operation: str,
+    existing_chunk_budget: int,
+    with_attribution: bool,
+    with_ids: bool,
+    timeout_s: Any,
+) -> _LargeContextPlan | None:
+    pool_api = getattr(manager, "context_model_pool", None)
+    if not callable(pool_api):
+        return None
+    try:
+        pool = pool_api(
+            max_models=LARGE_CONTEXT_MAX_MODELS,
+            needs_tools=False,
+            needs_json=False,
+        )
+    except Exception as exc:  # noqa: BLE001 — normal path stays available
+        logger.info(
+            "AI_LARGE_CONTEXT_POOL_UNAVAILABLE error=%s", type(exc).__name__,
+        )
+        return None
+    raw_models = pool.get("models") if isinstance(pool, dict) else None
+    if not isinstance(raw_models, list) or not raw_models:
+        return None
+    models: list[_ContextModel] = []
+    for item in raw_models:
+        if not isinstance(item, dict):
+            continue
+        provider = str(item.get("provider") or "").strip()
+        model_id = str(item.get("model") or "").strip()
+        if not provider or not model_id:
+            continue
+        models.append(_ContextModel(
+            provider=provider,
+            model=model_id,
+            source=str(item.get("source") or "tested_pool"),
+            context_limit=int(item.get("context_limit") or 0),
+            safe_input_tokens=_model_safe_input_tokens(item, operation=operation),
+            average_latency_s=float(item.get("average_latency_s") or 0.0),
+            requests=int(item.get("requests") or 0),
+            success_rate=float(item.get("success_rate") or 1.0),
+        ))
+    if not models:
+        return None
+    primary_raw = pool.get("primary") if isinstance(pool, dict) else None
+    if not isinstance(primary_raw, dict) or not primary_raw.get("provider"):
+        primary_raw = {
+            "provider": models[0].provider,
+            "model": models[0].model,
+            "context_limit": models[0].context_limit,
+        }
+    primary_safe = _model_safe_input_tokens(primary_raw, operation=operation)
+    total_tokens = _estimated_history_tokens(
+        messages, with_attribution=with_attribution, with_ids=with_ids,
+    )
+    existing_chunks = _chunk_history(
+        messages,
+        with_attribution=with_attribution,
+        token_budget=existing_chunk_budget,
+        with_ids=with_ids,
+    )
+    context_over_budget = total_tokens > primary_safe
+    if not context_over_budget and len(existing_chunks) <= 1:
+        # The normal single-request path is safe and needs no extra budget read.
+        return None
+    budget = llm_budget(timeout_s)
+    existing_reduce = operation == SUMMARIZE and len(existing_chunks) > 1
+    existing_map_budget = budget - ASSUMED_CALL_LATENCY_S if existing_reduce else budget
+    existing_capacity = map_call_capacity(existing_map_budget)
+    existing_over_capacity = len(existing_chunks) > existing_capacity
+    if not context_over_budget and not existing_over_capacity:
+        return None
+    reason = (
+        "context_exceeds_safe_input_budget"
+        if context_over_budget else "existing_path_capacity_exceeded"
+    )
+    selected = _select_context_models(models)
+    chunk_budget = min(m.safe_input_tokens for m in selected)
+    chunks = _large_history_chunks(
+        messages,
+        with_attribution=with_attribution,
+        token_budget=chunk_budget,
+        with_ids=with_ids,
+    )
+    if not chunks:
+        return None
+    if not context_over_budget and existing_over_capacity and len(chunks) <= 1:
+        # The context fits ONE model safely and needs no parallel chunks: keep
+        # the existing path's own capacity decision (and its honest refusal).
+        return None
+    assignment = _assign_payload_tokens([chunk.tokens for chunk in chunks], selected)
+    synthesis_reserve = (
+        LARGE_CONTEXT_SYNTHESIS_RESERVE_S
+        if operation == SUMMARIZE and len(chunks) > 1 else 0.0
+    )
+    concurrency, capacity = _large_context_capacity(
+        len(chunks), len(selected), budget, synthesis_reserve,
+    )
+    if len(chunks) > capacity:
+        raise HistoryAIError(
+            f"These {len(messages)} messages need {len(chunks)} parallel chunks, "
+            f"more than the {capacity} chunks {len(selected)} eligible model(s) at "
+            f"concurrency {concurrency} can finish inside the {budget:.0f}s budget.",
+            code=ERROR_TOO_LARGE,
+            metadata={"chunks": len(chunks), "capacity": capacity},
+        )
+    return _LargeContextPlan(
+        operation=operation,
+        reason=reason,
+        estimated_input_tokens=total_tokens,
+        primary_safe_input_tokens=primary_safe,
+        chunks=tuple(chunks),
+        models=tuple(selected),
+        assignment=tuple(assignment),
+        concurrency=concurrency,
+        budget_s=budget,
+        chunk_budget=chunk_budget,
+    )
+
+
+def _record_large_context_activation(
+    plan: _LargeContextPlan, request_id: str,
+) -> None:
+    assignment = _assignment_token(plan.assignment)
+    meta = dict(
+        activation_reason=plan.reason,
+        estimated_input_tokens=plan.estimated_input_tokens,
+        chunk_count=len(plan.chunks),
+        chunk_budget=plan.chunk_budget,
+        model_count=len(plan.models),
+        model_assignment=assignment,
+        concurrency=plan.concurrency,
+    )
+    ai_latency.set_meta(**meta)
+    ai_latency.record_stage(
+        "large_context_activation", 0.0, ai_latency.OUTCOME_OK, **meta,
+    )
+    logger.info(
+        "AI_LARGE_CONTEXT_ACTIVATED request_id=%s operation=%s activation_reason=%s "
+        "estimated_input_tokens=%d primary_safe_input_tokens=%d chunk_count=%d "
+        "chunk_budget=%d model_count=%d model_assignment=%s concurrency=%d",
+        request_id or "-", plan.operation, plan.reason,
+        plan.estimated_input_tokens, plan.primary_safe_input_tokens,
+        len(plan.chunks), plan.chunk_budget, len(plan.models),
+        assignment, plan.concurrency,
+    )
+
+
+def _log_large_context_trace(
+    plan: _LargeContextPlan,
+    *,
+    request_id: str,
+    success: bool,
+    stats: dict[str, Any] | None = None,
+    error_code: str = "",
+) -> None:
+    values = dict(stats or {})
+    logger.info(
+        "AI_LARGE_CONTEXT_TRACE request_id=%s operation=%s outcome=%s "
+        "error=%s activation_reason=%s estimated_input_tokens=%d chunk_count=%d "
+        "chunk_budget=%d model_count=%d model_assignment=%s concurrency=%d "
+        "retries=%d failures=%d chunks_completed=%d chunks_failed=%d "
+        "synthesis_ms=%.1f synthesis_levels=%d hierarchical=%s total_ms=%.1f",
+        request_id or "-", plan.operation, "ok" if success else "failed",
+        _safe_token(error_code, 48) if error_code else "-",
+        plan.reason, plan.estimated_input_tokens, len(plan.chunks),
+        plan.chunk_budget, len(plan.models), _assignment_token(plan.assignment),
+        plan.concurrency,
+        int(values.get("retries", 0) or 0),
+        int(values.get("failures", 0) or 0),
+        int(values.get("chunks_completed", 0) or 0),
+        int(values.get("chunks_failed", 0) or 0),
+        float(values.get("synthesis_ms", 0.0) or 0.0),
+        int(values.get("levels", 0) or 0),
+        str(bool(values.get("hierarchical", False))).lower(),
+        float(values.get("total_ms", 0.0) or 0.0),
+    )
+
+
+async def _execute_large_batches(
+    manager: Any,
+    payloads: Sequence[str],
+    payload_tokens: Sequence[int],
+    assignment: Sequence[_ContextModel],
+    models: Sequence[_ContextModel],
+    *,
+    system: str,
+    operation: str,
+    request_id: str,
+    deadline: float,
+    budget_s: float,
+    stage_name: str = "large_context_chunk",
+    parser: Any = None,
+) -> tuple[list[Any], dict[str, Any]]:
+    """Run independent batches on ONE assigned model each; retry only a failed
+    batch on another currently eligible model, preserving completed batches."""
+    loop = asyncio.get_running_loop()
+    stats: dict[str, Any] = {
+        "calls": 0, "retries": 0, "failures": 0,
+        "chunks_completed": 0, "chunks_failed": 0,
+    }
+    if not payloads:
+        return [], stats
+    global_sem = asyncio.Semaphore(
+        max(1, min(LARGE_CONTEXT_MAX_CONCURRENCY, max(1, len(models))))
+    )
+    model_sems = {
+        model.pair: asyncio.Semaphore(LARGE_CONTEXT_PER_MODEL_CONCURRENCY)
+        for model in models
+    }
+
+    def _next_model(tokens: int, tried: set[tuple[str, str]]) -> _ContextModel | None:
+        candidates = [
+            model for model in models
+            if model.pair not in tried
+            and model.safe_input_tokens >= tokens
+            and _model_currently_eligible(manager, model)
+        ]
+        if not candidates:
+            return None
+        return sorted(candidates, key=_model_selection_key)[0]
+
+    async def _one(index: int, payload: str, tokens: int, initial: _ContextModel) -> Any:
+        current = initial if _model_currently_eligible(manager, initial) else None
+        if current is None:
+            current = _next_model(tokens, set())
+        if current is None:
+            stats["chunks_failed"] += 1
+            raise HistoryAIError(
+                f"part {index + 1} has no currently eligible model with enough input capacity",
+                code=ERROR_PROVIDER,
+            )
+        attempts = 0
+        tried: set[tuple[str, str]] = set()
+        last_error: HistoryAIError | None = None
+        while True:
+            if not _model_currently_eligible(manager, current):
+                tried.add(current.pair)
+                replacement = _next_model(tokens, tried)
+                if replacement is None:
+                    break
+                current = replacement
+            attempts += 1
+            tried.add(current.pair)
+            stats["calls"] += 1
+            started = loop.time()
+            try:
+                async with global_sem:
+                    async with model_sems.get(
+                        current.pair, asyncio.Semaphore(1)
+                    ):
+                        raw = await _call(
+                            manager,
+                            system=system,
+                            payload=payload,
+                            request_id=request_id,
+                            deadline=deadline,
+                            routing=current.routing(),
+                        )
+                value = parser(raw, index) if parser is not None else raw
+                duration_ms = (loop.time() - started) * 1000.0
+                ai_latency.record_stage(
+                    stage_name, duration_ms, ai_latency.OUTCOME_OK,
+                    chunk_index=index,
+                    provider=_safe_token(current.provider, 40),
+                    model=_safe_token(current.model, 80),
+                    attempt=attempts,
+                    success=True,
+                )
+                logger.info(
+                    "AI_LARGE_CONTEXT_CALL request_id=%s stage=%s operation=%s "
+                    "item=%d provider=%s model=%s attempt=%d duration_ms=%.1f outcome=ok",
+                    request_id or "-", stage_name, operation, index + 1,
+                    _safe_token(current.provider, 40),
+                    _safe_token(current.model, 80), attempts, duration_ms,
+                )
+                return value
+            except asyncio.CancelledError:
+                raise
+            except HistoryAIError as exc:
+                duration_ms = (loop.time() - started) * 1000.0
+                stats["failures"] += 1
+                ai_latency.record_stage(
+                    stage_name, duration_ms, ai_latency.OUTCOME_FAILED,
+                    chunk_index=index,
+                    provider=_safe_token(current.provider, 40),
+                    model=_safe_token(current.model, 80),
+                    attempt=attempts,
+                    success=False,
+                    failure_type=_safe_token(exc.code, 48),
+                )
+                logger.warning(
+                    "AI_LARGE_CONTEXT_CALL request_id=%s stage=%s operation=%s "
+                    "item=%d provider=%s model=%s attempt=%d duration_ms=%.1f "
+                    "outcome=failed error=%s",
+                    request_id or "-", stage_name, operation, index + 1,
+                    _safe_token(current.provider, 40),
+                    _safe_token(current.model, 80), attempts, duration_ms,
+                    _safe_token(exc.code, 48),
+                )
+                last_error = exc
+            if attempts >= LARGE_CONTEXT_MAX_ATTEMPTS:
+                break
+            replacement = _next_model(tokens, tried)
+            if replacement is None:
+                break
+            stats["retries"] += 1
+            current = replacement
+        stats["chunks_failed"] += 1
+        code = last_error.code if isinstance(last_error, HistoryAIError) else ERROR_PROVIDER
+        raise HistoryAIError(
+            f"part {index + 1} of {len(payloads)} failed after {attempts} bounded model attempt(s)",
+            code=code,
+            metadata={
+                "chunks_failed": 1,
+                "chunks": len(payloads),
+                "retries": stats["retries"],
+                "failures": stats["failures"],
+            },
+        ) from last_error
+
+    tasks = [
+        asyncio.create_task(_one(index, payload, int(payload_tokens[index]), assignment[index]))
+        for index, payload in enumerate(payloads)
+    ]
+    try:
+        results = await asyncio.wait_for(
+            asyncio.gather(*tasks, return_exceptions=True),
+            timeout=max(MIN_PROVIDER_CALL_TIMEOUT_S, float(budget_s)),
+        )
+    except asyncio.TimeoutError as exc:
+        raise HistoryAIError(
+            f"the large-context work did not finish within {budget_s:.0f}s",
+            code=ERROR_PROVIDER,
+            metadata={
+                "chunks_failed": len(payloads),
+                "chunks": len(payloads),
+                "retries": stats["retries"],
+                "failures": stats["failures"],
+            },
+        ) from exc
+    for result in results:
+        if isinstance(result, asyncio.CancelledError):
+            raise result
+    failures = [item for item in results if isinstance(item, BaseException)]
+    stats["chunks_completed"] = len(results) - len(failures)
+    if failures:
+        first = failures[0]
+        code = first.code if isinstance(first, HistoryAIError) else ERROR_PROVIDER
+        stats["chunks_failed"] = max(stats["chunks_failed"], len(failures))
+        detail = (
+            str(first) if isinstance(first, HistoryAIError)
+            else type(first).__name__
+        )
+        raise HistoryAIError(
+            f"{len(failures)} of {len(payloads)} part(s) failed after bounded retries; "
+            f"no partial result was returned ({detail})",
+            code=code,
+            metadata={
+                "chunks_failed": stats["chunks_failed"],
+                "chunks": len(payloads),
+                "chunks_completed": stats["chunks_completed"],
+                "retries": stats["retries"],
+                "failures": stats["failures"],
+            },
+        ) from first
+    return results, stats
+
+
+def _split_text_by_tokens(text: str, max_tokens: int) -> list[str]:
+    """Split oversized intermediate summary text at natural boundaries (no loss)."""
+    max_tokens = max(1, int(max_tokens))
+    remaining = str(text or "")
+    if _estimate_tokens(remaining) <= max_tokens:
+        return [remaining] if remaining.strip() else []
+    pieces: list[str] = []
+    while remaining and _estimate_tokens(remaining) > max_tokens:
+        low, high, best = 1, len(remaining), 1
+        while low <= high:
+            middle = (low + high) // 2
+            if _estimate_tokens(remaining[:middle]) <= max_tokens:
+                best = middle
+                low = middle + 1
+            else:
+                high = middle - 1
+        cut = best
+        for marker in ("\n\n", "\n", " "):
+            found = remaining.rfind(marker, 0, best)
+            if found >= max(1, best // 2):
+                cut = found + len(marker)
+                break
+        pieces.append(remaining[:cut])
+        remaining = remaining[cut:]
+    if remaining:
+        pieces.append(remaining)
+    return [piece for piece in pieces if piece.strip()]
+
+
+async def _synthesize_large(
+    manager: Any,
+    models: Sequence[_ContextModel],
+    partials: Sequence[str],
+    *,
+    decision: language_ai.LanguageDecision,
+    instruction: str,
+    request_id: str,
+    deadline: float,
+) -> tuple[str, dict[str, Any]]:
+    """Merge chunk summaries into one answer, hierarchically when needed."""
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    system = _with_instruction(
+        f"{_REDUCE_SYSTEM}\n- {_language_clause(decision)}", instruction,
+    )
+    current = [str(part) for part in partials]
+    levels = 0
+    calls = 0
+    retries = 0
+    failures = 0
+    hierarchical = False
+    while True:
+        if levels >= LARGE_CONTEXT_MAX_SYNTHESIS_LEVELS:
+            raise HistoryAIError(
+                "intermediate summaries still exceeded the final model budget "
+                f"after {LARGE_CONTEXT_MAX_SYNTHESIS_LEVELS} merge levels",
+                code=ERROR_TOO_LARGE,
+                metadata={"levels": levels, "hierarchical": True},
+            )
+        remaining = remaining_s(deadline)
+        if remaining is not None and remaining < MIN_PROVIDER_CALL_TIMEOUT_S:
+            raise HistoryAIError(
+                "the request's time budget ran out before final synthesis",
+                code=ERROR_PROVIDER,
+                metadata={"levels": levels, "hierarchical": hierarchical},
+            )
+        payload = _summarize_payload(current, instruction)
+        payload_tokens = _estimate_tokens(payload)
+        suitable = [
+            model for model in models
+            if model.safe_input_tokens >= payload_tokens
+            and _model_currently_eligible(manager, model)
+        ]
+        if suitable:
+            chosen = sorted(suitable, key=_model_selection_key)[0]
+            budget_left = remaining_s(deadline)
+            results, stats = await _execute_large_batches(
+                manager, [payload], [payload_tokens], [chosen], list(models),
+                system=system, operation="synthesis", request_id=request_id,
+                deadline=deadline,
+                budget_s=budget_left if budget_left is not None else MIN_LLM_BUDGET_S,
+                stage_name="large_context_merge",
+            )
+            calls += int(stats.get("calls", 0) or 0)
+            retries += int(stats.get("retries", 0) or 0)
+            failures += int(stats.get("failures", 0) or 0)
+            ai_latency.record_stage(
+                "large_context_synthesis",
+                (loop.time() - started) * 1000.0,
+                ai_latency.OUTCOME_OK,
+                provider=_safe_token(chosen.provider, 40),
+                model=_safe_token(chosen.model, 80),
+                calls=calls,
+                retries=retries,
+                failures=failures,
+                levels=levels + 1,
+                hierarchical=hierarchical,
+                chunks=len(current),
+            )
+            return str(results[0]), {
+                "calls": calls,
+                "retries": retries,
+                "failures": failures,
+                "levels": levels + 1,
+                "hierarchical": hierarchical,
+                "synthesis_ms": (loop.time() - started) * 1000.0,
+            }
+        # Oversized intermediate summaries: batch and merge hierarchically.
+        hierarchical = True
+        levels += 1
+        max_budget = max(model.safe_input_tokens for model in models)
+        batch_budget = max(LARGE_CONTEXT_MIN_CHUNK_TOKENS, max_budget)
+        pieces: list[str] = []
+        for text in current:
+            if _estimate_tokens(text) <= batch_budget:
+                pieces.append(text)
+            else:
+                pieces.extend(_split_text_by_tokens(text, batch_budget))
+        if not pieces:
+            raise HistoryAIError(
+                "there was no intermediate summary text to merge",
+                code=ERROR_PROVIDER,
+                metadata={"levels": levels, "hierarchical": True},
+            )
+        batches: list[str] = []
+        pending: list[str] = []
+        for piece in pieces:
+            candidate = _summarize_payload(pending + [piece], instruction)
+            if pending and _estimate_tokens(candidate) > batch_budget:
+                batches.append(_summarize_payload(pending, instruction))
+                pending = [piece]
+            else:
+                pending.append(piece)
+        if pending:
+            batches.append(_summarize_payload(pending, instruction))
+        batch_tokens = [_estimate_tokens(batch) for batch in batches]
+        selected = _select_context_models(models)
+        assignment = _assign_payload_tokens(batch_tokens, selected)
+        budget_left = remaining_s(deadline)
+        results, stats = await _execute_large_batches(
+            manager, batches, batch_tokens, assignment, selected,
+            system=system, operation="synthesis", request_id=request_id,
+            deadline=deadline,
+            budget_s=budget_left if budget_left is not None else MIN_LLM_BUDGET_S,
+            stage_name="large_context_merge",
+        )
+        calls += int(stats.get("calls", 0) or 0)
+        retries += int(stats.get("retries", 0) or 0)
+        failures += int(stats.get("failures", 0) or 0)
+        current = [str(item) for item in results]
+
+
+async def _summarize_large(
+    manager: Any,
+    plan: HistoryPlan,
+    decision: language_ai.LanguageDecision,
+    large: _LargeContextPlan,
+    request_id: str,
+) -> tuple[str, dict[str, Any]]:
+    started = asyncio.get_running_loop().time()
+    deadline = llm_deadline(large.budget_s)
+    synthesis_reserve = (
+        LARGE_CONTEXT_SYNTHESIS_RESERVE_S
+        if len(large.chunks) > 1 else 0.0
+    )
+    map_budget = max(MIN_LLM_BUDGET_S, large.budget_s - synthesis_reserve)
+    map_deadline = min(deadline, llm_deadline(map_budget))
+    system = _with_instruction(
+        f"{_SUMMARIZE_SYSTEM}\n- {_language_clause(decision)}", plan.instruction,
+    )
+    payloads = ["\n".join(chunk.lines) for chunk in large.chunks]
+    tokens = [chunk.tokens for chunk in large.chunks]
+    partials, stats = await _execute_large_batches(
+        manager, payloads, tokens, large.assignment, large.models,
+        system=system, operation=SUMMARIZE, request_id=request_id,
+        deadline=map_deadline, budget_s=map_budget,
+        stage_name="large_context_chunk",
+    )
+    if len(partials) == 1:
+        final = str(partials[0])
+        synthesis = {
+            "calls": 0, "retries": 0, "failures": 0,
+            "levels": 0, "hierarchical": False, "synthesis_ms": 0.0,
+        }
+        ai_latency.mark_skipped("large_context_synthesis", "single_chunk")
+    else:
+        final, synthesis = await _synthesize_large(
+            manager, large.models, [str(part) for part in partials],
+            decision=decision, instruction=plan.instruction,
+            request_id=request_id, deadline=deadline,
+        )
+    final = final.strip()
+    if not final:
+        raise HistoryAIError(
+            "the AI provider returned an empty summary", code=ERROR_PROVIDER,
+        )
+    stats.update(synthesis)
+    stats["chunks_completed"] = len(partials)
+    stats["total_ms"] = (asyncio.get_running_loop().time() - started) * 1000.0
+    return final, stats
+
+
+async def _translate_large(
+    manager: Any,
+    plan: HistoryPlan,
+    decision: language_ai.LanguageDecision,
+    large: _LargeContextPlan,
+    request_id: str,
+) -> tuple[dict[int, str], dict[str, Any]]:
+    started = asyncio.get_running_loop().time()
+    deadline = llm_deadline(large.budget_s)
+    system = _with_instruction(
+        f"{_TRANSLATE_SYSTEM}\n- {_language_clause(decision)}", plan.instruction,
+    )
+    payloads = ["\n".join(chunk.lines) for chunk in large.chunks]
+    tokens = [chunk.tokens for chunk in large.chunks]
+
+    def _parse(raw: str, index: int) -> dict[int, str]:
+        return _parse_translation(raw, large.chunks[index].message_ids)
+
+    results, stats = await _execute_large_batches(
+        manager, payloads, tokens, large.assignment, large.models,
+        system=system, operation=TRANSLATE, request_id=request_id,
+        deadline=deadline, budget_s=large.budget_s,
+        stage_name="large_context_chunk", parser=_parse,
+    )
+    translated: dict[int, str] = {}
+    for result in results:
+        if isinstance(result, dict):
+            translated.update(result)
+    stats["chunks_completed"] = len(results)
+    stats["levels"] = 0
+    stats["hierarchical"] = False
+    stats["synthesis_ms"] = 0.0
+    stats["total_ms"] = (asyncio.get_running_loop().time() - started) * 1000.0
+    return translated, stats
+
+
 # ── provider calls ────────────────────────────────────────────────────────
 
 
@@ -698,6 +1547,7 @@ async def _call(
     payload: str,
     request_id: str = "",
     deadline: float | None = None,
+    routing: dict[str, Any] | None = None,
 ) -> str:
     """One LLM call through the existing ProviderManager, bounded by ``deadline``.
 
@@ -727,9 +1577,13 @@ async def _call(
         request_id or "-", timeout,
     )
     occurrence_trace("provider_call_started", timeout_s=f"{timeout:.1f}")
+    chat_kwargs: dict[str, Any] = {"tools": []}
+    if routing is not None:
+        # The large-context scheduler pins ONE eligible model per part.
+        chat_kwargs["routing"] = routing
     try:
         response = await asyncio.wait_for(
-            manager.chat(messages, tools=[]),
+            manager.chat(messages, **chat_kwargs),
             timeout=timeout,
         )
     except asyncio.CancelledError:
@@ -1041,12 +1895,17 @@ def _finish(
     body: str,
     language: str = "",
     decision: language_ai.LanguageDecision | None = None,
+    *,
+    extra: dict[str, Any] | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     notes = plan.notes()
     text = body.strip()
     if notes:
         text = f"{text}\n\n" + "\n".join(notes) if text else "\n".join(notes)
-    return True, text, _result_data(plan, language=language, decision=decision)
+    data = _result_data(plan, language=language, decision=decision)
+    if extra:
+        data.update(extra)
+    return True, text, data
 
 
 def _decision_for(
@@ -1127,6 +1986,85 @@ async def translate_history(
     if not plan.messages:
         return True, "There are no messages to translate in this chat.", _result_data(
             plan, decision=decision,
+        )
+
+    try:
+        large_plan = _maybe_large_context_plan(
+            manager,
+            plan.messages,
+            operation=TRANSLATE,
+            existing_chunk_budget=TRANSLATE_CHUNK_TOKEN_BUDGET,
+            with_attribution=False,
+            with_ids=True,
+            timeout_s=timeout_s,
+        )
+    except HistoryAIError as exc:
+        return False, f"{sym.STATE_FAILED} Translation failed: {exc}", {
+            "error": exc.code, **_result_data(plan, decision=decision),
+        }
+    if large_plan is not None:
+        started = asyncio.get_running_loop().time()
+        try:
+            async with ai_latency.stage("large_context") as large_span:
+                _record_large_context_activation(large_plan, request_id)
+                translated, large_stats = await _translate_large(
+                    manager, plan, decision, large_plan, request_id,
+                )
+                total_ms = (asyncio.get_running_loop().time() - started) * 1000.0
+                large_stats["total_ms"] = total_ms
+                _log_large_context_trace(
+                    large_plan, request_id=request_id, success=True,
+                    stats=large_stats,
+                )
+                ai_latency.set_meta(
+                    retries=int(large_stats.get("retries", 0) or 0),
+                    failures=int(large_stats.get("failures", 0) or 0),
+                    chunks_completed=int(large_stats.get("chunks_completed", 0) or 0),
+                    chunks_failed=0,
+                    synthesis_ms=0.0,
+                    levels=0,
+                    hierarchical=False,
+                    total_latency_ms=round(total_ms, 3),
+                )
+                large_span.add_meta(
+                    retries=int(large_stats.get("retries", 0) or 0),
+                    failures=int(large_stats.get("failures", 0) or 0),
+                    chunks_completed=int(large_stats.get("chunks_completed", 0) or 0),
+                    chunks_failed=0,
+                    synthesis_ms=0.0,
+                    total_latency_ms=round(total_ms, 3),
+                )
+        except asyncio.CancelledError:
+            raise
+        except HistoryAIError as exc:
+            total_ms = (asyncio.get_running_loop().time() - started) * 1000.0
+            large_stats = dict(exc.metadata or {})
+            large_stats.setdefault("total_ms", total_ms)
+            _log_large_context_trace(
+                large_plan, request_id=request_id, success=False,
+                stats=large_stats, error_code=exc.code,
+            )
+            ai_latency.set_meta(
+                retries=int(large_stats.get("retries", 0) or 0),
+                failures=int(large_stats.get("failures", 0) or 0),
+                chunks_completed=int(large_stats.get("chunks_completed", 0) or 0),
+                chunks_failed=int(large_stats.get("chunks_failed", 0) or 0),
+                total_latency_ms=round(total_ms, 3),
+            )
+            return False, f"{sym.STATE_FAILED} Translation failed: {exc}", {
+                "error": exc.code, **_result_data(plan, decision=decision),
+            }
+        lines = [
+            f"[{m.message_id}] {translated.get(m.message_id) or _visible_body(m)}"
+            for m in plan.messages
+        ]
+        return _finish(
+            plan, "\n".join(lines), language=decision.label, decision=decision,
+            extra={
+                "large_context": True,
+                "chunks": len(large_plan.chunks),
+                "estimated_input_tokens": large_plan.estimated_input_tokens,
+            },
         )
 
     chunks = _chunk_history(
@@ -1381,6 +2319,86 @@ async def summarize_history(
             )
         return True, "There are no messages to summarize in this chat.", _result_data(
             plan, decision=decision,
+        )
+
+    try:
+        large_plan = _maybe_large_context_plan(
+            manager,
+            plan.messages,
+            operation=SUMMARIZE,
+            existing_chunk_budget=SUMMARIZE_CHUNK_TOKEN_BUDGET,
+            with_attribution=with_identifiers,
+            with_ids=with_identifiers,
+            timeout_s=timeout_s,
+        )
+    except HistoryAIError as exc:
+        return False, f"{sym.STATE_FAILED} Summary failed: {exc}", {
+            "error": exc.code, **_result_data(plan, decision=decision),
+        }
+    if large_plan is not None:
+        started = asyncio.get_running_loop().time()
+        try:
+            async with ai_latency.stage("large_context") as large_span:
+                _record_large_context_activation(large_plan, request_id)
+                final, large_stats = await _summarize_large(
+                    manager, plan, decision, large_plan, request_id,
+                )
+                total_ms = (asyncio.get_running_loop().time() - started) * 1000.0
+                large_stats["total_ms"] = total_ms
+                _log_large_context_trace(
+                    large_plan, request_id=request_id, success=True,
+                    stats=large_stats,
+                )
+                ai_latency.set_meta(
+                    retries=int(large_stats.get("retries", 0) or 0),
+                    failures=int(large_stats.get("failures", 0) or 0),
+                    chunks_completed=int(large_stats.get("chunks_completed", 0) or 0),
+                    chunks_failed=0,
+                    synthesis_ms=round(float(large_stats.get("synthesis_ms", 0.0) or 0.0), 3),
+                    levels=int(large_stats.get("levels", 0) or 0),
+                    hierarchical=bool(large_stats.get("hierarchical", False)),
+                    total_latency_ms=round(total_ms, 3),
+                )
+                large_span.add_meta(
+                    retries=int(large_stats.get("retries", 0) or 0),
+                    failures=int(large_stats.get("failures", 0) or 0),
+                    chunks_completed=int(large_stats.get("chunks_completed", 0) or 0),
+                    chunks_failed=0,
+                    synthesis_ms=round(float(large_stats.get("synthesis_ms", 0.0) or 0.0), 3),
+                    levels=int(large_stats.get("levels", 0) or 0),
+                    hierarchical=bool(large_stats.get("hierarchical", False)),
+                    total_latency_ms=round(total_ms, 3),
+                )
+        except asyncio.CancelledError:
+            raise
+        except HistoryAIError as exc:
+            total_ms = (asyncio.get_running_loop().time() - started) * 1000.0
+            large_stats = dict(exc.metadata or {})
+            large_stats.setdefault("total_ms", total_ms)
+            _log_large_context_trace(
+                large_plan, request_id=request_id, success=False,
+                stats=large_stats, error_code=exc.code,
+            )
+            ai_latency.set_meta(
+                retries=int(large_stats.get("retries", 0) or 0),
+                failures=int(large_stats.get("failures", 0) or 0),
+                chunks_completed=int(large_stats.get("chunks_completed", 0) or 0),
+                chunks_failed=int(large_stats.get("chunks_failed", 0) or 0),
+                synthesis_ms=round(float(large_stats.get("synthesis_ms", 0.0) or 0.0), 3),
+                levels=int(large_stats.get("levels", 0) or 0),
+                hierarchical=bool(large_stats.get("hierarchical", False)),
+                total_latency_ms=round(total_ms, 3),
+            )
+            return False, f"{sym.STATE_FAILED} Summary failed: {exc}", {
+                "error": exc.code, **_result_data(plan, decision=decision),
+            }
+        return _finish(
+            plan, final, language=decision.label, decision=decision,
+            extra={
+                "large_context": True,
+                "chunks": len(large_plan.chunks),
+                "estimated_input_tokens": large_plan.estimated_input_tokens,
+            },
         )
 
     chunks = _chunk_history(
