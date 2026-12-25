@@ -155,6 +155,29 @@ def _wizard_signal(result) -> dict | None:
     return None
 
 
+def _history_synthesis_status(result) -> str:
+    """The history summary status carried by a completed tool result.
+
+    ``partial`` means every section was processed but the final merge failed;
+    it is a synthesis fact, never a Telegram delivery fact. Delivery keeps its
+    own ``delivery_confirmed`` / ``delivery_outcome`` fields so the two
+    failures can never be confused in logs or user-facing status.
+    """
+    metadata = getattr(result, "metadata", None) or {}
+    for item in metadata.get("tool_results") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("tool_name") != "summarize_history":
+            continue
+        data = item.get("data")
+        if not isinstance(data, dict):
+            continue
+        status = str(data.get("synthesis_status") or "").strip()
+        if status:
+            return status
+    return ""
+
+
 def _wizard_notice(signal: dict) -> str:
     """One honest, bounded line explaining why the structured wizard opened."""
     reason = str(signal.get("wizard_reason") or "").strip()
@@ -1233,11 +1256,18 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
                         success=bool(delivery_result.success),
                     )
             delivery_confirmed = bool(getattr(delivery_result, "success", False))
+            delivery_outcome = "confirmed" if delivery_confirmed else "failed"
+            synthesis_status = _history_synthesis_status(result)
             ai_latency.set_meta(
                 provider_success=True,
                 delivery_confirmed=delivery_confirmed,
-                delivery_outcome="confirmed" if delivery_confirmed else "failed",
+                delivery_outcome=delivery_outcome,
             )
+            if synthesis_status:
+                ai_latency.set_meta(
+                    synthesis_status=synthesis_status,
+                    partial_summary=(synthesis_status == "partial"),
+                )
             if replace_handle is None and delivery_result.success:
                 try:
                     from backend.ai import chat_interaction
@@ -1263,8 +1293,10 @@ async def _execute_ai(event, owner_id: int, prompt_text: str, trigger_word: str,
             if delivery_result.success:
                 ai_diag.mark_success("TELEGRAM_REPLY")
             logger.info(
-                "AI_EXEC_TRACE request_id=%s stage=telegram_response success=%s",
-                rid, delivery_result.success,
+                "AI_EXEC_TRACE request_id=%s stage=telegram_response success=%s "
+                "delivery_confirmed=%s delivery_outcome=%s synthesis_status=%s",
+                rid, delivery_result.success, delivery_confirmed,
+                delivery_outcome, synthesis_status or "unknown",
             )
             logger.info(
                 "AI_RESPONSE_SEND_END id=%s chunks=%d/%d",

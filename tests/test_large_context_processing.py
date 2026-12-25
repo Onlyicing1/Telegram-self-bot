@@ -1435,3 +1435,379 @@ async def test_regression_52k_tokens_11_chunks_mixed_failures_recovers():
     assert len(rate_limited.calls) == 1
     assert len(not_found.calls) == 1
     assert len(too_long.calls) == 1
+
+
+# ── 11. Resilient adaptive synthesis ────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_all_chunks_succeed_then_final_synthesis_fails_once_and_recovers():
+    failed = {"done": False}
+
+    def _fail_merge(p, model, kind, payload, index):
+        if p.name == "p1" and kind == "merge" and not failed["done"]:
+            failed["done"] = True
+            return {
+                "failure_type": "rate_limited", "http_status": 429,
+                "retry_after": 60, "error": "429 rate limit exceeded",
+            }
+        return False
+
+    p1 = _ScriptedProvider("p1", model="m1", fail_when=_fail_merge)
+    p2 = _ScriptedProvider("p2", model="m2")
+    manager = _make_manager([p1, p2])
+    result = await _summarize(manager, _FakeClient(_conversation(24)), 24)
+
+    assert result.success is True
+    assert result.message == "FINAL"
+    chunks = result.data["chunks"]
+    assert chunks > 1
+    map_calls = [c for p in (p1, p2) for c in _map_calls(p)]
+    assert len(map_calls) == chunks
+    all_calls = [c for p in (p1, p2) for c in p.calls]
+    merge_calls = [c for c in all_calls if c["kind"] == "merge"]
+    assert len(merge_calls) == 2
+    assert {c["provider"] for c in merge_calls} == {"p1", "p2"}
+    assert max(c["ended"] for c in map_calls) <= min(
+        c["started"] for c in merge_calls
+    ), "completed chunk processing must finish before synthesis starts"
+    assert result.data.get("synthesis_status") == "ok"
+    assert result.data.get("partial") is False
+
+
+@pytest.mark.asyncio
+async def test_synthesis_respects_full_model_budget_and_reduces_hierarchically(caplog):
+    def _map(messages, payload):
+        return "SUMMARY" + "x" * 1200
+
+    p1 = _ScriptedProvider("p1", model="m1", map_reply=_map)
+    manager = _make_manager([p1])
+    caplog.set_level(logging.INFO, logger="backend.services.history_ai_service")
+    result = await _summarize(manager, _FakeClient(_conversation(16)), 16)
+
+    assert result.success is True
+    assert result.message == "FINAL"
+    merges = [c for c in p1.calls if c["kind"] == "merge"]
+    assert len(merges) > 1
+    safe_input = history_ai_service._model_safe_input_tokens(
+        {"context_limit": 2560}, operation=history_ai_service.SUMMARIZE,
+    )
+    model = history_ai_service._ContextModel(
+        provider="p1", model="m1", source="primary", context_limit=2560,
+        safe_input_tokens=safe_input, average_latency_s=0.0, requests=0,
+        success_rate=1.0,
+    )
+    for call in merges:
+        payload_tokens = history_ai_service._estimate_tokens(call["payload"])
+        system_tokens = history_ai_service._estimate_tokens(call["system"]) + 1
+        budget = history_ai_service._model_synthesis_payload_tokens(
+            model, system=call["system"],
+        )
+        assert payload_tokens <= budget
+        assert (
+            payload_tokens + system_tokens
+            + history_ai_service.LARGE_CONTEXT_SUMMARY_OUTPUT_RESERVE_TOKENS
+        ) <= 2560
+    logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "AI_LARGE_CONTEXT_SYNTHESIS" in logs
+    assert "stage=hierarchical_groups" in logs
+    assert "estimated_output_tokens=" in logs
+
+
+@pytest.mark.asyncio
+async def test_synthesis_context_length_error_reduces_group_and_never_repeats_oversized(caplog):
+    failed = {"tokens": 0}
+
+    def _too_long_merge(p, model, kind, payload, index):
+        if kind != "merge":
+            return False
+        tokens = history_ai_service._estimate_tokens(payload)
+        if not failed["tokens"] and tokens > 300:
+            failed["tokens"] = tokens
+            return {
+                "failure_type": "request", "http_status": 400,
+                "error": "input length exceeds maximum context length",
+            }
+        return False
+
+    p1 = _ScriptedProvider(
+        "p1", model="m1", map_reply="S" * 700, fail_when=_too_long_merge,
+    )
+    manager = _make_manager([p1])
+    caplog.set_level(logging.INFO, logger="backend.services.history_ai_service")
+    result = await _summarize(manager, _FakeClient(_conversation(8)), 8)
+
+    assert result.success is True
+    assert result.message == "FINAL"
+    assert failed["tokens"] > 300
+    merges = [c for c in p1.calls if c["kind"] == "merge"]
+    assert len(merges) >= 3
+    later_tokens = [
+        history_ai_service._estimate_tokens(c["payload"]) for c in merges[1:]
+    ]
+    assert max(later_tokens) < failed["tokens"]
+    assert any(
+        "AI_LARGE_CONTEXT_SPLIT" in rec.getMessage() for rec in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_multiple_provider_429_during_synthesis_waits_bounded_and_recovers(
+    monkeypatch, caplog,
+):
+    # The manager's own brief-rate-limit sleep is disabled so this test proves
+    # the synthesis queue's bounded cooldown wait and reassignment.
+    monkeypatch.setattr(
+        "backend.ai.providers.manager.manager._RATE_LIMIT_MAX_WAIT_SECONDS", 0.0,
+    )
+    flags = {"p1": False, "p2": False}
+
+    def _rate_limit_merge(p, model, kind, payload, index):
+        if kind == "merge" and p.name in flags and not flags[p.name]:
+            flags[p.name] = True
+            return {
+                "failure_type": "rate_limited", "http_status": 429,
+                "retry_after": 0.05, "error": "429 rate limit exceeded",
+            }
+        return False
+
+    p1 = _ScriptedProvider("p1", model="m1", fail_when=_rate_limit_merge)
+    p2 = _ScriptedProvider("p2", model="m2", fail_when=_rate_limit_merge)
+    manager = _make_manager([p1, p2])
+    caplog.set_level(logging.INFO, logger="backend.services.history_ai_service")
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    result = await _summarize(manager, _FakeClient(_conversation(24)), 24)
+    elapsed = loop.time() - started
+
+    assert result.success is True
+    assert result.message == "FINAL"
+    merges = [c for p in (p1, p2) for c in p.calls if c["kind"] == "merge"]
+    assert len(merges) >= 3
+    assert {c["provider"] for c in merges} == {"p1", "p2"}
+    assert elapsed >= 0.03
+    logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "AI_LARGE_CONTEXT_WAIT" in logs
+    assert "cooldown_s=" in logs
+    assert result.data.get("synthesis_status") == "ok"
+
+
+@pytest.mark.asyncio
+async def test_hierarchical_reduction_reuses_completed_groups_and_reassigns_failed():
+    def _map(messages, payload):
+        ids = _ids_in(payload)
+        return f"SUM{ids[0]:02d}" + "x" * 1200
+
+    failed = {"done": False}
+
+    def _fail_p2_merge(p, model, kind, payload, index):
+        if p.name == "p2" and kind == "merge" and not failed["done"]:
+            failed["done"] = True
+            return {
+                "failure_type": "rate_limited", "http_status": 429,
+                "retry_after": 60, "error": "429 rate limit exceeded",
+            }
+        return False
+
+    p1 = _ScriptedProvider("p1", model="m1", map_reply=_map, merge_reply="RESULT")
+    p2 = _ScriptedProvider(
+        "p2", model="m2", map_reply=_map, merge_reply="RESULT",
+        fail_when=_fail_p2_merge,
+    )
+    manager = _make_manager([p1, p2])
+    result = await _summarize(manager, _FakeClient(_conversation(24)), 24)
+
+    assert result.success is True
+    assert result.message == "RESULT"
+    chunks = result.data["chunks"]
+    assert chunks > 1
+    map_calls = [c for p in (p1, p2) for c in _map_calls(p)]
+    assert len(map_calls) == chunks
+    merge_calls = [c for p in (p1, p2) for c in p.calls if c["kind"] == "merge"]
+    assert max(c["ended"] for c in map_calls) <= min(
+        c["started"] for c in merge_calls
+    )
+    marker_counts: dict[str, int] = {}
+    for call in merge_calls:
+        for marker in re.findall(r"SUM\d{2}", call["payload"]):
+            marker_counts[marker] = marker_counts.get(marker, 0) + 1
+    assert len(marker_counts) == chunks
+    assert 2 in marker_counts.values(), marker_counts
+    assert 1 in marker_counts.values(), marker_counts
+
+
+@pytest.mark.asyncio
+async def test_synthesis_no_progress_terminates_and_returns_labeled_partial(caplog):
+    def _map(messages, payload):
+        ids = _ids_in(payload)
+        return f"S{ids[0]:02d}" + "S" * 2980
+
+    p1 = _ScriptedProvider(
+        "p1", model="m1", map_reply=_map, merge_reply="Z" * 3000,
+    )
+    manager = _make_manager([p1])
+    caplog.set_level(logging.INFO, logger="backend.services.history_ai_service")
+    result = await _summarize(manager, _FakeClient(_conversation(8)), 8)
+
+    assert result.success is True
+    assert result.data["partial"] is True
+    assert result.data["synthesis_status"] == "partial"
+    assert result.data["synthesis_error"] == "no_progress"
+    assert "Partial summary" in result.message
+    assert "final merge" in result.message
+    positions = sorted(
+        (marker, result.message.index(marker))
+        for marker in set(re.findall(r"S\d{2}", result.message))
+    )
+    by_position = [marker for marker, _pos in sorted(positions, key=lambda item: item[1])]
+    assert by_position == sorted(by_position)
+    assert len(_map_calls(p1)) == result.data["chunks"]
+    merges = [c for c in p1.calls if c["kind"] == "merge"]
+    assert 0 < len(merges) <= history_ai_service.LARGE_CONTEXT_MAX_SYNTHESIS_CALLS
+    logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "AI_LARGE_CONTEXT_PARTIAL" in logs
+    trace_lines = [
+        rec.getMessage() for rec in caplog.records
+        if "AI_LARGE_CONTEXT_TRACE" in rec.getMessage()
+    ]
+    assert trace_lines
+    assert "outcome=partial" in trace_lines[-1]
+    assert "synthesis_status=partial" in trace_lines[-1]
+
+
+@pytest.mark.asyncio
+async def test_fallback_disabled_and_untested_models_excluded_from_synthesis():
+    p1 = _ScriptedProvider("p1", model="m1", map_reply="S" * 1200)
+    p2 = _ScriptedProvider("p2", model="m2", map_reply="S" * 1200)
+    untested = _ScriptedProvider("p3", model="m3", map_reply="S" * 1200)
+    manager = _make_manager(
+        [p1, p2, untested],
+        candidates={"p1": ["m1"], "p2": ["m2"]},
+        active="p1",
+    )
+    manager.apply_fallback_settings({"enabled": False})
+    result = await _summarize(manager, _FakeClient(_conversation(16)), 16)
+
+    assert result.success is True
+    assert result.message == "FINAL"
+    assert p2.calls == [] and untested.calls == []
+    merges = [c for c in p1.calls if c["kind"] == "merge"]
+    assert len(merges) >= 2
+    assert len(_map_calls(p1)) == result.data["chunks"]
+
+
+@pytest.mark.asyncio
+async def test_partial_summary_is_chronological_labeled_and_keeps_chunks(caplog):
+    def _map(messages, payload):
+        ids = _ids_in(payload)
+        return "SUM" + ",".join(str(mid) for mid in ids)
+
+    def _fail_merges(p, model, kind, payload, index):
+        if kind == "merge":
+            return {
+                "failure_type": "auth", "http_status": 401,
+                "error": "invalid api key",
+            }
+        return False
+
+    p1 = _ScriptedProvider("p1", model="m1", map_reply=_map, fail_when=_fail_merges)
+    p2 = _ScriptedProvider("p2", model="m2", map_reply=_map, fail_when=_fail_merges)
+    manager = _make_manager([p1, p2])
+    caplog.set_level(logging.INFO, logger="backend.services.history_ai_service")
+    result = await _summarize(manager, _FakeClient(_conversation(24)), 24)
+
+    assert result.success is True
+    assert result.data["partial"] is True
+    assert result.data["synthesis_status"] == "partial"
+    assert result.data["synthesis_error"] == "auth"
+    assert "Partial summary" in result.message
+    assert "final merge" in result.message
+    chunks = result.data["chunks"]
+    assert chunks > 1
+    map_calls = [c for p in (p1, p2) for c in _map_calls(p)]
+    assert len(map_calls) == chunks
+    merge_calls = [c for p in (p1, p2) for c in p.calls if c["kind"] == "merge"]
+    assert len(merge_calls) == 2
+    assert max(c["ended"] for c in map_calls) <= min(
+        c["started"] for c in merge_calls
+    ), "synthesis failure must never restart chunk processing"
+    sums = re.findall(r"SUM[\d,]+", result.message)
+    assert len(sums) == chunks
+    first_ids = [int(item[3:].split(",")[0]) for item in sums]
+    assert first_ids == sorted(first_ids)
+    assert any(
+        "AI_LARGE_CONTEXT_PARTIAL" in rec.getMessage() for rec in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_small_request_stays_on_existing_single_call_path(caplog):
+    p1 = _ScriptedProvider("p1", model="m1")
+    manager = _make_manager([p1])
+    caplog.set_level(logging.INFO, logger="backend.services.history_ai_service")
+    result = await _summarize(manager, _FakeClient(_conversation(3, size=20)), 3)
+
+    assert result.success is True
+    assert len(p1.calls) == 1
+    assert p1.calls[0]["kind"] == "map"
+    assert result.data.get("large_context") is None
+    assert "AI_LARGE_CONTEXT" not in "\n".join(
+        rec.getMessage() for rec in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_partial_summary_and_confirmed_delivery_keep_separate_status(
+    monkeypatch, caplog,
+):
+    from backend.bot.handlers import ai_unified
+    from backend.ai.tools.delivery import DeliveryResult
+
+    class _Engine:
+        provider_manager = MagicMock()
+
+        async def execute(self, request, status_callback=None):
+            return EngineResult(
+                success=True, provider="test", model="m", latency=0.01,
+                response="Partial summary: final merge failed",
+                metadata={
+                    "provider_call_count": 1, "retry_count": 0,
+                    "tool_call_count": 1, "finish_state": "text",
+                    "request_id": request.request_id,
+                    "tool_results": [{
+                        "tool_name": "summarize_history",
+                        "success": True,
+                        "message": "Partial summary: final merge failed",
+                        "data": {"partial": True, "synthesis_status": "partial"},
+                    }],
+                },
+            )
+
+    monkeypatch.setattr(ai_unified, "_get_engine", lambda: _Engine())
+    monkeypatch.setattr(ai_unified, "_restore_config", AsyncMock())
+    monkeypatch.setattr(ai_unified, "_load_telegram_chat_context", AsyncMock(return_value=None))
+    deliver = AsyncMock(return_value=DeliveryResult(True, 1, 1))
+    monkeypatch.setattr("backend.ai.tools.delivery.deliver_response", deliver)
+    caplog.set_level(logging.INFO)
+
+    event = MagicMock()
+    event.chat_id = -100
+    event.message.id = 5
+    event.edit = AsyncMock()
+    event.reply = AsyncMock()
+    await ai_unified._execute_ai(event, OWNER, "summarize", "Nova", "UTC")
+    snapshot = ai_latency.recent(1)[0]
+    meta = snapshot["meta"]
+
+    assert meta["provider_success"] is True
+    assert meta["delivery_confirmed"] is True
+    assert meta["delivery_outcome"] == "confirmed"
+    assert meta["synthesis_status"] == "partial"
+    assert meta["partial_summary"] is True
+    delivery_lines = [
+        rec.getMessage() for rec in caplog.records
+        if "stage=telegram_response" in rec.getMessage()
+    ]
+    assert delivery_lines
+    assert "delivery_confirmed=True" in delivery_lines[-1]
+    assert "synthesis_status=partial" in delivery_lines[-1]

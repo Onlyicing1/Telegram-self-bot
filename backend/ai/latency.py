@@ -129,6 +129,15 @@ ALLOWED_META_KEYS = frozenset({
     "retry_reasons",
     "provider_limits",
     "synthesis_status",
+    "synthesis_error",
+    "partial_summary",
+    "estimated_output_tokens",
+    "cooldown_s",
+    "remaining_s",
+    "reduction_depth",
+    "group_count",
+    "group_size",
+    "target_budget",
     "split_depth",
 })
 

@@ -1431,3 +1431,138 @@ AI_LATENCY_TRACE id=9f3a1c7d2e40 outcome=success total_ms=1619.8 stage_count=11 
   change and confirmed Telegram final-message delivery remain unverified.
 - `tests/test_model_tester.py` could not be collected here because the offline
   environment lacks `fastapi`; other Model Testing result/snapshot tests ran.
+
+## 14. Resilient adaptive synthesis and labeled partial delivery (2026-12-25)
+
+### Evidence and proven root causes (production request `2b5fcac5aa9d`)
+
+- Reported production evidence: ~53,928 input tokens, 11 chunks; all 11 chunks
+  eventually succeeded through dynamic reassignment, but hierarchical synthesis
+  then failed with `context_length` and `rate_limit` errors across the eligible
+  models. Total runtime was ~77s, Telegram delivery was skipped, and delivery
+  was not confirmed. The subsequent Model Testing run was not assumed to fix
+  synthesis.
+- **Learned context limits were lost between stages.** `model_budget` reductions
+  after a `context_length` failure were local to ONE `_execute_large_batches`
+  call. The synthesis stage started fresh from the static safe budget, so a
+  model that had already rejected an oversized chunk could be sent an oversized
+  synthesis payload again. 404/auth exclusions were also local to each queue
+  call. Verified in source.
+- **Synthesis sizing did not use full per-model synthesis budgets.** The final
+  merge decision compared the payload with the maximum map budget across the
+  static pool and ignored the reduce system prompt and reserved output tokens in
+  that comparison. Hierarchical batching likewise targeted the maximum static
+  budget, not the budgets of currently available compatible models. A payload
+  could therefore be too large for the actually available model or be refused
+  instead of being split earlier. Verified in source.
+- **Rate-limit recovery could not wait past the 10s chunk cap.** Provider default
+  cooldown is 60s. After chunks spent 429 failures, synthesis could find every
+  candidate cooling down; its shared wait cap (10s) was shorter than the
+  cooldown, so it failed even with request deadline budget remaining. Verified
+  from constants and queue code.
+- **Synthesis failure discarded completed work.** `_summarize_large` re-raised any
+  synthesis error and `summarize_history` returned `success=False` with no text,
+  discarding all successful chunk summaries instead of delivering a labeled
+  partial result. Verified in source.
+- **No-progress/no-total-request detection.** Hierarchical merging had a
+  4-level depth cap but no total synthesis request bound and no check that a
+  reduction level actually reduced the outputs. Verified in source.
+- Raw Render/provider logs were not available in this workspace, so the exact
+  per-call model sequence and provider error payloads for `2b5fcac5aa9d` remain
+  unverified. The code-level causes above are proven; the ordering of failures
+  is inferred from the reported categories and is not claimed as observed.
+
+### Implementation
+
+- `backend/services/history_ai_service.py`:
+  - Added request-scoped `_LargeContextState` shared by the chunk stage, final
+    synthesis and every reduction level. Learned model input budgets and
+    404/auth exclusions persist across stages; chunk processing is never
+    restarted. `_execute_large_batches` accepts optional state, synthesis budget
+    overrides, a request-deadline-only wait mode for synthesis, a total call
+    limit and group-size metadata while remaining the single dynamic queue.
+  - Added `_model_synthesis_payload_tokens`: per-model synthesis input budget
+    derived from that model's context limit minus the actual reduce system
+    prompt and reserved output tokens, with the same 15% safety margin and any
+    learned reduction. No oversized synthesis payload is assigned to a known
+    incompatible model.
+  - Reworked `_synthesize_large`: final single merge only when a compatible
+    candidate's full budget fits; otherwise chronologically split intermediate
+    summaries into token-bounded groups sized for currently eligible compatible
+    models, reduce groups through the same dynamic queue, then merge reduced
+    outputs. Rate limits reassign or wait within the remaining request deadline
+    using existing ProviderManager cooldowns; context-length errors reduce that
+    model's learned budget and split/retry through the queue. Bounded by
+    4 reduction levels, 3 attempts per item, total synthesis request limit,
+    queue call/split limits and the request deadline, with explicit no-progress
+    detection when outputs do not shrink.
+  - Partial fallback: when complete synthesis still fails after all chunks
+    succeeded, `_assemble_partial_summary` builds a clearly labeled
+    `Partial summary` from every successful chunk summary in chronological
+    order, states the merge failure category, and never claims a complete
+    merge. No failed section is silently omitted. The result carries
+    `partial=true`, `synthesis_status=partial` and `synthesis_error`.
+  - Observability: synthesis stage logs (`AI_LARGE_CONTEXT_SYNTHESIS`, `_DONE`,
+    `_PARTIAL`, `_WAIT`) include request id, stage, group count/sizes,
+    estimated input/output tokens, target budget, provider/model calls,
+    reduction depth, retry reason, cooldown seconds, remaining budget and
+    synthesis/hierarchical status without logging content or credentials.
+  - Preserved the existing capacity refusal when no Model Testing candidate is
+    available and the legacy single-request path is over capacity.
+- `backend/ai/latency.py`: allow-listed `synthesis_error`, `partial_summary`,
+  `estimated_output_tokens`, `cooldown_s`, `remaining_s`, `reduction_depth`,
+  `group_count`, `group_size`, `target_budget`.
+- `backend/bot/handlers/ai_unified.py`: reads synthesis status from the
+  completed `summarize_history` tool result, records `synthesis_status` /
+  `partial_summary` separately from delivery, and logs final delivery
+  confirmation/outcome with synthesis status. Provider success, synthesis
+  failure and Telegram delivery failure remain distinct.
+
+### Tests and results
+
+- `tests/test_large_context_processing.py` expanded from 34 to **44 tests** with
+  10 new regressions covering: all chunks succeed then synthesis fails once and
+  recovers without rerunning chunks; full per-model synthesis budget and
+  hierarchical reduction; synthesis context-length reduction without repeating
+  the oversized payload; multiple providers returning 429 with bounded wait and
+  recovery; hierarchical dynamic reassignment reusing completed reductions;
+  no-progress bounded termination with labeled partial summary; fallback-disabled
+  and untested model exclusion from synthesis; chronological labeled partial
+  delivery without restarting chunks; small request unchanged; partial summary
+  with confirmed Telegram delivery keeping synthesis and delivery status
+  separate.
+- `tests/test_large_context_processing.py`: **44 passed**.
+- `tests/test_history_capacity.py` + `tests/test_large_context_processing.py`:
+  **62 passed**.
+- Focused regression run (history AI tools, history capacity, latency
+  instrumentation, candidate pool, Model Testing results/snapshot, automatic
+  fallback contract/model, task routing reliability, provider fallback traffic,
+  chat interaction modes, large-context processing): **340 passed**.
+- `python3 -m compileall -q backend tests` and `git diff --check`: passed.
+
+### Remaining verification gaps
+
+- No live Render/Telegram/provider access here; real provider cooldown lengths,
+  actual synthesis payload tokenization versus model limits, production latency
+  and confirmed live Telegram delivery remain unverified.
+- `tests/test_model_tester.py` still cannot be collected offline because
+  `fastapi` is absent; related Model Testing result/snapshot tests passed.
+
+### Concise live verification procedure (1,000-message summary)
+
+1. Confirm Model Testing completed and the eligible tested models are visible in
+   the AI status panel; keep Automatic Fallback in the intended mode.
+2. In a test chat with ~1,000 recent text messages, send `Nova summarize the
+   last 1000 messages` and capture the request id from `AI_EXEC_TRACE`.
+3. Check `AI_LARGE_CONTEXT_ACTIVATED`, `AI_LARGE_CONTEXT_CALL` (chunk and merge
+   stages), `AI_LARGE_CONTEXT_SYNTHESIS`/`_DONE`/`_PARTIAL`/`_WAIT` and
+   `AI_LARGE_CONTEXT_TRACE` for request id, chunk/group counts, budgets, model
+   assignments, retries, cooldowns and remaining time. Confirm no private text
+   appears in logs.
+4. Confirm the Telegram message is either the complete merged summary, or a
+   clearly labeled `Partial summary` with all sections in chronological order
+   and a stated `synthesis_error`.
+5. Confirm `AI_EXEC_TRACE stage=telegram_response` reports
+   `delivery_confirmed=true` and `delivery_outcome=confirmed` only when the
+   Telegram message was actually accepted; a failed delivery must stay
+   `delivery_confirmed=false` while synthesis status remains separate.

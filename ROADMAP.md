@@ -1310,6 +1310,43 @@ Forward fix on `e63a339` for production request `233b79b9abb0` (~52,506 tokens,
 
 ---
 
+## Delivered: Resilient adaptive large-context synthesis (2026-12-25)
+
+Status: **Implemented and offline-tested. Live Telegram/provider verification not performed.**
+
+Forward fix on `bc4127d` for production request `2b5fcac5aa9d` (~53,928 tokens,
+11 chunks all successful, hierarchical synthesis failed with `context_length`
+and `rate_limit` errors, ~77s, delivery skipped/unconfirmed).
+
+- Proven causes: learned context budgets and 404/auth exclusions were local to
+  one queue call and lost before synthesis; synthesis sized one final payload
+  against the maximum static map budget instead of each model's full synthesis
+  budget (reduce system prompt + payload + reserved output); synthesis could not
+  wait past the 10s chunk recovery cap for 60s provider cooldowns; synthesis
+  failures discarded all successful chunk summaries; hierarchy had no total
+  request bound or no-progress detection.
+- Synthesis now shares request-scoped learned budgets/exclusions with chunk
+  processing, computes per-model full synthesis input budgets, and uses the same
+  dynamic queue for final merges and chronological hierarchical groups with
+  provider/model/global concurrency and cooldowns. Rate limits reassign or wait
+  within the request deadline; context-length errors reduce the affected model
+  budget and split/retry; completed reductions and chunk results are never
+  restarted. Depth (4), attempts (3), total synthesis requests, queue splits and
+  runtime are bounded, and no-progress is detected.
+- When complete synthesis is still impossible, a clearly labeled chronological
+  partial summary assembled from all successful chunk summaries is delivered
+  instead of discarding them; no failed section is silently omitted. Provider
+  success, synthesis status (`ok`/`partial`/`failed`) and confirmed Telegram
+  delivery stay separate in logs/metadata.
+- Synthesis logs add request id, stage, group count/sizes, estimated input and
+  output tokens, target budget, provider/model, reduction depth, retry reason,
+  cooldown and remaining budget without message content or credentials.
+- `tests/test_large_context_processing.py` expanded from 34 to **44 tests**;
+  focused 12-file regression run **340 passed**; `compileall` and
+  `git diff --check` passed. No live production success or speedup is claimed.
+
+---
+
 ## Future roadmap: General AI Execution Orchestrator
 
 **Status: APPROVED DIRECTION / DESIGN REQUIRED / NOT IMPLEMENTED.**
