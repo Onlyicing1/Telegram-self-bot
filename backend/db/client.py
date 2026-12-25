@@ -2837,6 +2837,9 @@ _AED_SHARD_PREFIX = "anti_edit_delete_archive_shard:"
 def _bot_settings_get_sync(key: str) -> str | None:
     db = get_db()
     if db is None:
+        if _check_available():
+            logger.error("[SETTINGS_DB] read %s FAILED: Supabase is configured but unavailable", key)
+            return None
         row = _fallback.get("bot_settings", {}).get(key)
         return row if isinstance(row, str) else None
     try:
@@ -2869,6 +2872,9 @@ async def aed_get_document(key: str) -> str | None:
 def _bot_settings_get_state_sync(key: str) -> tuple[str | None, bool]:
     db = get_db()
     if db is None:
+        if _check_available():
+            logger.error("[SETTINGS_DB] read %s FAILED: Supabase is configured but unavailable", key)
+            return None, False
         row = _fallback.get("bot_settings", {}).get(key)
         return (row if isinstance(row, str) else None), True
     try:
@@ -2902,6 +2908,9 @@ async def aed_get_document_state(key: str) -> tuple[str | None, bool]:
 def _bot_settings_put_sync(key: str, value: str) -> bool:
     db = get_db()
     if db is None:
+        if _check_available():
+            logger.error("[SETTINGS_DB] write %s FAILED: Supabase is configured but unavailable", key)
+            return False
         _fallback["bot_settings"][key] = value
         return True
     try:

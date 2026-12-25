@@ -298,71 +298,88 @@ Live Telegram showed the Helper message still at "Working..." with a vertical
 keyboard while the actual search answer appeared as a separate message.
 Source inspection found the causes:
 
-- `chat_interaction.py` sent the Working placeholder as a direct Helper Bot
-  message (`helper.send_message`) and tried to edit it with
-  `helper.edit_message(chat_id, message_id)`; when that final edit was refused
-  the code fell back to `_send_helper_message`, which posts the answer as a NEW
-  message and leaves the Working message behind. Any multi-chunk response was
-  additionally sent as extra messages (`chunks[1:]`).
-- `reply_answer_text`/`_deliver_texts` used the chunked delivery renderer, so an
-  oversized response (for example a long search result) could split across
-  messages instead of fitting one message.
+The merged baseline (`origin/main` `a133a75`, following `cc38d4c`) already
+sent the Working message through `inline_engine.trigger` and edited it through
+the self client. The remaining causes of the observed live behavior were:
+
+- `ReplaceRequestHandle.deliver_success` called
+  `render_replace_answer_chunks(user_message, response_text)` and
+  `_deliver_texts` edited only `chunks[0]` into the inline message while
+  sending every `chunk in chunks[1:]` through `_send_self_fallback` as NEW
+  self-client messages. A long search answer therefore left the Working inline
+  message on the first part (or "Working..." when the in-place edit failed) and
+  posted the remaining result separately. If the final in-place self edit
+  failed, `_send_self_fallback` also sent the answer as a separate message and
+  left the Working message untouched.
+- Sources were never part of the final Replace message body; only a separate
+  Sources view listed them, and the main keyboard tried to expose source URLs
+  directly.
 - `reply_answer_rows` called `builder.add_url(...)` for each source and
   `builder.add_row(...)` for every control; `InlinePanelBuilder.add_url` and
   `add_row` each append a one-button row, producing a stack of full-width
   buttons.
-- The Helper Bot cannot edit messages sent through its inline result after the
-  fact without an inline callback identifier, while the owner's own account
-  can edit its own inline message text (chat/message id) and the Helper Bot
-  can replace the keyboard through the inline callback edit. Separate direct
-  send/edit paths did not use the existing inline query/menu flow at all.
+- `deliver_success` had no single-message fitting path, so there was no way to
+  keep an oversized answer plus source references inside one Telegram message.
 
-### H.2 Fix
+### H.2 Fix (merged with `origin/main` `a133a75`)
 
-- Registered an `ai_reply` inline builder (`backend/bot/handlers/ai_chat_mode.py`)
-  and send the Working message through `inline_engine.trigger(self_client,
-  chat_id, "ai_reply:<request_id>")` — the same inline-query flow panels use.
-  The initial inline result already carries the final compact keyboard, so the
-  same message can keep its keyboard through in-place text edits.
-- `chat_interaction.py` now edits the SAME message for status and final text
-  through the self client (`edit_message(chat_id, message_id, text)`, no
-  separate final message or chunk loop), includes source references in the
-  final message body, and keeps the exact shared RTL presentation/connector
-  layout via `delivery.render_answer_message`. Callback views edit through the
-  Helper Bot's inline callback edit (`event.edit`), with transport-aware
-  fallback; dismissal/failed handoff deletion uses the principal that owns the
-  message (self client for inline messages, helper client for Hybrid direct
-  companion messages).
-- Keyboard: row 1 has `[Sources] [Continue Search] [Answer Is Wrong]` in one
-  horizontal row; row 2 has `[Chat mode] [Dismiss]`. Source URL buttons live in
-  the Sources subview (real stored web records only).
-- Long responses: `build_single_message_text` renders answer + sources into one
-  message within `delivery.SAFE_LIMIT`; when too long it first asks the active
-  provider (`engine.provider_manager.chat`) to summarize while preserving the
-  main answer and findings, appends guaranteed source references, and falls
-  back to a deterministic whole-sentence/line extractive summary (never a
-  blind character cut). It never splits into extra messages.
-- New callbacks `ai_reply_continue` / `ai_reply_wrong` validate owner, click
-  chat, request id, closed state and completed status, claim once per request
-  (`followup_kind` in the existing request record), and send a reply-to-AI
-  follow-up through the canonical outgoing-message AI flow. Hybrid companion
-  records the actual delivered reply message id as `answer_message_id`.
+- Kept the existing `ai_replace` inline builder and inline-query flow
+  (`inline_engine.trigger(self_client, chat_id, "ai_replace:<request_id>")`).
+  The Working inline result already carries the final compact keyboard; the
+  SAME inline message (same chat/message id) is edited in place through the
+  self client `edit_message(chat_id, message_id, text)` without buttons so
+  Telegram keeps the Helper inline keyboard.
+- `ReplaceRequestHandle._deliver_texts` now edits exactly ONE final text into
+  the Working message and has no chunk loop or extra-message delivery. Sources
+  are included in the final message body alongside the answer.
+- `delivery.render_answer_message(..., replace=True)` renders the final Replace
+  text with the EXACT existing Replace quoted-question connector layout
+  (`_replace_question_block` / `_replace_connector` / `_replace_answer_block`:
+  ZWNJ+RLM isolation, directional `┘─`/`└─` elbow, `└`/`┘` marks, shared
+  normalization and durable provenance) without splitting. The Working state
+  keeps `format_replace_status`; Edit/standard presentation is unchanged.
+- `chat_interaction.build_single_message_text` fits answer + appended
+  `Sources` block inside `delivery.SAFE_LIMIT` (4000 UTF-16 units). If too long
+  it first asks the active provider (`engine.provider_manager.chat`) for a
+  summary preserving the main answer and important findings, keeps the source
+  block, then falls back to deterministic whole-line/sentence extractive
+  summarization (first units = main answer, bullets prioritized, `…` marker);
+  it never splits into extra messages or blindly cuts characters.
+- `reply_answer_rows` now emits two compact rows: row 1
+  `[Sources] [Continue Search] [Answer Is Wrong]`, row 2
+  `[Chat mode] [Dismiss]`. Continue Search / Answer Is Wrong views also use one
+  compact 3-button row. Main answer rows carry no URL buttons; the paginated
+  Sources view exposes real stored `web_search`/`web_fetch` URLs.
+- Existing callback behavior is preserved: `ai_reply_sources`,
+  `ai_reply_view`, `ai_reply_set_mode`, `ai_reply_close`, `ai_reply_continue`,
+  `ai_reply_wrong` still validate owner, click chat, request id, final message
+  id and closed state and edit the same message through the callback event's
+  inline edit path. Direct fallback without an event edits Replace inline
+  messages through the self client and Hybrid companion messages through the
+  Helper Bot. Dismiss/failed-handoff cleanup uses the matching owner principal.
+- Hybrid companion keeps the compact keyboard and records the actual delivered
+  reply message id in `answer_message_id` (passed by `ai_unified.py`);
+  `deliver_success` receives `engine=engine` for provider summarization.
 - Fallbacks preserved: registration/inline-send failure keeps the original and
   falls back to Edit; handoff write failure deletes the Working inline message
   and keeps the original; only an in-place final edit failure uses the
-  failure-only self-client send, and the prompt remains in the registry.
+  failure-only self-client fallback send, with the prompt kept in the registry.
+- Merge preserved unrelated remote work unchanged (`backend/ai/content_language.py`,
+  `backend/bot/handlers/ai.py`, `backend/db/client.py`,
+  `backend/runtime/supervisor.py` and the Helper peer resolution/logging
+  fixes); no history rewrite.
 
 ### H.3 Validation
 
-- `tests/test_chat_interaction_modes.py`: **33 passed** (added tests for inline
-  builder/Working result, exact Working message edit id and no separate final
-  message, compact 3+2 button rows, RTL connector + source inclusion,
+- `tests/test_chat_interaction_modes.py`: **43 passed** (covers the merged
+  remote suite plus new tests for compact 3+2 keyboard rows, single in-place
+  edit path with no separate final message, exact RTL layout + sources,
   provider-summarized and deterministic-fallback long answers within one
-  message, follow-up validation/idempotency, and updated Replace/Hybrid tests).
+  message, callbacks/reload/Hybrid integration).
 - Focused/regression batch (6 files: chat interaction, AI presentation
   redesign, save reply panel edit, save success panel, delete panel ownership,
-  task wizard bridge): **182 passed**.
-- Full suite `.venv/bin/python -m pytest -q --asyncio-mode=auto`: **8,725
-  passed, 27 skipped** in **213.72s** (exit 0).
-- `compileall` and `git diff --check`: see report below; no live Telegram
-  verification was performed.
+  task wizard bridge): **192 passed**.
+- Full suite `.venv/bin/python -m pytest -q --asyncio-mode=auto`: **8,735
+  passed, 27 skipped** in **204.09s** (exit 0).
+- `compileall` and `git diff --check`: verified after final edits; no live
+  Telegram verification was performed.

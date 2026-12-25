@@ -1,3 +1,258 @@
+# Implementation Report — Replace Mode Inline Flow and RTL Layout (2026-12-25)
+
+**Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)
+
+**Baseline:** `origin/main` `99fe5c0cb4c02c8e00bb0afd7074a729c7ff5f8d`
+
+**Status:** Replace mode switched to the existing Helper Bot inline menu flow,
+rendered with the exact RTL connector layout and native inline buttons. Focused
+checks pass locally. Live Telegram verification was not performed. No database
+schema, Supabase write, RLS, migration history, production data, secret, Render
+change, deployment or manual restart was made.
+
+## 1. Replace now uses the working inline menu flow
+
+- Direct Helper channel sending in Replace mode is removed. The Self-Bot issues
+  the inline query through `backend.helper.inline_engine.trigger` for the
+  registered `ai_replace:<request_id>` builder, clicks the first Helper result,
+  and captures the resulting message's actual chat and message id. This is the
+  same inline query/click mechanism every existing menu panel uses.
+- The Helper Bot is the inline result's via_bot and owns the native inline
+  keyboard. The Self-Bot deletes the original prompt only after the inline
+  handoff succeeds and is persisted. Inline failure keeps the original prompt
+  and falls back to normal Edit mode.
+- Progress and final text edits use the Self-Bot on the inline message it sent,
+  with no `buttons` argument, so the Helper Bot keyboard already attached by
+  the inline result is preserved. No direct Helper channel send/edit is made
+  for Replace.
+- Callback views now edit through the callback event's existing Helper inline
+  edit path instead of direct Helper channel edits. Ownership validation
+  (`_record_allowed`: request id, owner, click chat, exact Helper message id,
+  and rejection of the user's original message id) is unchanged. Dismiss deletes
+  the inline message with the Self-Bot that sent it; Hybrid companion frames keep
+  their Helper-owned transport.
+
+## 2. Exact rendered layout and buttons
+
+- Replace success renders the quoted-question connector layout:
+
+  ```
+  \u200c\u200f│ {user_question}\u2069
+  \u200c\u200f│\u2069
+  \u200c\u200f┘─ {ai_answer}\u2069
+  ```
+
+  The RTL lines use the exact ZWNJ + RLM anchor and PDI terminator. The
+  question keeps every line, the connector stays `┘─` (never reversed), and the
+  answer's paragraphs, lists and line breaks are preserved with four-space
+  continuation indentation and RTL-safe marks on every line. The shared
+  markdown list/quote/heading renderer no longer consumes a preceding blank
+  line, so paragraph-to-list breaks survive.
+- The inline result attaches native Telegram inline keyboard buttons to the
+  same message: `Sources`, `Continue Search`, and `Answer Is Wrong`, bound to
+  the existing `ai_reply_*` callback actions and request ownership validation.
+- The existing Edit/Hybrid presentation formatter is untouched.
+
+## 3. Files changed
+
+- `backend/ai/chat_interaction.py` (inline query/click handoff, Self-Bot text
+  edits and dismiss, callback event edits, exact Replace panel rendering)
+- `backend/ai/tools/delivery.py` (`format_replace_status`,
+  `render_replace_answer_chunks`, paragraph/list break preservation)
+- `backend/bot/handlers/ai_chat_mode.py` (`ai_replace` inline builder, callback
+  event wiring)
+- `tests/test_chat_interaction_modes.py` (inline-flow fakes and updated/added
+  regression tests, including exact RTL layout and multiline Persian output)
+- `IMPLEMENTATION_REPORT.md` (this section)
+
+## 4. Checks
+
+- `tests/test_chat_interaction_modes.py`, `tests/test_language_contract.py`,
+  `tests/test_ai_presentation_redesign.py`, `tests/test_ai_provenance.py`,
+  `tests/test_09_reply_to_ai.py`, `tests/test_helper_callback_receipt.py`,
+  `tests/test_save_reply_panel_edit.py`, `tests/test_callback_latency_burst.py`:
+  **246 passed** (exit 0).
+- `compileall -q backend tests` and `git diff --check`: pass.
+- No live Telegram check was performed in this workspace; the rendered text
+  and keyboard rows are verified through the actual inline builder and
+  callback handlers in tests, not a live client.
+
+---
+
+# Implementation Report — Replace Interaction Flow Fix (2026-12-24)
+
+**Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)
+
+**Baseline:** `origin/main` `f1ba9236d076c19f691fb8098b77239a4d81d59e`
+
+**Status:** Replace interaction flow fixed locally, tested and documented. No
+database schema, Supabase write, RLS, migration history, production data,
+secret, Render change, deployment or manual restart was made. Live Telegram
+verification was not performed.
+
+## 0. Replace interaction flow fix (this change)
+
+- Peer resolution was necessary but not sufficient. The flow still had two
+  Helper messages: it sent a placeholder, then sent a second final Helper
+  message and deleted the placeholder. The session and buttons bound to the
+  later message, so the newly created Helper message was not the single
+  interaction surface. The placeholder was also not tracked by the session
+  registry at creation time.
+- The flow now creates ONE new Helper message through the Helper Bot client,
+  captures its actual `chat_id` and `message_id`, binds the interaction
+  session to that exact message immediately, and uses that message for every
+  progress edit and for the final response edit. `Sources`,
+  `Continue Search`, and `Answer Is Wrong` are attached to that same final
+  Helper message.
+- The original user command is deleted by the Self-Bot only after the Helper
+  handoff succeeds and is persisted. Helper sending failure keeps the original
+  command and falls back to normal Edit mode.
+- Ownership guards keep the user's original `message_id` separate from the
+  Helper message id: Helper sends reject a result that reuses the user id,
+  helper-message lists filter it out, and callbacks reject the user's original
+  id even in the correct chat. Helper edits and deletes use only the captured
+  Helper coordinates; the Self-Bot deletes the original command.
+- Successful Helper sends log ids only (`request`, `stage`, actual `chat` and
+  `msg`, `peer_kind`), and handoff logs `helper_msg` and `user_msg` separately,
+  so a live check can confirm the new Helper message exists before callbacks
+  are investigated. No prompt, message content, credentials or exception text
+  is logged.
+- Peer handling now also covers marked basic-group and user ids. Telegram's
+  zero access hash rule for bots is used for channels/supergroups and users
+  without a cached access hash.
+- Regression tests cover distinct user and Helper message ids, session binding
+  at handoff, final edits on the Helper message, callback rejection of the user
+  id, reuse of the user id by a Helper result falling back to Edit, and safe
+  failure logs. Focused suites `tests/test_chat_interaction_modes.py` and
+  `tests/test_language_contract.py`: **73 passed** (exit 0);
+  `compileall -q backend tests` and `git diff --check` pass.
+
+---
+
+# Implementation Report — Live Helper Replace Failure Fix (2026-12-24)
+
+**Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)
+
+**Baseline:** `origin/main` `2cefe45b8b6ebcd38f26e8aa266120f5618ac8d6`
+
+**Status:** root cause fixed locally, tested, and documented. No database
+schema, Supabase write, RLS, migration history, production data, secret,
+Render change, deployment, or manual restart was made. Live Telegram
+verification was not performed.
+
+## 1. Live failure and exact root cause
+
+Live Render evidence:
+
+- `AI_CHAT_MODE chat=-1003519098524 override=replace`
+- `[AI_INTERACTION] helper send failed: ValueError`
+- `AI_RESPONSE_SEND_START/END` then delivered through Self-Bot; neither the
+  original prompt deletion nor a new Helper final message with buttons occurred.
+
+Trace of the current code:
+
+- `_execute_ai` resolved the chat snapshot as `replace` and called
+  `chat_interaction.begin_replace_request` before starting the AI request.
+- `begin_replace_request` registered the prompt record, then called
+  `_send_helper_message(chat_id=-1003519098524, ...)` for the Helper placeholder.
+- `_send_helper_message` passed the raw marked supergroup id to
+  `helper.send_message(chat_id, ...)`. The Helper Bot is a bot account using a
+  Telethon `StringSession`, which persists no entities. Telethon's
+  `get_input_entity` therefore tried `channels.GetChannels` for a PeerChannel
+  without a local access hash, got no usable channel, and raised
+  `ValueError` (`Could not find the input entity for PeerChannel`).
+- `_send_helper_message` caught that `ValueError`, logged only its type, and
+  returned `None`; `begin_replace_request` marked the record failed and
+  returned `None`. `_execute_ai` then fell back to Edit mode, so the AI
+  request still succeeded and Self-Bot edited the original prompt in place.
+- The failure was in Helper peer resolution during placeholder send, not in
+  Supabase or another connection. The same raw-id peer problem also affected
+  Helper `edit_message` and `delete_messages` for supergroups.
+
+## 2. Fix
+
+- `backend/ai/chat_interaction.py::_helper_peer` converts marked channel /
+  supergroup ids (`-100...`) to an explicit `InputPeerChannel(channel_id,
+  access_hash=0)` and passes that peer to every Helper `send_message`,
+  `edit_message`, and `delete_messages` call. Telegram's peer contract uses
+  the zero access hash for bots without a locally cached access hash; access
+  hashes from the Self-Bot session are account-bound and are not reused for
+  the Helper Bot. Basic groups and private-chat user ids keep their existing
+  Telethon resolution path.
+- Added `_sanitized_traceback` and `_log_stage_failure`: failure logs now carry
+  the request id, handoff stage, exception type, exception-type chain, and a
+  bounded frame-only traceback (`file.py:line:function`). They never log
+  exception messages, credentials, session strings, or message contents.
+  Stages cover registry load, registration, peer resolution, placeholder
+  send, handoff persist/cleanup, original delete, final Helper send/edit,
+  final-id persist, placeholder delete, status edits, extra chunks, fallback
+  send/edit, session attach, hybrid companion, and callback view edits/dismiss.
+- Replace ordering, ownership and fallback safety are unchanged: register →
+  send Helper placeholder → persist handoff → delete original prompt only
+  after a successful handoff; on success the final answer is a NEW Helper
+  message with `Sources`, `Continue Search`, and `Answer Is Wrong` bound to
+  that exact `final_message_id`; the placeholder is deleted only after the
+  final send and final-id persistence. Helper failure keeps the original and
+  preserves the Edit/self fallback.
+- Settings persistence was not changed: interaction mode still uses
+  `ai_chat_interaction_mode:v1` and content language uses
+  `ai_content_language:v1` through the existing `bot_settings` document
+  helpers. No schema, RLS, migration history, or production data was touched.
+
+## 3. Files changed
+
+- `backend/ai/chat_interaction.py` (peer resolution for Helper RPCs; safe
+  request/stage/trace logging across handoff stages)
+- `tests/test_chat_interaction_modes.py` (Telethon-like fake peer failure;
+  4 new regression tests)
+- `IMPLEMENTATION_REPORT.md` (this section)
+
+## 4. Tests and exact results
+
+- Telethon check: `TelegramClient(StringSession(), ...).get_input_entity(
+  InputPeerChannel(3519098524, access_hash=0))` returns the input peer without
+  a network call; the raw marked id fails without an entity cache.
+- Focused suites `tests/test_chat_interaction_modes.py` and
+  `tests/test_language_contract.py`: **70 passed** (exit 0). Includes the new
+  regression tests:
+  - live supergroup `-1003519098524` Replace end to end through a fake that
+    raises Telethon's `ValueError` for raw channel ids; placeholder and final
+    Helper sends, edits and deletes all use `InputPeerChannel(3519098524, 0)`;
+    original prompt deleted; final Helper message differs from the placeholder
+    and carries Sources / Continue Search / Answer Is Wrong; exact chat and
+    message callback validation still rejects wrong chat and the old
+    placeholder id.
+  - helper failure log contains request id, `stage=placeholder_send`,
+    `exc=ValueError`, `peer_kind=channel_zero_hash`, and sanitized frames, and
+    contains neither the injected secret nor the prompt text/exception text.
+  - final Helper send failure logs `stage=final_helper_send` with the same
+    request id and keeps the placeholder and registry prompt.
+  - peer-resolution failure logs `stage=helper_peer_resolve` without logging
+    the exception message or message body.
+- Settings persistence verified separately by the existing focused tests in
+  the same suites (chat mode document reload/override/inherit/fail-closed,
+  content language reload/settings action/write failure, startup restore, and
+  configured-Supabase fail-closed). **No Supabase schema/RLS/migration/data
+  change was made.**
+
+## 5. Remaining live checks (not performed here)
+
+- Deploy and send a real AI request in chat `-1003519098524` with Replace
+  enabled. Verify the Helper Bot can resolve/send in that supergroup with its
+  zero-hash peer: the Helper Bot must be a member with send permission (and
+  the owner's account must have delete permission for the original prompt).
+  If membership or permission is missing, the new log will show the actual
+  Telegram RPC exception type/trace and the safe Edit fallback remains.
+- Confirm the live Helper message shows `Sources`, `Continue Search`, and
+  `Answer Is Wrong` on that exact message, that the original prompt is deleted
+  only after the Helper placeholder exists, and that callbacks still reject
+  wrong chat/message/owner.
+- Confirm the saved interaction mode and content language survive a real
+  restart and that automatic summary language remains as stored.
+- No deployment or live Telegram/Supabase check was run from this workspace.
+
+---
+
 # Implementation Report — Per-Chat AI Interaction Modes (2026-12-20)
 
 **Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)
@@ -145,7 +400,10 @@ Supabase change, new table/column, or `DATABASE_ARCHITECTURE.md` edit was made.
 
 **Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)
 
-**Inspected baseline:** `origin/main` `cc38d4c510292edd4d72cc3ef68d35f6fb155bda`
+**Baseline:** `origin/main` `a133a75` (merged into this branch; prior base
+`cc38d4c`). Unrelated remote work (`content_language.py`, AI settings,
+`db/client.py`, supervisor startup restore, Helper peer resolution/logging)
+was preserved unchanged. No history was rewritten.
 
 **Status:** implemented, tested, and documented locally. No database/SQL,
 Supabase change, Render configuration change, deployment, second executor,
@@ -155,59 +413,73 @@ verified here.
 
 ## 1. Root causes proven in source
 
-- The Replace Working message was a direct Helper Bot message and its final
-  edit used `helper.edit_message(chat_id, message_id)`; when that was refused,
-  `_send_helper_message` sent the final answer as a NEW message and left the
-  Working message untouched. Multi-chunk answers were always sent as extra
-  messages (`chunks[1:]`).
-- `reply_answer_rows` used `add_url` per source and `add_row` per control;
-  both `InlinePanelBuilder` methods create a one-button row, so every button
-  was full-width and stacked vertically.
-- The Replace path bypassed the existing inline-query/menu flow and used the
-  chunked renderer instead of fitting one message.
+- On the merged baseline, `ReplaceRequestHandle.deliver_success` called
+  `render_replace_answer_chunks`, and `_deliver_texts` edited only `chunks[0]`
+  into the inline Working message while sending every `chunks[1:]` through
+  `_send_self_fallback` as NEW messages. Long search answers therefore posted
+  the remaining result separately and left the Working inline message on the
+  first part; if the in-place self edit failed, the fallback posted a separate
+  message and left "Working..." untouched.
+- Sources were not included in the final Replace message body; only the
+  Sources subview listed them, and the main keyboard exposed source URLs
+  directly. `reply_answer_rows` used `add_url` per source and `add_row` per
+  control; both create a one-button row, so every button was full-width and
+  stacked vertically.
+- There was no single-message fitting/summarization path for oversized
+  answers.
 
 ## 2. Changes
 
-- **Inline Working flow** (`backend/ai/chat_interaction.py`,
-  `backend/bot/handlers/ai_chat_mode.py`): registered the `ai_reply` inline
-  builder and send the Working message through `inline_engine.trigger` (the
-  existing inline-query flow used by panels). The initial inline result
-  carries the final compact keyboard; the SAME message (same chat/message id)
-  is edited in place for status and final text through the self client
-  (`edit_message(chat_id, message_id, text)`, keyboard preserved). No final
-  message is sent on the normal path and no chunk loop exists.
-- **Final content** (`backend/ai/tools/delivery.py`,
-  `backend/ai/chat_interaction.py`): added `render_answer_message` (shared
-  normalization + exact RTL-aware question/answer connector layout +
-  provenance, no splitting). The final message includes answer text AND source
-  references from real `web_search`/`web_fetch` records. Oversized text is
-  summarized to fit ONE Telegram-sized message (`delivery.SAFE_LIMIT`): active
-  provider summarization first (`engine.provider_manager.chat`), deterministic
-  whole-sentence/line extractive fallback second, with source references
-  always appended. No blind truncation and no extra messages.
+- **Single in-place message** (`backend/ai/chat_interaction.py`): kept the
+  existing `ai_replace` inline builder and `inline_engine.trigger` flow. The
+  initial inline result carries the final compact keyboard; the SAME inline
+  message (same chat/message id) is edited for status and final text through
+  the self client (`edit_message(chat_id, message_id, text)`, no buttons so
+  Telegram preserves the Helper inline keyboard). `_deliver_texts` now edits
+  exactly ONE final text and has no chunk loop or extra-message delivery.
+- **Exact Replace layout + sources** (`backend/ai/tools/delivery.py`,
+  `backend/ai/chat_interaction.py`): `render_answer_message(..., replace=True)`
+  now renders the exact Replace quoted-question connector layout
+  (`_replace_question_block` / `_replace_connector` / `_replace_answer_block`:
+  ZWNJ+RLM isolation, directional `┘─`/`└─` elbow, `└`/`┘` marks, shared
+  normalization and durable provenance) as ONE message. The final body appends
+  a `Sources` block built from stored real `web_search`/`web_fetch` records.
+  `format_replace_status` keeps the exact Working layout; standard Edit
+  presentation is unchanged.
+- **Long responses** (`backend/ai/chat_interaction.py`):
+  `build_single_message_text` fits answer + source block within
+  `delivery.SAFE_LIMIT` (4000 UTF-16 units). When too long it first asks the
+  active provider (`engine.provider_manager.chat`) to summarize while
+  preserving the main answer and findings, keeps the source block, and falls
+  back to deterministic whole-line/sentence extractive summarization (first
+  units = main answer, bullets prioritized, `…` marker). No blind truncation,
+  no extra messages.
 - **Compact keyboard** (`backend/ai/chat_interaction.py`): row 1 =
   `[Sources] [Continue Search] [Answer Is Wrong]`; row 2 =
-  `[Chat mode] [Dismiss]`. Source URL buttons are in the Sources subview and
-  come only from stored real records.
+  `[Chat mode] [Dismiss]`. Continue Search / Answer Is Wrong views also use a
+  compact 3-button row. Main answer rows have no URL buttons; the paginated
+  Sources view exposes the stored URLs.
 - **Callbacks** (`backend/bot/handlers/ai_chat_mode.py`,
-  `backend/ai/chat_interaction.py`): `ai_reply_continue` / `ai_reply_wrong`
-  validate owner, click chat, request id, closed state and completed status,
-  claim once in the request record, and send a reply-to-AI follow-up through
-  the canonical outgoing-message AI flow. Views edit via the Helper Bot's
-  inline callback edit (`event.edit`), with transport-aware fallback. Dismiss
-  and failed-handoff deletion use the owner principal matching the message
-  (self client for inline messages, Helper client for Hybrid companion).
+  `backend/ai/chat_interaction.py`): existing `ai_reply_*` callback behavior is
+  preserved with owner, click-chat, request-id, exact final-message-id and
+  closed-state validation; views edit the same message via the callback
+  event's inline edit path. Direct fallback without an event edits Replace
+  inline messages through the self client and Hybrid companion messages
+  through the Helper Bot. Dismiss and failed-handoff cleanup use the owner
+  principal matching the message (self client for inline Replace, Helper Bot
+  for Hybrid).
 - **Hybrid** (`backend/bot/handlers/ai_unified.py`,
-  `backend/ai/chat_interaction.py`): companion keeps the same compact rows and
-  stores the actual delivered reply message id as `answer_message_id` for
-  follow-up callbacks. Hybrid answer delivery is unchanged.
+  `backend/ai/chat_interaction.py`): companion uses the same compact keyboard;
+  the actual delivered reply message id is stored as `answer_message_id`;
+  `deliver_success` receives `engine=engine` for summarization. Hybrid answer
+  delivery is unchanged.
 - **Fallbacks preserved**: registration or inline Working send failure keeps
-  the original and falls back to Edit; helper-handoff persist failure deletes
-  the Working inline message and keeps the original; only an in-place final
-  edit failure uses the failure-only self-client fallback send, with the
-  prompt kept in the registry.
+  the original and falls back to Edit; handoff persist failure deletes the
+  Working inline message and keeps the original; only an in-place final edit
+  failure uses the failure-only self-client fallback send, with the prompt
+  kept in the registry.
 
-## 3. Files changed
+## 3. Files changed (relative to `origin/main` `a133a75`)
 
 - `backend/ai/tools/delivery.py`
 - `backend/ai/chat_interaction.py`
@@ -216,13 +488,14 @@ verified here.
 - `tests/test_chat_interaction_modes.py`
 - `AGENTS.md`, `INVESTIGATION.md`, `IMPLEMENTATION_REPORT.md`
 - `DATABASE_ARCHITECTURE.md` unchanged (no DB change)
+- Merged remote files above are unchanged relative to `origin/main`
 
 ## 4. Tests and results
 
-- `tests/test_chat_interaction_modes.py`: **33 passed**.
-- Focused/regression batch (6 files): **182 passed**.
-- Full suite `.venv/bin/python -m pytest -q --asyncio-mode=auto`: **8,725
-  passed, 27 skipped** in **213.72s** (exit 0).
+- `tests/test_chat_interaction_modes.py`: **43 passed**.
+- Focused/regression batch (6 files): **192 passed**.
+- Full suite `.venv/bin/python -m pytest -q --asyncio-mode=auto`: **8,735
+  passed, 27 skipped** in **204.09s** (exit 0).
 - `compileall` and `git diff --check`: verified after final edits.
 
 Automated tests use fake/scripted self and Helper clients, the real inline
@@ -235,7 +508,7 @@ rendering or server-side edit/keyboard behavior.
 
 None. No new table/column/migration was added; request records still use the
 existing `ai_chat_interaction_requests:v1` `bot_settings` document (additive
-fields only).
+`answer_message_id` field only).
 
 ## 6. Remaining live verification gaps
 
