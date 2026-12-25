@@ -1,3 +1,53 @@
+# Implementation Report — Replace Interaction Flow Fix (2026-12-24)
+
+**Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)
+
+**Baseline:** `origin/main` `f1ba9236d076c19f691fb8098b77239a4d81d59e`
+
+**Status:** Replace interaction flow fixed locally, tested and documented. No
+database schema, Supabase write, RLS, migration history, production data,
+secret, Render change, deployment or manual restart was made. Live Telegram
+verification was not performed.
+
+## 0. Replace interaction flow fix (this change)
+
+- Peer resolution was necessary but not sufficient. The flow still had two
+  Helper messages: it sent a placeholder, then sent a second final Helper
+  message and deleted the placeholder. The session and buttons bound to the
+  later message, so the newly created Helper message was not the single
+  interaction surface. The placeholder was also not tracked by the session
+  registry at creation time.
+- The flow now creates ONE new Helper message through the Helper Bot client,
+  captures its actual `chat_id` and `message_id`, binds the interaction
+  session to that exact message immediately, and uses that message for every
+  progress edit and for the final response edit. `Sources`,
+  `Continue Search`, and `Answer Is Wrong` are attached to that same final
+  Helper message.
+- The original user command is deleted by the Self-Bot only after the Helper
+  handoff succeeds and is persisted. Helper sending failure keeps the original
+  command and falls back to normal Edit mode.
+- Ownership guards keep the user's original `message_id` separate from the
+  Helper message id: Helper sends reject a result that reuses the user id,
+  helper-message lists filter it out, and callbacks reject the user's original
+  id even in the correct chat. Helper edits and deletes use only the captured
+  Helper coordinates; the Self-Bot deletes the original command.
+- Successful Helper sends log ids only (`request`, `stage`, actual `chat` and
+  `msg`, `peer_kind`), and handoff logs `helper_msg` and `user_msg` separately,
+  so a live check can confirm the new Helper message exists before callbacks
+  are investigated. No prompt, message content, credentials or exception text
+  is logged.
+- Peer handling now also covers marked basic-group and user ids. Telegram's
+  zero access hash rule for bots is used for channels/supergroups and users
+  without a cached access hash.
+- Regression tests cover distinct user and Helper message ids, session binding
+  at handoff, final edits on the Helper message, callback rejection of the user
+  id, reuse of the user id by a Helper result falling back to Edit, and safe
+  failure logs. Focused suites `tests/test_chat_interaction_modes.py` and
+  `tests/test_language_contract.py`: **73 passed** (exit 0);
+  `compileall -q backend tests` and `git diff --check` pass.
+
+---
+
 # Implementation Report — Live Helper Replace Failure Fix (2026-12-24)
 
 **Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)

@@ -530,14 +530,16 @@ async def test_replace_success_uses_helper_and_source_buttons(monkeypatch, _stat
         result=result, event=_Event(), client=client,
     )
     assert delivery.success is True
-    assert len(helper.sent) == 2, "placeholder then final answer as a new Helper message"
-    placeholder_id = helper.sent[0]["id"]
-    final = helper.sent[-1]
-    assert final["id"] != placeholder_id
-    assert delivery.message_ids == (final["id"],)
-    assert handle.helper_message_id == final["id"]
+    assert len(helper.sent) == 1, "one new Helper-owned message is the whole interaction"
+    placeholder = helper.sent[0]
+    placeholder_id = placeholder["id"]
+    assert placeholder_id != MSG
+    assert delivery.message_ids == (placeholder_id,)
+    assert handle.helper_message_id == placeholder_id
+    final = helper.edits[-1]
+    assert final["message_id"] == placeholder_id
     assert "Final" in final["text"] and "answer" in final["text"]
-    assert helper.deleted == [(CHAT, [placeholder_id])]
+    assert helper.deleted == []
     # URL buttons come from the real result records only, plus the required actions.
     urls = _button_urls(final["buttons"])
     assert urls == [
@@ -557,10 +559,13 @@ async def test_replace_success_uses_helper_and_source_buttons(monkeypatch, _stat
     assert [s["url"] for s in record["sources"]] == urls
     assert record["status"] == "completed"
     assert record["prompt"] == PROMPT
-    assert record["helper_message_ids"] == [final["id"]]
-    assert record["final_message_id"] == final["id"]
+    assert record["message_id"] == MSG
+    assert record["helper_chat_id"] == CHAT
+    assert record["helper_message_ids"] == [placeholder_id]
+    assert record["final_message_id"] == placeholder_id
+    assert all(edit["message_id"] != MSG for edit in helper.edits)
     session = lifecycle_mod.get_lifecycle().sessions.get(
-        CHAT, final["id"],
+        CHAT, placeholder_id,
     )
     assert session is not None
 
@@ -608,18 +613,21 @@ async def test_replace_begin_via_execute_ai_happy_path(monkeypatch, _state):
     assert event.edits == []
     assert event.replies == []
     assert helper.sent and "Request" in helper.sent[0]["text"]
-    assert len(helper.sent) == 2
+    assert len(helper.sent) == 1
     placeholder_id = helper.sent[0]["id"]
-    final = helper.sent[-1]
+    assert placeholder_id != MSG
+    final = helper.edits[-1]
+    assert final["message_id"] == placeholder_id
     assert "Hello from replacement" in final["text"]
-    assert helper.deleted == [(CHAT, [placeholder_id])]
+    assert any("Continue Search" in label for label in _button_texts(final["buttons"]))
+    assert helper.deleted == []
     parsed = json.loads(store.docs[chat_interaction.DOCUMENT_KEY])
     record = list(parsed["requests"].values())[-1]
     assert record["status"] == "completed"
     assert record["prompt"] == PROMPT
     assert record["message_id"] == MSG
-    assert record["helper_message_ids"] == [final["id"]]
-    assert record["final_message_id"] == final["id"]
+    assert record["helper_message_ids"] == [placeholder_id]
+    assert record["final_message_id"] == placeholder_id
 
 
 @pytest.mark.asyncio
@@ -738,7 +746,9 @@ async def test_snapshot_mode_is_used_even_if_changed_during_request(
     # helper delivered the answer even though chat mode is now Hybrid.
     assert client.deleted == [(CHAT, [MSG])]
     assert event.replies == []
-    assert helper.sent and "Snapshot answer" in helper.sent[-1]["text"]
+    assert len(helper.sent) == 1
+    assert helper.edits and helper.edits[-1]["message_id"] == helper.sent[0]["id"]
+    assert "Snapshot answer" in helper.edits[-1]["text"]
     assert (await chat_modes.resolve_mode(CHAT))["mode"] == "hybrid"
 
 
@@ -769,8 +779,9 @@ async def test_helper_callbacks_are_chat_bound_validated_and_idempotent(
     handle, helper, _client = await _completed_replace(monkeypatch, _state)
     rid = handle.request_id
     helper_msg = handle.helper_message_id
-    placeholder_id = helper.sent[0]["id"]
+    assert helper_msg == helper.sent[0]["id"] != MSG
     deleted_before_callbacks = list(helper.deleted)
+    assert deleted_before_callbacks == []
     callback_event = _Event(chat_id=CHAT, message_id=helper_msg)
     callback_event.message_id = helper_msg
 
@@ -813,15 +824,16 @@ async def test_helper_callbacks_are_chat_bound_validated_and_idempotent(
     await ai_chat_mode._ai_reply_sources_action(callback_event, f"{rid}:0", CHAT)
     assert "Stored source records: 3" in helper.edits[-1]["text"]
 
-    # Wrong message id in the same chat is rejected for every callback.
-    wrong_event = _Event(chat_id=CHAT, message_id=placeholder_id)
-    wrong_event.message_id = placeholder_id
+    # The user's original message id is rejected for every callback, even
+    # though it is in the same chat and belongs to the same request record.
+    wrong_event = _Event(chat_id=CHAT, message_id=MSG)
+    wrong_event.message_id = MSG
     edits_before_wrong = len(helper.edits)
-    assert await chat_interaction.continue_reply_search(rid, CHAT, placeholder_id) is False
-    assert await chat_interaction.mark_reply_wrong(rid, CHAT, placeholder_id) is False
-    assert await chat_interaction.edit_reply_view(rid, CHAT, placeholder_id, "modes") is False
-    assert (await chat_interaction.set_reply_mode(rid, CHAT, placeholder_id, "edit"))[0] is False
-    assert (await chat_interaction.close_reply_request(rid, CHAT, placeholder_id))[0] is False
+    assert await chat_interaction.continue_reply_search(rid, CHAT, MSG) is False
+    assert await chat_interaction.mark_reply_wrong(rid, CHAT, MSG) is False
+    assert await chat_interaction.edit_reply_view(rid, CHAT, MSG, "modes") is False
+    assert (await chat_interaction.set_reply_mode(rid, CHAT, MSG, "edit"))[0] is False
+    assert (await chat_interaction.close_reply_request(rid, CHAT, MSG))[0] is False
     await ai_chat_mode._ai_reply_continue_action(wrong_event, f"{rid}:", CHAT)
     await ai_chat_mode._ai_reply_wrong_action(wrong_event, f"{rid}:", CHAT)
     assert len(helper.edits) == edits_before_wrong
@@ -888,7 +900,7 @@ async def test_record_owner_mismatch_is_rejected(monkeypatch, _state):
             handle.request_id, CHAT, handle.helper_message_id,
         )
         assert ok is False and "does not belong" in detail
-        assert helper.deleted == [(CHAT, [helper.sent[0]["id"]])]
+        assert helper.deleted == []
     finally:
         inline_engine.set_owner_id(OWNER)
 
@@ -1189,12 +1201,13 @@ async def test_configured_supabase_unavailable_fails_closed_without_memory_fallb
 
 @pytest.mark.asyncio
 async def test_live_supergroup_replace_uses_bot_zero_hash_peer_end_to_end(
-    monkeypatch, _state,
+    monkeypatch, _state, caplog,
 ):
     live_chat = -1003519098524
     helper = _HelperClient(_state.events)
     client = _SelfClient(_state.events)
     _install_helper(monkeypatch, helper)
+    caplog.set_level(logging.INFO, logger="backend.ai.chat_interaction")
     event = _Event(chat_id=live_chat, message_id=MSG)
     handle = await chat_interaction.begin_replace_request(
         owner_id=OWNER, chat_id=live_chat, message_id=MSG,
@@ -1203,20 +1216,42 @@ async def test_live_supergroup_replace_uses_bot_zero_hash_peer_end_to_end(
     )
     assert handle is not None
     placeholder = helper.sent[0]
+    placeholder_id = placeholder["id"]
+    assert placeholder_id != MSG
     assert isinstance(placeholder["peer"], tl_types.InputPeerChannel)
     assert placeholder["peer"].channel_id == 3519098524
     assert placeholder["peer"].access_hash == 0
     assert placeholder["chat_id"] == live_chat
     assert client.deleted == [(live_chat, [MSG])]
+    record = await chat_interaction.get_request(handle.request_id)
+    assert record["message_id"] == MSG
+    assert record["helper_chat_id"] == live_chat
+    assert record["helper_message_ids"] == [placeholder_id]
+    log_text = "\n".join(item.getMessage() for item in caplog.records)
+    assert (
+        f"[AI_INTERACTION] request={handle.request_id} stage=placeholder_send "
+        f"sent chat={live_chat} msg={placeholder_id} peer_kind=channel_zero_hash"
+        in log_text
+    )
+    assert (
+        f"[AI_INTERACTION] request={handle.request_id} stage=helper_handoff ok "
+        f"chat={live_chat} helper_msg={placeholder_id} user_msg={MSG}"
+        in log_text
+    )
+    session = lifecycle_mod.get_lifecycle().sessions.get(
+        live_chat, placeholder_id,
+    )
+    assert session is not None
+    assert lifecycle_mod.get_lifecycle().sessions.get(live_chat, MSG) is None
 
     delivery = await handle.deliver_success(
         user_message=PROMPT, response_text="Live supergroup answer",
         result=_web_result("Live supergroup answer"), event=event, client=client,
     )
     assert delivery.success is True
-    assert len(helper.sent) == 2
-    final = helper.sent[-1]
-    assert final["id"] != placeholder["id"]
+    assert len(helper.sent) == 1, "final response edits the one Helper-owned message"
+    final = helper.edits[-1]
+    assert final["message_id"] == placeholder_id
     assert isinstance(final["peer"], tl_types.InputPeerChannel)
     assert final["peer"].channel_id == 3519098524
     assert final["peer"].access_hash == 0
@@ -1224,34 +1259,36 @@ async def test_live_supergroup_replace_uses_bot_zero_hash_peer_end_to_end(
     assert any("Sources" in label for label in labels)
     assert any("Continue Search" in label for label in labels)
     assert any("Answer Is Wrong" in label for label in labels)
-    assert helper.deleted == [(live_chat, [placeholder["id"]])]
-    assert helper.deleted_peers[0][0] == final["peer"]
+    assert helper.deleted == []
+    assert all(edit["message_id"] != MSG for edit in helper.edits)
 
-    callback = _Event(chat_id=live_chat, message_id=final["id"])
-    callback.message_id = final["id"]
+    callback = _Event(chat_id=live_chat, message_id=placeholder_id)
+    callback.message_id = placeholder_id
     await ai_chat_mode._ai_reply_continue_action(
         callback, f"{handle.request_id}:", live_chat,
     )
-    assert helper.edits[-1]["message_id"] == final["id"]
+    assert helper.edits[-1]["message_id"] == placeholder_id
     assert "Continue Search" in helper.edits[-1]["text"]
     assert isinstance(helper.edits[-1]["peer"], tl_types.InputPeerChannel)
     assert helper.edits[-1]["peer"].access_hash == 0
     await ai_chat_mode._ai_reply_wrong_action(
         callback, f"{handle.request_id}:", live_chat,
     )
-    assert helper.edits[-1]["message_id"] == final["id"]
+    assert helper.edits[-1]["message_id"] == placeholder_id
     assert "Answer Is Wrong" in helper.edits[-1]["text"]
 
     edits_before = len(helper.edits)
     assert await chat_interaction.continue_reply_search(
-        handle.request_id, OTHER_CHAT, final["id"],
+        handle.request_id, OTHER_CHAT, placeholder_id,
     ) is False
     assert await chat_interaction.continue_reply_search(
-        handle.request_id, live_chat, placeholder["id"],
+        handle.request_id, live_chat, MSG,
     ) is False
     assert len(helper.edits) == edits_before
     record = await chat_interaction.get_request(handle.request_id)
-    assert record["final_message_id"] == final["id"]
+    assert record["message_id"] == MSG
+    assert record["final_message_id"] == placeholder_id
+    assert record["helper_message_ids"] == [placeholder_id]
     assert record["original_deleted"] is True
 
 
@@ -1293,6 +1330,58 @@ async def test_helper_failure_logs_safe_request_stage_type_and_trace(
 
 
 @pytest.mark.asyncio
+async def test_final_helper_edit_failure_logs_stage_and_uses_top_up_send(
+    monkeypatch, _state, caplog,
+):
+    helper = _HelperClient(_state.events)
+    client = _SelfClient(_state.events)
+    _install_helper(monkeypatch, helper)
+    handle = await chat_interaction.begin_replace_request(
+        owner_id=OWNER, chat_id=CHAT, message_id=MSG,
+        prompt=PROMPT, display_prompt=PROMPT, show_question=False,
+        event=_Event(), client=client,
+    )
+    assert handle is not None
+    placeholder_id = handle.helper_message_id
+    secret = "FINAL_EDIT_SECRET_NEVER_LOG"
+    helper.edit_exception = ValueError(f"{secret} {PROMPT}")
+    caplog.clear()
+    caplog.set_level(logging.WARNING, logger="backend.ai.chat_interaction")
+
+    delivery = await handle.deliver_success(
+        user_message=PROMPT, response_text="Top up answer",
+        result=_web_result("Top up answer"), event=_Event(), client=client,
+    )
+    assert delivery.success is True
+    log_text = "\n".join(item.getMessage() for item in caplog.records)
+    assert (
+        f"[AI_INTERACTION] request={handle.request_id} stage=final_helper_edit "
+        "failed exc=ValueError trace=" in log_text
+    )
+    assert "peer_kind=channel_zero_hash" in log_text
+    assert secret not in log_text
+    assert PROMPT.split("\n")[0] not in log_text
+    # The failed edit creates ONE replacement Helper message, then removes only
+    # the old Helper placeholder after that new Helper message exists.
+    assert len(helper.sent) == 2
+    replacement = helper.sent[-1]
+    assert replacement["id"] != placeholder_id
+    assert replacement["id"] != MSG
+    assert "Top up answer" in replacement["text"]
+    assert helper.edits == []
+    assert helper.deleted == [(CHAT, [placeholder_id])]
+    record = await chat_interaction.get_request(handle.request_id)
+    assert record["final_message_id"] == replacement["id"]
+    assert any(
+        "Continue Search" in label
+        for label in _button_texts(replacement["buttons"])
+    )
+    assert lifecycle_mod.get_lifecycle().sessions.get(
+        CHAT, replacement["id"],
+    ) is not None
+
+
+@pytest.mark.asyncio
 async def test_final_helper_send_failure_logs_stage_and_keeps_placeholder(
     monkeypatch, _state, caplog,
 ):
@@ -1307,16 +1396,21 @@ async def test_final_helper_send_failure_logs_stage_and_keeps_placeholder(
     assert handle is not None
     placeholder_id = handle.helper_message_id
     secret = "FINAL_SEND_SECRET_NEVER_LOG"
+    helper.edit_exception = ValueError(f"{secret} {PROMPT}")
     helper.send_exception = ValueError(f"{secret} {PROMPT}")
     caplog.clear()
     caplog.set_level(logging.WARNING, logger="backend.ai.chat_interaction")
 
     delivery = await handle.deliver_success(
-        user_message=PROMPT, response_text="Fallback edit answer",
-        result=_web_result("Fallback edit answer"), event=_Event(), client=client,
+        user_message=PROMPT, response_text="Fallback answer",
+        result=_web_result("Fallback answer"), event=_Event(), client=client,
     )
     assert delivery.success is True
     log_text = "\n".join(item.getMessage() for item in caplog.records)
+    assert (
+        f"[AI_INTERACTION] request={handle.request_id} stage=final_helper_edit "
+        "failed exc=ValueError trace=" in log_text
+    )
     assert (
         f"[AI_INTERACTION] request={handle.request_id} stage=final_helper_send "
         "failed exc=ValueError trace=" in log_text
@@ -1325,8 +1419,11 @@ async def test_final_helper_send_failure_logs_stage_and_keeps_placeholder(
     assert secret not in log_text
     assert PROMPT.split("\n")[0] not in log_text
     assert helper.deleted == []
+    assert client.sent and "Fallback answer" in client.sent[0]["text"]
     record = await chat_interaction.get_request(handle.request_id)
-    assert record["final_message_id"] == placeholder_id
+    assert record["status"] == "failed"
+    assert record["helper_message_ids"] == [placeholder_id]
+    assert record["final_message_id"] == 0
 
 
 @pytest.mark.asyncio
@@ -1379,10 +1476,90 @@ async def test_replace_delivery_keeps_placeholder_when_final_helper_send_fails(
         result=_web_result("Fallback edit"), event=_Event(), client=client,
     )
     assert delivery.success is True
-    # The placeholder is edited only as a send-failure fallback and is not deleted.
+    # The single Helper-owned placeholder is edited in place; no second Helper
+    # message is needed and nothing is deleted.
+    assert len(helper.sent) == 1
     assert helper.deleted == []
     assert helper.edits and helper.edits[-1]["message_id"] == placeholder_id
     assert "Fallback edit" in helper.edits[-1]["text"]
+    assert any(
+        "Continue Search" in label
+        for label in _button_texts(helper.edits[-1]["buttons"])
+    )
     record = await chat_interaction.get_request(handle.request_id)
     assert record["status"] == "completed"
     assert record["final_message_id"] == placeholder_id
+
+
+@pytest.mark.asyncio
+async def test_helper_handoff_binds_session_and_edits_only_new_helper_message(
+    monkeypatch, _state,
+):
+    helper = _HelperClient(_state.events)
+    client = _SelfClient(_state.events)
+    _install_helper(monkeypatch, helper)
+    handle = await chat_interaction.begin_replace_request(
+        owner_id=OWNER, chat_id=CHAT, message_id=MSG,
+        prompt=PROMPT, display_prompt=PROMPT, show_question=False,
+        event=_Event(), client=client,
+    )
+    assert handle is not None
+    helper_id = helper.sent[0]["id"]
+    assert helper_id != MSG
+    assert handle.message_id == MSG
+    assert handle.helper_message_id == helper_id
+    record = await chat_interaction.get_request(handle.request_id)
+    assert record["message_id"] == MSG
+    assert record["helper_chat_id"] == CHAT
+    assert record["helper_message_ids"] == [helper_id]
+    # Session binding belongs to the new Helper message, never the user message.
+    sessions = lifecycle_mod.get_lifecycle().sessions
+    assert sessions.get(CHAT, helper_id) is not None
+    assert sessions.get(CHAT, MSG) is None
+    # Deleting the original command used the Self client only.
+    assert client.deleted == [(CHAT, [MSG])]
+    assert helper.deleted == []
+    assert helper.edits == []
+
+    await handle.deliver_success(
+        user_message=PROMPT, response_text="Owned answer",
+        result=_web_result("Owned answer"), event=_Event(), client=client,
+    )
+    assert helper.sent and len(helper.sent) == 1
+    assert helper.edits
+    assert all(edit["message_id"] == helper_id for edit in helper.edits)
+    assert all(edit["message_id"] != MSG for edit in helper.edits)
+    assert helper.deleted == []
+
+
+@pytest.mark.asyncio
+async def test_helper_message_id_equal_to_user_message_id_is_rejected(
+    monkeypatch, _state, caplog,
+):
+    class _ReusedIdHelper(_HelperClient):
+        async def send_message(self, peer, text, buttons=None):
+            self.events.append("helper_send_reused_user_id")
+            return SimpleNamespace(id=MSG, chat_id=CHAT)
+
+    helper = _ReusedIdHelper(_state.events)
+    helper.fail_send = False
+    client = _SelfClient(_state.events)
+    caplog.set_level(logging.WARNING, logger="backend.ai.chat_interaction")
+    event, client, _engine, store = await _drive_execute(
+        monkeypatch, EngineResult(success=True, response="Edit fallback answer"),
+        mode="replace", helper=helper, client=client,
+    )
+    # A Helper result that reuses the user's message id is refused; the flow
+    # falls back to normal Edit mode and never edits or deletes via Helper.
+    assert client.deleted == []
+    assert event.deleted == 0
+    assert helper.edits == []
+    assert helper.deleted == []
+    assert any("Edit fallback answer" in str(text) for text in event.edits)
+    log_text = "\n".join(item.getMessage() for item in caplog.records)
+    assert "stage=placeholder_send failed exc=ReusedUserMessageId" in log_text
+    parsed = json.loads(store.docs[chat_interaction.DOCUMENT_KEY])
+    records = list(parsed["requests"].values())
+    assert records and records[0]["prompt"] == PROMPT
+    assert records[0]["status"] == "failed"
+    assert records[0]["helper_message_ids"] == []
