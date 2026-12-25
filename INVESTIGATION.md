@@ -428,3 +428,44 @@ the self client. The remaining causes of the observed live behavior were:
 - `compileall -q backend tests` and `git diff --check`: exit 0.
 - Live Telegram verification (including Helper inline feedback setting and a
   real `editInlineBotMessage`) was not possible here.
+
+## J. Replace inline keyboard disappearing after first tool call (2026-12-25 follow-up)
+
+### J.1 Which edit removed it and why
+
+- Tool execution calls `status_callback(label)` (`backend/ai/tools/executor.py`);
+  in Replace mode this calls `ReplaceRequestHandle.status()`.
+- `status()` called `_edit_inline_message` without rows, which sent
+  `buttons=_built_buttons([]) or None` = `None`. Telethon's inline-message edit
+  calls `build_reply_markup(None)` -> `None` and builds
+  `EditInlineBotMessageRequest` with `reply_markup=None` (no markup flag).
+  Telegram removes the inline keyboard when the edit carries no reply_markup.
+- The final/failure edit in `_deliver_texts` also omitted rows (previous
+  commit had dropped `reply_answer_rows`), so it would also lose the keyboard.
+  Callback views via `event.edit` passed explicit buttons.
+- Verified with Telethon: `build_reply_markup(None)` returns `None`, while
+  `build_reply_markup(_built_buttons(reply_answer_rows(record)))` returns a
+  `ReplyInlineMarkup` with rows `[3, 2]`.
+
+### J.2 Fix
+
+- `backend/ai/chat_interaction.py`: `_edit_inline_message` now requires explicit
+  `rows` and sends the built buttons (`ReplyInlineMarkup` from Telethon) on
+  every edit; an empty keyboard is refused and logged (`exc=EmptyInlineKeyboard`)
+  rather than sent without markup. `ReplaceRequestHandle.status()` passes
+  `reply_answer_rows(current record)` for every progress/search/summarization
+  status edit; `_deliver_texts` passes `reply_answer_rows(record)` for final and
+  failure edits; direct callback edits pass the view's own rows; event callback
+  views and Dismiss deletion are unchanged. Same inline ID, RTL layout, sources
+  and ownership validation are preserved.
+
+### J.3 Validation
+
+- `tests/test_chat_interaction_modes.py`: **54 passed** (new tests cover three
+  consecutive progress edits plus final delivery with keyboard checks and
+  callbacks, and a full `_execute_ai` run with four progress edits followed by
+  a summarized long answer on the same message).
+- Full suite `.venv/bin/python -m pytest -q --asyncio-mode=auto`: **8,746
+  passed, 27 skipped** in **207.09s** (exit 0).
+- `compileall -q backend tests` and `git diff --check`: exit 0.
+- Live Telegram verification was not possible here.

@@ -80,6 +80,24 @@ def _button_data(rows) -> list[str]:
             result.append(str(raw or ""))
     return result
 
+def _assert_compact_answer_keyboard(buttons, request_id: str) -> None:
+    """Every Replace edit must carry the explicit native 3+2 keyboard."""
+    assert buttons is not None, "inline edit must include reply_markup"
+    rows = _button_rows(buttons)
+    assert [len(row) for row in rows] == [3, 2]
+    assert "Sources" in rows[0][0]
+    assert "Continue Search" in rows[0][1]
+    assert "Answer Is Wrong" in rows[0][2]
+    assert "Chat mode" in rows[1][0]
+    assert "Dismiss" in rows[1][1]
+    assert _button_data(buttons) == [
+        f"action:ai_reply_sources:{request_id}:0",
+        f"action:ai_reply_continue:{request_id}",
+        f"action:ai_reply_wrong:{request_id}",
+        f"action:ai_reply_view:{request_id}:modes",
+        f"action:ai_reply_close:{request_id}",
+    ]
+
 OWNER = 777
 CHAT = -1001234567890
 OTHER_CHAT = -1009999999999
@@ -385,7 +403,7 @@ def _web_result(text="Answer body", **metadata):
 
 
 async def _drive_execute(monkeypatch, result, *, mode, helper=None, event=None,
-                         client=None, prompt=PROMPT):
+                         client=None, prompt=PROMPT, engine=None):
     import backend.bot.handlers.ai_unified as ai_unified
 
     store = _Store()
@@ -403,7 +421,7 @@ async def _drive_execute(monkeypatch, result, *, mode, helper=None, event=None,
     _install_helper(monkeypatch, helper)
     event = event or _Event()
     client = client or _SelfClient()
-    fake_engine = _Engine(result)
+    fake_engine = engine or _Engine(result)
     monkeypatch.setattr(ai_unified, "_engine", fake_engine)
     monkeypatch.setattr(ai_unified, "_restore_config", AsyncMock(return_value=None))
     monkeypatch.setattr(ai_unified, "_load_telegram_chat_context", AsyncMock(return_value=None))
@@ -640,8 +658,9 @@ async def test_replace_success_uses_inline_panel_and_native_buttons(monkeypatch,
     assert final["message_id"] == panel_id
     assert final["inline_id"].id == panel_id
     assert "Final" in final["text"] and "answer" in final["text"]
-    assert final["buttons"] is None, "text edit preserves the inline keyboard"
     assert all(edit["message_id"] == panel_id for edit in helper.inline_edits)
+    for edit in helper.inline_edits:
+        _assert_compact_answer_keyboard(edit["buttons"], handle.request_id)
     assert client.deleted == [(CHAT, [MSG])]
     labels = _button_texts(panel["buttons"])
     assert any("Sources" in label for label in labels)
@@ -1823,16 +1842,167 @@ async def test_replace_edits_working_inline_message_in_place_only(monkeypatch, _
     assert helper.sent == [], "Replace must not send a Helper channel message"
     assert event.edits == [] and event.replies == []
     assert client.edits == [], "the self client must not perform the edit"
-    assert helper.inline_edits, "final answer must edit the Working message"
-    assert all(edit["message_id"] == panel_id for edit in helper.inline_edits)
-    assert all(edit["buttons"] is None for edit in helper.inline_edits)
-    assert "In-place final answer" in helper.inline_edits[-1]["text"]
     parsed = json.loads(store.docs[chat_interaction.DOCUMENT_KEY])
     record = list(parsed["requests"].values())[-1]
+    rid = record["id"]
+    assert helper.inline_edits, "final answer must edit the Working message"
+    assert len(helper.inline_edits) >= 2, "status edit plus final edit"
+    for edit in helper.inline_edits:
+        assert edit["message_id"] == panel_id
+        _assert_compact_answer_keyboard(edit["buttons"], rid)
+    assert "In-place final answer" in helper.inline_edits[-1]["text"]
     assert record["status"] == "completed"
     assert record["final_message_id"] == panel_id
     assert record["answer_message_id"] == panel_id
     assert len(record["rendered_chunks"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_consecutive_tool_progress_edits_and_final_keep_keyboard_and_callbacks(
+    monkeypatch, _state,
+):
+    helper = _HelperClient(_state.events)
+    client = _SelfClient(_state.events)
+    _install_helper(monkeypatch, helper)
+    handle = await chat_interaction.begin_replace_request(
+        owner_id=OWNER, chat_id=CHAT, message_id=MSG,
+        prompt=PROMPT, display_prompt=PROMPT, show_question=False,
+        event=_Event(), client=client,
+    )
+    assert handle is not None
+    panel_id = client.inline_sent[0]["id"]
+    rid = handle.request_id
+
+    # Consecutive tool-progress edits must each carry the full 3+2 keyboard.
+    for label in (
+        "Searching the web...",
+        "Reading search results...",
+        "Summarizing the answer...",
+    ):
+        await handle.status(label)
+    delivery = await handle.deliver_success(
+        user_message=PROMPT, response_text="Final answer after tools",
+        result=_web_result("Final answer after tools"),
+        event=_Event(), client=client,
+    )
+    assert delivery.success is True
+    assert delivery.message_ids == (panel_id,)
+    assert len(helper.inline_edits) == 4
+    for edit in helper.inline_edits:
+        assert edit["message_id"] == panel_id
+        assert edit["inline_id"].id == panel_id
+        _assert_compact_answer_keyboard(edit["buttons"], rid)
+    assert "Final answer after tools" in helper.inline_edits[-1]["text"]
+    assert "https://example.com/a" in helper.inline_edits[-1]["text"]
+    assert client.edits == [] and client.sent == [] and helper.sent == []
+
+    # The keyboard on the same message stays functional after every edit.
+    callback = _Event(
+        chat_id=CHAT, message_id=panel_id,
+        inline_id=_inline_id_for(panel_id),
+    )
+    callback.message_id = panel_id
+    await ai_chat_mode._ai_reply_continue_action(callback, f"{rid}:", CHAT)
+    assert callback.edit_calls[-1]["buttons"] is not None
+    continue_data = _button_data(callback.edit_calls[-1]["buttons"])
+    assert f"action:ai_reply_view:{rid}:answer" in continue_data
+    assert f"action:ai_reply_close:{rid}" in continue_data
+
+    await ai_chat_mode._ai_reply_wrong_action(callback, f"{rid}:", CHAT)
+    assert callback.edit_calls[-1]["buttons"] is not None
+    assert f"action:ai_reply_continue:{rid}" in _button_data(
+        callback.edit_calls[-1]["buttons"]
+    )
+
+    await ai_chat_mode._ai_reply_view_action(callback, f"{rid}:answer", CHAT)
+    _assert_compact_answer_keyboard(callback.edit_calls[-1]["buttons"], rid)
+
+    await ai_chat_mode._ai_reply_sources_action(callback, f"{rid}:0", CHAT)
+    assert "Stored source records: 3" in callback.edits[-1]
+    assert callback.edit_calls[-1]["buttons"] is not None
+    assert "https://example.com/a" in _button_urls(
+        callback.edit_calls[-1]["buttons"]
+    )
+
+    await ai_chat_mode._ai_reply_view_action(callback, f"{rid}:modes", CHAT)
+    assert callback.edit_calls[-1]["buttons"] is not None
+    assert f"action:ai_reply_set_mode:{rid}:replace" in _button_data(
+        callback.edit_calls[-1]["buttons"]
+    )
+
+    # Dismiss still deletes the same message instead of editing it.
+    edits_before_close = len(callback.edit_calls)
+    await ai_chat_mode._ai_reply_close_action(callback, f"{rid}:", CHAT)
+    assert client.deleted[-1] == (CHAT, [panel_id])
+    assert helper.deleted == []
+    assert len(callback.edit_calls) == edits_before_close
+    record = await chat_interaction.get_request(rid)
+    assert record["closed"] is True
+    assert await chat_interaction.edit_reply_view(
+        rid, CHAT, panel_id, "answer",
+    ) is False
+
+
+@pytest.mark.asyncio
+async def test_execute_with_many_tool_progress_edits_and_summary_keeps_keyboard(
+    monkeypatch, _state,
+):
+    helper = _HelperClient(_state.events)
+    client = _SelfClient(_state.events)
+    _install_helper(monkeypatch, helper)
+    long_answer = "Main answer.\n\n" + "\n".join(
+        f"- important finding {i}: " + ("detail " * 25) for i in range(120)
+    )
+    result = _web_result(long_answer)
+
+    class _ProgressEngine(_Engine):
+        async def execute(self, request, status_callback=None):
+            for label in (
+                "Searching the web...",
+                "Reading search results...",
+                "Reading page 2...",
+                "Summarizing the answer...",
+            ):
+                if status_callback is not None:
+                    await status_callback(label)
+            return self._result
+
+    event, client, _engine, store = await _drive_execute(
+        monkeypatch, result, mode="replace", helper=helper, client=client,
+        engine=_ProgressEngine(result),
+    )
+    assert len(client.inline_sent) == 1
+    panel_id = client.inline_sent[0]["id"]
+    parsed = json.loads(store.docs[chat_interaction.DOCUMENT_KEY])
+    record = list(parsed["requests"].values())[-1]
+    rid = record["id"]
+    assert len(helper.inline_edits) == 5, "4 progress edits plus final delivery"
+    for label, edit in zip(
+        (
+            "Searching the web...",
+            "Reading search results...",
+            "Reading page 2...",
+            "Summarizing the answer...",
+        ),
+        helper.inline_edits[:-1],
+    ):
+        assert label in edit["text"]
+        assert edit["message_id"] == panel_id
+        assert edit["inline_id"].id == panel_id
+        _assert_compact_answer_keyboard(edit["buttons"], rid)
+    final = helper.inline_edits[-1]
+    assert final["message_id"] == panel_id
+    assert final["inline_id"].id == panel_id
+    assert "Main answer" in final["text"]
+    assert "Sources" in final["text"]
+    assert "https://example.com/a" in final["text"]
+    assert "https://fetched.example/final" in final["text"]
+    assert len(final["text"].encode("utf-16-le")) // 2 <= chat_interaction.SINGLE_MESSAGE_LIMIT
+    _assert_compact_answer_keyboard(final["buttons"], rid)
+    assert event.edits == [] and event.replies == []
+    assert client.edits == [] and client.sent == [] and helper.sent == []
+    assert record["status"] == "completed"
+    assert record["final_message_id"] == panel_id
 
 
 @pytest.mark.asyncio
@@ -2151,7 +2321,7 @@ async def test_captured_inline_identity_is_bound_to_request_chat_owner_and_messa
     assert edit["inline_id"].id == panel_id
     assert edit["inline_id"].access_hash == 987654321
     assert edit["inline_id"].dc_id == 2
-    assert edit["buttons"] is None
+    _assert_compact_answer_keyboard(edit["buttons"], handle.request_id)
     assert client.edits == [] and client.sent == []
 
 

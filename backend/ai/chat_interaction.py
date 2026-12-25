@@ -811,14 +811,19 @@ async def _send_inline_replace_panel(
 
 async def _edit_inline_message(
     inline_id: Any, text: str,
-    *, request_id: str = "", stage: str = "inline_edit",
-    raw_rows: list | None = None, helper: Any = None,
+    *, rows: list,
+    request_id: str = "", stage: str = "inline_edit",
+    helper: Any = None,
 ) -> bool:
     """Edit the Helper Bot's own via-bot inline message in place.
 
     This is messages.editInlineBotMessage addressed by the captured
-    InputBotInlineMessageID. ``raw_rows=None`` sends no markup, so Telegram
-    preserves the compact keyboard attached by the inline result.
+    InputBotInlineMessageID. Every edit MUST carry its explicit reply_markup:
+    Telegram removes the inline keyboard when the edit has no reply_markup
+    (Telethon sends no markup for ``buttons=None``). ``rows`` is the exact
+    keyboard for this edit: the compact 3+2 answer keyboard for progress and
+    final delivery, or the view's own keyboard for an intentional callback
+    change. An empty keyboard is refused rather than sent and losing buttons.
     """
     target = helper if helper is not None else _helper_client()
     if target is None or inline_id is None:
@@ -828,11 +833,17 @@ async def _edit_inline_message(
             "HelperUnavailable" if target is None else "InlineMessageIdMissing",
         )
         return False
+    buttons = _built_buttons(rows or [])
+    if not buttons:
+        logger.warning(
+            "[AI_INTERACTION] request=%s stage=%s failed exc=EmptyInlineKeyboard "
+            "inline_msg=%s",
+            request_id or "-", stage, _inline_message_number(inline_id),
+        )
+        return False
     try:
         result = await _rpc(
-            target.edit_message(
-                inline_id, text=text, buttons=_built_buttons(raw_rows or []) or None,
-            ),
+            target.edit_message(inline_id, text=text, buttons=buttons),
             label="ai_interaction.inline_edit",
         )
         if result is False:
@@ -1370,9 +1381,10 @@ def placeholder_text(prompt: str, status: str = "Working...") -> str:
 def replace_panel_view(record: dict[str, Any]) -> tuple[str, list]:
     """The initial inline result for one Replace request.
 
-    The keyboard is attached here because Telegram only lets the Helper Bot
-    attach its inline keyboard at send time; the Self-Bot's later text edits
-    preserve it. The three required controls are present from the first render.
+    The keyboard is attached here and repeated explicitly on every Helper Bot
+    edit: Telegram removes the inline keyboard from an inline-message edit
+    that does not carry reply_markup. The three required controls are present
+    from the first render through progress, final delivery and callbacks.
     """
     prompt = str(record.get("display_prompt") or record.get("prompt") or "")
     return placeholder_text(prompt, "Working..."), reply_answer_rows(record)
@@ -1628,8 +1640,10 @@ class ReplaceRequestHandle:
         if not self.helper_message_id or self.inline_edit_id is None:
             return
         text = placeholder_text(self.display_prompt, status or "Working...")
+        record = await get_request(self.request_id) or dict(self.record)
         await _edit_inline_message(
             self.inline_edit_id, text,
+            rows=reply_answer_rows(record),
             request_id=self.request_id, stage="status_edit",
         )
 
@@ -1666,6 +1680,7 @@ class ReplaceRequestHandle:
         )
         helper_chat = self.helper_chat_id or self.chat_id
         helper_id = self.helper_message_id
+        rows = reply_answer_rows(record_for_buttons)
         if helper_id:
             # The one Helper-inline message created by the handoff is the
             # interaction surface for progress, final response and callbacks.
@@ -1675,7 +1690,7 @@ class ReplaceRequestHandle:
         edited = False
         if helper_id:
             edited = await _edit_inline_message(
-                self.inline_edit_id, text,
+                self.inline_edit_id, text, rows=rows,
                 request_id=self.request_id,
                 stage=(
                     "final_panel_edit" if final_status == "completed"
@@ -1984,9 +1999,9 @@ async def _edit_reply_message(
     The callback event is the existing Helper Bot inline edit path: for an
     inline-sent Replace message it targets the inline message identifier, and
     for a Helper-Bot sent companion it edits that bot-owned message. Direct
-    callers without an event edit Replace's inline message through the self
-    client (text-only so Telegram keeps the Helper keyboard), and Hybrid's
-    companion through the Helper Bot.
+    callers without an event edit Replace's inline message through the Helper
+    Bot with the view's own keyboard, and Hybrid's companion through the
+    Helper Bot. Callback views keep their intentional keyboard changes.
     """
     if event is not None and hasattr(event, "edit"):
         from backend.helper.panels import _safe_edit
@@ -1997,8 +2012,8 @@ async def _edit_reply_message(
             record.get("inline_message_id") if isinstance(record, dict) else ""
         )
         return await _edit_inline_message(
-            inline_id, text,
-            request_id=request_id, stage=stage, raw_rows=rows or [],
+            inline_id, text, rows=rows or [],
+            request_id=request_id, stage=stage,
         )
     return await _edit_helper_message(
         chat_id, message_id, text, rows,

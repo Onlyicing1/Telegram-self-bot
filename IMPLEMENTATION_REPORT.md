@@ -1,3 +1,74 @@
+# Implementation Report — Replace Inline Keyboard Preservation (2026-12-25 follow-up)
+
+**Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)
+
+**Baseline:** `origin/main` `766a954` (forward commit, no history rewrite)
+
+**Status:** implemented, tested and documented locally. No live Telegram
+session was available, so the real button visibility after an edit was not
+captured from the user's deployment.
+
+## 1. Root cause (which edit removed the keyboard and why)
+
+- After the first tool invocation, `backend/ai/tools/executor.py` calls
+  `status_callback(label)`; in Replace mode this reaches
+  `ReplaceRequestHandle.status()` in `backend/ai/chat_interaction.py`.
+- `status()` called `_edit_inline_message(self.inline_edit_id, text, ...)`
+  without keyboard rows. `_edit_inline_message` built
+  `buttons=_built_buttons(raw_rows or []) or None`, so the first tool-progress
+  edit sent `buttons=None`.
+- Telethon's `edit_message(InputBotInlineMessageID, text=..., buttons=None)`
+  calls `build_reply_markup(None)` and passes `reply_markup=None` to
+  `EditInlineBotMessageRequest` (no markup flag). Telegram then removes the
+  inline keyboard from the message. Live observation confirms the buttons were
+  gone after this first tool-progress edit.
+- The final/failure edit in `_deliver_texts` also passed no rows (the earlier
+  keyboard commit had removed its `reply_answer_rows` variable), so it would
+  have omitted the keyboard too. Callback views through `event.edit` already
+  sent explicit buttons and kept their intentional keyboards.
+- Proof with Telethon's own builder: `build_reply_markup(None)` returns `None`;
+  `build_reply_markup(_built_buttons(reply_answer_rows(record)))` returns
+  `ReplyInlineMarkup` with row sizes `[3, 2]`.
+
+## 2. Fix
+
+- `backend/ai/chat_interaction.py`: `_edit_inline_message` now requires explicit
+  `rows`, builds the markup, and refuses an empty keyboard (logs
+  `exc=EmptyInlineKeyboard`) instead of sending an edit without markup.
+  `ReplaceRequestHandle.status()` sends `reply_answer_rows(current record)` on
+  every tool-progress, search-result and summarization status edit.
+  `_deliver_texts` sends `reply_answer_rows(record)` on final and failure edits.
+  Direct callback edits send the view's own rows; event callback views and
+  Dismiss behavior are unchanged. Same inline message ID, RTL layout, sources,
+  ownership validation, single-message fitting and handoff are unchanged. No new
+  message and no second execution path were added.
+- `tests/test_chat_interaction_modes.py`: updated assertions to require the
+  explicit 3+2 keyboard on every Replace inline edit and added two regression
+  tests: (a) three consecutive tool-progress edits plus final delivery on the
+  same inline message with keyboard checks and working Continue Search, Answer
+  Is Wrong, answer, Sources, Chat mode and Dismiss callbacks; (b) a full
+  `_execute_ai` Replace run with four consecutive tool-progress edits followed
+  by a summarized long answer, verifying the same message ID and the explicit
+  3+2 keyboard on all five edits.
+- `AGENTS.md`, `INVESTIGATION.md`: updated Replace contract and evidence.
+
+## 3. Tests
+
+- Focused `tests/test_chat_interaction_modes.py`: **54 passed** in **3.42s**.
+- Full suite `.venv/bin/python -m pytest -q --asyncio-mode=auto`: **8,746
+  passed, 27 skipped** in **207.09s** (exit 0).
+- `compileall -q backend tests` and `git diff --check`: exit 0.
+
+## 4. Remaining live gaps
+
+- No live Telegram verification: real visibility and clickability of the 3+2
+  keyboard after repeated tool-progress edits, after summarization and on final
+  delivery; real callback clicks and Dismiss after those edits. The code now
+  sends explicit `reply_markup` on every edit, which matches the observed
+  requirement.
+
+---
+
 # Implementation Report — Replace Mode Helper Inline Edit Identity (2026-12-25 follow-up)
 
 **Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)
@@ -42,9 +113,11 @@ user's deployment; the next live failure logs Telegram's own RPC code/error.
   send, checks its message id equals the sent message id, persists
   `inline_message_id` on the request record (with owner/chat/message already
   stored), and edits status/final/failure text and direct callback updates
-  through `helper.edit_message(inline_id, text=..., buttons=None)` (or view
-  rows for callback views). No buttons on status/final preserves the compact
-  3+2 keyboard. Callback queries also refresh/persist the exact inline id.
+  through `helper.edit_message(inline_id, text=..., buttons=...)` with explicit
+  view rows for callback views (the keyboard-preservation follow-up below
+  changed status/final from `buttons=None` to explicit reply_markup because
+  Telegram removes the inline keyboard when an inline edit sends no markup).
+  Callback queries also refresh/persist the exact inline id.
   The self-client edit path and the separate final-message fallback are
   removed. If the inline id is missing or mismatched, the Working inline result
   is deleted, the original is kept and Replace falls back to Edit; if the
