@@ -1,0 +1,1120 @@
+"""Manual/automatic Model Maintenance regressions.
+
+Covers provider update, model refresh, Model Testing and the combined workflow,
+all schedule modes, edit/disable, restart persistence, overlap/dedup/catch-up
+prevention, provider isolation, cooldown/quota/auth recovery, catalog change
+detection, runtime candidate-pool updates and the settings UI contract.
+"""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+from backend.ai import discovery, model_discovery, model_maintenance as mm, model_tester
+from backend.ai.database.task_repository import InMemoryTaskRepository
+from backend.ai.discovery import ProviderStatus
+from backend.ai.model_discovery import ModelInfo
+from backend.ai.providers.base.capabilities import ProviderCapabilities
+from backend.ai.providers.base.config import ProviderConfig
+from backend.ai.providers.base.contract import BaseProvider, ProviderResponse
+from backend.ai.providers.manager.manager import ProviderManager
+from backend.ai.task_scheduler import TaskScheduler
+from backend.db import client as db_client
+
+ISO = lambda dt: dt.astimezone(timezone.utc).isoformat()
+
+
+class _Store:
+    def __init__(self) -> None:
+        self.documents: dict[str, str] = {}
+        self.writes: list[tuple[str, str]] = []
+        self.readable = True
+        self.fail_write = False
+
+    async def state(self, key: str) -> tuple[str | None, bool]:
+        if not self.readable:
+            return None, False
+        return self.documents.get(key), True
+
+    async def write(self, key: str, value: str) -> bool:
+        self.writes.append((key, value))
+        if self.fail_write:
+            return False
+        self.documents[key] = value
+        return True
+
+
+@pytest.fixture(autouse=True)
+def env(monkeypatch):
+    store = _Store()
+    clock = {"now": datetime(2026, 1, 3, 12, 0, tzinfo=timezone.utc)}  # Saturday
+    monkeypatch.setattr(db_client, "settings_document_state", store.state)
+    monkeypatch.setattr(db_client, "settings_document_write", store.write)
+    monkeypatch.setattr(mm, "_now", lambda: clock["now"])
+    from backend.ai.providers.manager import health as health_module
+
+    monkeypatch.setattr(
+        health_module, "time", SimpleNamespace(monotonic=lambda: clock["now"].timestamp()),
+    )
+    mm.reset_for_tests()
+    yield store, clock
+    mm.reset_for_tests()
+
+
+def _status(
+    name: str,
+    *,
+    has_key: bool = True,
+    status: str = "available",
+    validated: bool = True,
+) -> ProviderStatus:
+    return ProviderStatus(
+        name=name,
+        display_name=name.title(),
+        env_var=f"{name.upper()}_API_KEY",
+        status=status,
+        has_key=has_key,
+        validated=validated,
+        default_model="",
+        base_url="https://api.example.invalid",
+        icon="◇",
+        capability_kind="chat",
+    )
+
+
+def _models(provider: str, ids: list[str], meta: dict[str, dict[str, Any]] | None = None) -> list[ModelInfo]:
+    out = []
+    for model_id in ids:
+        extra = (meta or {}).get(model_id, {})
+        out.append(ModelInfo(
+            id=model_id,
+            name=extra.get("name", model_id),
+            provider=provider,
+            context_length=int(extra.get("context_length", 0)),
+            capabilities=list(extra.get("capabilities", [])),
+            is_free=bool(extra.get("is_free", False)),
+        ))
+    return out
+
+
+def _setup_discovery(
+    monkeypatch,
+    statuses: list[ProviderStatus],
+    *,
+    fetch_plans: dict[str, list[tuple[str, list[ModelInfo], dict | None]]] | None = None,
+    probe_plans: dict[str, list[ProviderStatus | Exception]] | None = None,
+):
+    monkeypatch.setattr(discovery, "scan_provider_configs", lambda: list(statuses))
+    keyed = {s.name for s in statuses if s.has_key}
+    monkeypatch.setattr(
+        model_discovery,
+        "get_api_key_for_provider",
+        lambda name: "secret-key" if name in keyed else "",
+    )
+    monkeypatch.setattr(
+        model_discovery, "get_base_url_for_provider", lambda name: "https://api.example.invalid",
+    )
+    calls = {"fetch": [], "probe": []}
+    if fetch_plans is not None:
+        plans = {k: list(v) for k, v in fetch_plans.items()}
+        state = {"status": {}, "error": {}}
+
+        async def fake_fetch(name, api_key, base_url, force_refresh=False):
+            calls["fetch"].append(name)
+            queue = plans.get(name)
+            if not queue:
+                raise AssertionError(f"unexpected fetch_models for {name}")
+            step = queue.pop(0) if len(queue) > 1 else queue[0]
+            fetch_status, models, error = step
+            state["status"][name] = fetch_status
+            state["error"][name] = error or {"http_status": None, "retry_after": None}
+            return list(models)
+
+        monkeypatch.setattr(model_discovery, "fetch_models", fake_fetch)
+        monkeypatch.setattr(
+            model_discovery, "get_last_fetch_status", lambda name: state["status"].get(name, ""),
+        )
+        monkeypatch.setattr(
+            model_discovery, "get_last_fetch_error", lambda name: state["error"].get(name, {}),
+        )
+    if probe_plans is not None:
+        pplans = {k: list(v) for k, v in probe_plans.items()}
+
+        async def fake_probe(name):
+            calls["probe"].append(name)
+            queue = pplans.get(name)
+            if not queue:
+                raise AssertionError(f"unexpected probe_provider for {name}")
+            step = queue.pop(0) if len(queue) > 1 else queue[0]
+            if isinstance(step, Exception):
+                raise step
+            return step
+
+        monkeypatch.setattr(discovery, "probe_provider", fake_probe)
+    return calls
+
+
+def _install_fake_tester(monkeypatch, plan: dict[tuple[str, str], Any]):
+    calls: list[tuple[str, str]] = []
+
+    async def fake_test(provider, display_name, icon, model, timeout=8.0):
+        calls.append((provider, model))
+        spec = plan.get((provider, model), "AVAILABLE")
+        if callable(spec):
+            spec = spec(provider, model)
+        if isinstance(spec, str):
+            spec = {"status": spec}
+        result = {"provider": provider, "model": model, "status": "AVAILABLE"}
+        result.update(spec)
+        return result
+
+    monkeypatch.setattr(model_tester, "test_single_model", fake_test)
+    return calls
+
+
+class _StubProvider(BaseProvider):
+    def __init__(self, name: str, *, enabled: bool = True, default_model: str = "primary"):
+        config = ProviderConfig(provider_name=name, enabled=enabled, default_model=default_model)
+        super().__init__(config)
+        self._name = name
+        self.calls: list[str] = []
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def capabilities(self) -> ProviderCapabilities:
+        return ProviderCapabilities(
+            supports_tools=True, supports_function_call=True, supports_json=True,
+        )
+
+    async def chat(self, messages, **kwargs: Any) -> ProviderResponse:
+        self.calls.append(str(kwargs.get("model") or ""))
+        return ProviderResponse(text="ok", provider_name=self._name, success=True)
+
+    def initialize(self) -> None:
+        return None
+
+    def shutdown(self) -> None:
+        return None
+
+    def count_tokens(self, text: str) -> int:
+        return max(1, len(text) // 4)
+
+    def health(self) -> dict[str, Any]:
+        return {"healthy": True}
+
+
+def _manager(monkeypatch, *providers: tuple[str, dict[str, Any]]) -> ProviderManager:
+    pm = ProviderManager()
+    for name, kwargs in providers:
+        pm.register_provider(_StubProvider(name, **kwargs))
+    if providers:
+        pm.switch_provider(providers[0][0])
+    monkeypatch.setattr(mm, "_pm", lambda: pm)
+    monkeypatch.setattr(
+        "backend.ai.engine.engine.get_engine", lambda: SimpleNamespace(provider_manager=pm),
+    )
+    return pm
+
+
+def _button_data(buttons) -> tuple[list[str], str]:
+    data: list[str] = []
+    labels: list[str] = []
+    for row in buttons:
+        for button in (row if isinstance(row, list) else [row]):
+            if isinstance(button, (tuple, list)) and len(button) == 2:
+                label, raw = button
+            else:
+                raw = getattr(button, "data", button)
+                label = getattr(button, "text", "")
+            data.append(raw.decode("utf-8") if isinstance(raw, bytes) else str(raw))
+            labels.append(str(label))
+    return data, " ".join(labels)
+
+
+async def _force_due(service, *jobs: str) -> None:
+    async with service._lock:
+        for job in jobs:
+            service._state["jobs"][job]["enabled"] = True
+            service._state["jobs"][job]["next_execution_at"] = ISO(mm._now())
+
+
+# ── manual actions ──────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_manual_provider_update_checks_configured_providers_and_isolates_auth(env, monkeypatch):
+    store, _clock = env
+    statuses = [_status("openrouter"), _status("groq"), _status("cohere", has_key=False)]
+    calls = _setup_discovery(
+        monkeypatch,
+        statuses,
+        probe_plans={
+            "openrouter": [_status("openrouter")],
+            "groq": [_status("groq", status="invalid", validated=False)],
+        },
+    )
+    store.documents["ai_config"] = '{"provider":"openrouter","model":"model-a"}'
+    store.documents["ai_fallback"] = '{"enabled":true,"threshold":5}'
+    service = mm.get_service()
+    result = await service.run_manual("provider_update")
+
+    assert result["ok"] is True
+    assert result["manual"] is True
+    assert result["partial"] is True
+    assert set(calls["probe"]) == {"openrouter", "groq"}  # cohere had no key
+    by_name = {p["provider"]: p for p in result["providers"]}
+    assert by_name["openrouter"]["status"] == "available"
+    assert by_name["groq"]["status"] == "invalid"
+    assert by_name["cohere"]["status"] == "not_configured"
+    assert len(result["auth_failures"]) == 1
+    assert service.snapshot()["provider_blocks"]["groq"]["kind"] == "auth"
+    assert service.snapshot()["jobs"]["provider_update"]["last_result"]["manual"] is True
+    # User configuration and credentials are untouched; no secret in the doc.
+    assert store.documents["ai_config"] == '{"provider":"openrouter","model":"model-a"}'
+    assert store.documents["ai_fallback"] == '{"enabled":true,"threshold":5}'
+    assert "secret-key" not in store.documents[mm.DOCUMENT_KEY]
+    assert all(key not in {"ai_config", "ai_fallback"} for key, _ in store.writes)
+
+
+@pytest.mark.asyncio
+async def test_manual_model_refresh_detects_added_removed_returned_and_metadata(env, monkeypatch):
+    store, _clock = env
+    statuses = [_status("openrouter")]
+    _setup_discovery(
+        monkeypatch,
+        statuses,
+        fetch_plans={
+            "openrouter": [
+                ("ok", _models("openrouter", ["model-a", "model-b"]), None),
+                ("ok", _models("openrouter", ["model-b"]), None),
+                (
+                    "ok",
+                    _models(
+                        "openrouter",
+                        ["model-b", "model-a", "model-c"],
+                        meta={"model-b": {"name": "Model B v2", "context_length": 128000}},
+                    ),
+                    None,
+                ),
+            ],
+        },
+    )
+    store.documents["ai_config"] = '{"provider":"openrouter","model":"model-a"}'
+    service = mm.get_service()
+
+    first = await service.run_manual("model_refresh")
+    assert first["summary"]["added"] == 2
+    assert first["summary"]["removed"] == 0
+    assert first["summary"]["returned"] == 0
+
+    second = await service.run_manual("model_refresh")
+    assert second["removed"] == ["openrouter:model-a"]
+    assert second["summary"]["removed"] == 1
+    assert service.snapshot()["catalogs"]["openrouter"]["models"] == ["model-b"]
+
+    third = await service.run_manual("model_refresh")
+    assert third["added"] == ["openrouter:model-c"]
+    assert third["returned"] == ["openrouter:model-a"]
+    assert third["metadata_changed"] == ["openrouter:model-b"]
+    assert third["summary"] == {
+        "providers_checked": 1,
+        "providers_skipped": 0,
+        "providers_failed": 0,
+        "discovered": 3,
+        "added": 1,
+        "removed": 0,
+        "returned": 1,
+        "metadata_changed": 1,
+    }
+    assert service.snapshot()["catalogs"]["openrouter"]["models"] == [
+        "model-b", "model-a", "model-c",
+    ]
+    assert store.documents["ai_config"] == '{"provider":"openrouter","model":"model-a"}'
+    assert all(key != "ai_config" for key, _ in store.writes)
+
+
+@pytest.mark.asyncio
+async def test_discovery_failure_preserves_last_known_good_and_recovers_after_wait(env, monkeypatch):
+    _store, clock = env
+    statuses = [_status("openrouter")]
+    _setup_discovery(
+        monkeypatch,
+        statuses,
+        fetch_plans={
+            "openrouter": [
+                ("ok", _models("openrouter", ["model-a", "model-b"]), None),
+                ("error", [], {"http_status": 429, "retry_after": 180}),
+                ("ok", _models("openrouter", ["model-a", "model-b", "model-c"]), None),
+            ],
+        },
+    )
+    service = mm.get_service()
+    await service.run_manual("model_refresh")
+
+    failed = await service.run_manual("model_refresh")
+    assert failed["partial"] is True
+    assert failed["summary"]["providers_failed"] == 1
+    assert failed["summary"]["removed"] == 0
+    assert failed["summary"]["added"] == 0
+    entry = failed["providers"][0]
+    assert entry["preserved_last_known_good"] is True
+    assert entry["error_class"] == "rate_limited"
+    assert entry["reason"] == "rate_limited"
+    assert entry["http_status"] == 429
+    assert entry["retry_after"] == 180
+    assert service.snapshot()["catalogs"]["openrouter"]["models"] == ["model-a", "model-b"]
+    waiting = service.waiting_snapshot()
+    assert waiting and waiting[0]["provider"] == "openrouter"
+    assert waiting[0]["model"] == "*"
+    assert waiting[0]["reason"] == "rate_limited"
+    assert waiting[0]["until"] == ISO(clock["now"] + timedelta(seconds=180))
+
+    # During cooldown the provider is skipped, not called, and its LKG stays.
+    skipped = await service.run_manual("model_refresh")
+    assert skipped["providers"][0]["status"] == "skipped"
+    assert skipped["providers"][0]["reason"] == "rate_limited"
+    assert skipped["summary"]["providers_failed"] == 0
+    assert skipped["summary"]["providers_skipped"] == 1
+    assert service.snapshot()["catalogs"]["openrouter"]["models"] == ["model-a", "model-b"]
+
+    clock["now"] += timedelta(seconds=181)
+    recovered = await service.run_manual("model_refresh")
+    assert recovered["providers"][0]["recovered"] is True
+    assert recovered["providers"][0]["recovery_status"] == "recovered"
+    assert recovered["recovered"] == ["openrouter"]
+    assert "openrouter" not in service.snapshot()["provider_blocks"]
+    assert service.waiting_snapshot() == []
+    assert service.snapshot()["catalogs"]["openrouter"]["models"] == [
+        "model-a", "model-b", "model-c",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_provider_failure_isolation_keeps_other_provider_results(env, monkeypatch):
+    _store, _clock = env
+    statuses = [_status("openrouter"), _status("groq")]
+    _setup_discovery(
+        monkeypatch,
+        statuses,
+        fetch_plans={
+            "openrouter": [("error", [], {"http_status": 503, "retry_after": None})],
+            "groq": [("ok", _models("groq", ["llama-a"]), None)],
+        },
+    )
+    service = mm.get_service()
+    result = await service.run_manual("model_refresh")
+    by_name = {p["provider"]: p for p in result["providers"]}
+    assert by_name["openrouter"]["ok"] is False
+    assert by_name["groq"]["ok"] is True
+    assert by_name["groq"]["discovered"] == 1
+    assert result["partial"] is True
+    assert "openrouter" in service.snapshot()["provider_blocks"]
+    assert service.snapshot()["catalogs"]["groq"]["models"] == ["llama-a"]
+    assert "openrouter" not in service.snapshot()["catalogs"]
+
+
+# ── scheduling modes, editing, disabling, persistence ───────────────────────
+
+@pytest.mark.asyncio
+async def test_all_schedule_modes_and_editing_without_restart(env):
+    _store, clock = env
+    service = mm.get_service()
+    await service.ensure_loaded()
+    now = clock["now"]
+
+    ok, _ = await service.update_job(
+        "model_refresh", enabled=True,
+        schedule={"kind": "minutes", "every": 30, "timezone": "UTC"},
+    )
+    assert ok
+    job = service.snapshot()["jobs"]["model_refresh"]
+    assert job["enabled"] is True
+    assert mm.format_schedule(job["schedule"]) == "Every 30 minutes (UTC)"
+    assert job["next_execution_at"] == ISO(now + timedelta(minutes=30))
+
+    ok, _ = await service.update_job(
+        "model_refresh", schedule={"kind": "hours", "every": 6, "timezone": "UTC"},
+    )
+    assert ok
+    job = service.snapshot()["jobs"]["model_refresh"]
+    assert mm.format_schedule(job["schedule"]) == "Every 6 hours (UTC)"
+    assert job["next_execution_at"] == ISO(now + timedelta(hours=6))
+
+    ok, _ = await service.update_job(
+        "model_refresh", schedule={"kind": "daily", "hour": 3, "minute": 0, "timezone": "UTC"},
+    )
+    assert ok
+    job = service.snapshot()["jobs"]["model_refresh"]
+    assert mm.format_schedule(job["schedule"]) == "Daily at 03:00 (UTC)"
+    # Saturday 12:00 UTC -> Sunday 03:00 UTC (daily schedule picks next day).
+    assert job["next_execution_at"] == ISO(datetime(2026, 1, 4, 3, 0, tzinfo=timezone.utc))
+
+    ok, _ = await service.update_job(
+        "model_refresh", enabled=False,
+        schedule={"kind": "weekly", "weekdays": [1, 5], "hour": 4, "minute": 30, "timezone": "UTC"},
+    )
+    assert ok
+    job = service.snapshot()["jobs"]["model_refresh"]
+    assert job["enabled"] is False
+    assert job["next_execution_at"] is None
+    assert mm.format_schedule(job["schedule"]) == "Weekly on Tue, Sat at 04:30 (UTC)"
+
+    ok, _ = await service.toggle_job("model_refresh")
+    assert ok
+    job = service.snapshot()["jobs"]["model_refresh"]
+    assert job["enabled"] is True
+    # Saturday 12:00 -> Saturday 04:30 has passed, Tuesday 04:30 comes first.
+    assert job["next_execution_at"] == ISO(datetime(2026, 1, 6, 4, 30, tzinfo=timezone.utc))
+
+    # Editing helpers keep the enabled job and recompute the boundary.
+    ok, _ = await service.set_interval("model_refresh", "minutes", "45")
+    assert ok and service.snapshot()["jobs"]["model_refresh"]["schedule"]["every"] == 45
+    ok, _ = await service.set_clock("model_refresh", "daily", "03:00")
+    assert ok and service.snapshot()["jobs"]["model_refresh"]["schedule"]["kind"] == "daily"
+    ok, _ = await service.set_clock("model_refresh", "weekly", "04:30")
+    assert ok and service.snapshot()["jobs"]["model_refresh"]["schedule"]["kind"] == "weekly"
+    ok, _ = await service.set_weekday("model_refresh", 2)
+    assert ok and 2 in service.snapshot()["jobs"]["model_refresh"]["schedule"]["weekdays"]
+    ok, _ = await service.set_weekday("model_refresh", 2)
+    assert ok and 2 not in service.snapshot()["jobs"]["model_refresh"]["schedule"]["weekdays"]
+    ok, _ = await service.set_mode("model_refresh", "hours")
+    assert ok and service.snapshot()["jobs"]["model_refresh"]["schedule"]["kind"] == "hours"
+    ok, _ = await service.toggle_job("model_refresh")
+    assert ok
+    assert service.snapshot()["jobs"]["model_refresh"]["enabled"] is False
+    assert service.snapshot()["jobs"]["model_refresh"]["next_execution_at"] is None
+
+    bad, message = await service.set_interval("model_refresh", "minutes", "0")
+    assert bad is False and "1 to 1440" in message
+    bad, message = await service.set_clock("model_refresh", "daily", "25:99")
+    assert bad is False
+    bad, _ = await service.set_mode("model_refresh", "yearly")
+    assert bad is False
+
+
+@pytest.mark.asyncio
+async def test_schedules_and_results_persist_across_restart(env, monkeypatch):
+    store, clock = env
+    statuses = [_status("openrouter")]
+    _setup_discovery(
+        monkeypatch,
+        statuses,
+        fetch_plans={
+            "openrouter": [
+                ("ok", _models("openrouter", ["model-a"]), None),
+                ("error", [], {"http_status": 402, "retry_after": 600}),
+            ],
+        },
+    )
+    service = mm.get_service()
+    await service.update_job(
+        "model_refresh", enabled=True,
+        schedule={"kind": "weekly", "weekdays": [1, 5], "hour": 4, "minute": 30, "timezone": "UTC"},
+    )
+    await service.update_job("model_testing", enabled=True)
+    await service.run_manual("model_refresh")
+    await service.run_manual("model_refresh")  # quota block + recovery_due
+    before = service.snapshot()
+    assert before["provider_blocks"]["openrouter"]["kind"] == "quota"
+    assert before["recovery_due_at"] == ISO(clock["now"] + timedelta(seconds=600))
+
+    mm.reset_for_tests()
+    assert mm.get_service().is_loaded() is False
+    loaded = await mm.load()
+    after = mm.get_service().snapshot()
+    for job in mm.JOB_IDS:
+        assert after["jobs"][job]["enabled"] == before["jobs"][job]["enabled"]
+        assert after["jobs"][job]["schedule"] == before["jobs"][job]["schedule"]
+        assert after["jobs"][job]["next_execution_at"] == before["jobs"][job]["next_execution_at"]
+        assert after["jobs"][job]["last_execution_at"] == before["jobs"][job]["last_execution_at"]
+    assert after["jobs"]["model_refresh"]["last_result"]["manual"] is True
+    assert after["catalogs"]["openrouter"]["models"] == ["model-a"]
+    assert after["provider_blocks"]["openrouter"]["kind"] == "quota"
+    assert after["provider_blocks"]["openrouter"]["until"] == before["provider_blocks"]["openrouter"]["until"]
+    assert after["recovery_due_at"] == before["recovery_due_at"]
+    assert loaded["jobs"]["model_refresh"]["enabled"] is True
+    assert "secret-key" not in store.documents[mm.DOCUMENT_KEY]
+
+
+@pytest.mark.asyncio
+async def test_invalid_or_unreadable_persisted_state_falls_back_safely(env):
+    store, _clock = env
+    await mm.load()
+    store.documents[mm.DOCUMENT_KEY] = "{not-json"
+    mm.reset_for_tests()
+    await mm.load()
+    assert all(not job["enabled"] for job in mm.get_service().snapshot()["jobs"].values())
+
+    store.documents[mm.DOCUMENT_KEY] = (
+        '{"schema_version":1,"jobs":{"model_refresh":{"enabled":true,'
+        '"schedule":{"kind":"bogus"}}}}'
+    )
+    mm.reset_for_tests()
+    await mm.load()
+    job = mm.get_service().snapshot()["jobs"]["model_refresh"]
+    assert job["enabled"] is True
+    assert job["schedule"]["kind"] == "hours"  # persisted invalid schedule -> safe default
+
+    store.readable = False
+    mm.reset_for_tests()
+    await mm.load()
+    assert mm.get_service().snapshot()["jobs"]["model_refresh"]["enabled"] is False
+
+
+# ── overlap / duplicate / catch-up prevention ───────────────────────────────
+
+@pytest.mark.asyncio
+async def test_single_flight_prevents_manual_and_scheduled_overlap(env, monkeypatch):
+    _store, clock = env
+    service = mm.get_service()
+    await service.ensure_loaded()
+    await _force_due(service, "model_refresh")
+    executed: list[str] = []
+
+    async def fake_execute(job, *, manual, only_providers=None):
+        executed.append(f"{job}:{manual}")
+        return {"ok": True, "steps": {}}
+
+    monkeypatch.setattr(service, "_execute_job", fake_execute)
+
+    assert service.try_claim("provider_update") is True
+    assert service.is_running() is True
+    assert service.is_running("provider_update") is True
+    assert service.try_claim("provider_update") is False
+    assert (await service.run_manual("model_refresh"))["error"] == "already_running"
+    assert await service.take_due(clock["now"]) == []
+    service.release("provider_update")
+    assert service.is_running() is False
+    assert service.try_claim("provider_update") is True
+    service.release("provider_update")
+    assert service.is_running() is False
+
+    actions = await service.take_due(clock["now"])
+    assert [a["kind"] for a in actions] == ["model_refresh"]
+    # The boundary advanced BEFORE execution; a same-time wake is a no-op.
+    assert service.snapshot()["jobs"]["model_refresh"]["next_execution_at"] > ISO(clock["now"])
+    assert await service.take_due(clock["now"]) == []
+    assert executed == []
+    await service.execute_actions(actions)
+    assert executed == ["model_refresh:False"]
+    assert service.is_running() is False
+
+
+@pytest.mark.asyncio
+async def test_due_jobs_older_than_catchup_window_are_skipped_not_replayed(env, monkeypatch):
+    _store, clock = env
+    service = mm.get_service()
+    await service.ensure_loaded()
+    now = clock["now"]
+    async with service._lock:
+        job = service._state["jobs"]["provider_update"]
+        job["enabled"] = True
+        job["next_execution_at"] = ISO(now - timedelta(seconds=mm.MAX_CATCHUP_SECONDS + 5))
+    executed: list[str] = []
+
+    async def fake_execute(kind, *, manual, only_providers=None):
+        executed.append(kind)
+        return {"ok": True}
+
+    monkeypatch.setattr(service, "_execute_job", fake_execute)
+    assert await service.take_due(now) == []
+    snapshot = service.snapshot()["jobs"]["provider_update"]
+    assert snapshot["last_result"]["skipped"] == "missed_during_downtime"
+    assert snapshot["last_result"]["ok"] is False
+    assert snapshot["next_execution_at"] > ISO(now)
+    assert executed == []
+
+    # A small scheduler delay inside the grace window still runs once.
+    async with service._lock:
+        job = service._state["jobs"]["model_refresh"]
+        job["enabled"] = True
+        job["next_execution_at"] = ISO(now - timedelta(seconds=10))
+    actions = await service.take_due(now)
+    assert [a["kind"] for a in actions] == ["model_refresh"]
+    await service.execute_actions(actions)
+    assert executed == ["model_refresh"]
+
+    # Repeated wake at the same time never duplicates the occurrence.
+    assert await service.take_due(now) == []
+    assert executed == ["model_refresh"]
+
+
+@pytest.mark.asyncio
+async def test_combined_due_consumes_overlapping_individual_schedules(env, monkeypatch):
+    _store, clock = env
+    service = mm.get_service()
+    await service.ensure_loaded()
+    now = clock["now"]
+    await _force_due(service, "provider_update", "model_refresh", "model_testing", "combined")
+
+    async def fake_execute(kind, *, manual, only_providers=None):
+        assert kind == "combined"
+        return {
+            "ok": True,
+            "partial": False,
+            "recovery_status": "healthy",
+            "steps": {
+                "provider_update": {"ok": True, "partial": False},
+                "model_refresh": {"ok": True, "partial": False},
+                "model_testing": {"ok": True, "partial": False, "passed": 1},
+            },
+        }
+
+    monkeypatch.setattr(service, "_execute_job", fake_execute)
+    actions = await service.take_due(now)
+    assert len(actions) == 1
+    assert actions[0]["kind"] == "combined"
+    assert actions[0]["consumed"] == ["provider_update", "model_refresh", "model_testing"]
+    for job in mm.JOB_IDS:
+        assert service.snapshot()["jobs"][job]["next_execution_at"] > ISO(now)
+    await service.execute_actions(actions)
+    snapshot = service.snapshot()
+    assert snapshot["jobs"]["combined"]["last_result"]["ok"] is True
+    for other in ("provider_update", "model_refresh", "model_testing"):
+        assert snapshot["jobs"][other]["last_result"]["via"] == "combined"
+        assert snapshot["jobs"][other]["last_execution_at"] == ISO(now)
+    # No duplicate testing/discovery job follows the combined execution.
+    assert await service.take_due(now) == []
+
+
+# ── combined workflow ordering and shared catalog reuse ─────────────────────
+
+@pytest.mark.asyncio
+async def test_combined_workflow_order_and_no_duplicate_discovery(env, monkeypatch):
+    _store, _clock = env
+    statuses = [_status("openrouter")]
+    calls = _setup_discovery(
+        monkeypatch,
+        statuses,
+        probe_plans={"openrouter": [_status("openrouter")]},
+        fetch_plans={"openrouter": [("ok", _models("openrouter", ["model-a"]), None)]},
+    )
+    pm = _manager(monkeypatch, ("openrouter", {"default_model": "primary"}))
+    test_calls = _install_fake_tester(monkeypatch, {("openrouter", "model-a"): "AVAILABLE"})
+    service = mm.get_service()
+
+    result = await service.run_manual("combined")
+    assert result["ok"] is True
+    assert result["workflow"] == [
+        "provider_update", "model_refresh", "model_testing", "pool_update",
+    ]
+    assert list(result["steps"]) == ["provider_update", "model_refresh", "model_testing"]
+    # Probe once, fetch the catalog once; Model Testing reuses the refreshed
+    # catalog and does not discover the same provider a second time.
+    assert calls["probe"] == ["openrouter"]
+    assert calls["fetch"] == ["openrouter"]
+    assert test_calls == [("openrouter", "model-a")]
+    assert pm.get_model_candidates("openrouter") == ["model-a"]
+    assert result["recovery_status"] == "healthy"
+    assert result["steps"]["model_testing"]["snapshot_saved"] is True
+
+
+# ── provider recovery: quota, rate-limit waits, auth, user-disabled ─────────
+
+@pytest.mark.asyncio
+async def test_quota_block_waits_for_retry_time_then_recovers_into_runtime_pool(env, monkeypatch):
+    _store, clock = env
+    statuses = [_status("openrouter"), _status("groq")]
+    calls = _setup_discovery(
+        monkeypatch,
+        statuses,
+        probe_plans={"openrouter": [_status("openrouter")], "groq": [_status("groq")]},
+        fetch_plans={
+            "openrouter": [
+                ("ok", _models("openrouter", ["model-a", "model-b"]), None),
+                ("error", [], {"http_status": 402, "retry_after": 600}),
+                ("ok", _models("openrouter", ["model-a", "model-b"]), None),
+            ],
+            "groq": [
+                ("ok", _models("groq", ["llama-a"]), None),
+                ("ok", _models("groq", ["llama-a"]), None),
+            ],
+        },
+    )
+    pm = _manager(
+        monkeypatch,
+        ("openrouter", {"default_model": "primary"}),
+        ("groq", {"default_model": "primary"}),
+    )
+    test_calls = _install_fake_tester(
+        monkeypatch,
+        {
+            ("openrouter", "model-a"): "AVAILABLE",
+            ("openrouter", "model-b"): "AVAILABLE",
+            ("groq", "llama-a"): "AVAILABLE",
+        },
+    )
+    service = mm.get_service()
+    await service.update_job("model_testing", enabled=True)
+    await service.update_job("combined", enabled=True)
+    await service.run_manual("model_refresh")
+    failed = await service.run_manual("model_refresh")
+    failed_openrouter = {p["provider"]: p for p in failed["providers"]}["openrouter"]
+    assert failed_openrouter["error_class"] == "quota"
+    assert failed_openrouter["reason"] == "quota_exhausted"
+    assert failed["summary"]["removed"] == 0
+    assert service.snapshot()["provider_blocks"]["openrouter"]["kind"] == "quota"
+    assert service.snapshot()["provider_blocks"]["openrouter"]["until"] == ISO(
+        clock["now"] + timedelta(seconds=600)
+    )
+    assert pm.provider_health_state("openrouter")["state"] == "cooling_down"
+    waiting = service.waiting_snapshot()
+    assert any(w["provider"] == "openrouter" and w["reason"] == "quota_exhausted" for w in waiting)
+
+    # Before the wait expires no recovery action is taken.
+    clock["now"] += timedelta(seconds=599)
+    assert await service.take_due(clock["now"]) == []
+
+    # Once eligible, the existing scheduler wake triggers recovery for that
+    # provider only, refreshes its catalog, retests and restores runtime pool.
+    pm.set_model_candidates("groq", ["llama-existing"])
+    clock["now"] += timedelta(seconds=1)
+    actions = await service.take_due(clock["now"])
+    assert [a["kind"] for a in actions] == ["recovery"]
+    assert actions[0]["providers"] == ["openrouter"]
+    await service.execute_actions(actions)
+
+    snapshot = service.snapshot()
+    assert "openrouter" not in snapshot["provider_blocks"]
+    assert snapshot["recovery_due_at"] is None
+    assert snapshot["last_recovery"]["ok"] is True
+    assert snapshot["last_recovery"]["recovery_status"] == "healthy"
+    assert pm.get_model_candidates("openrouter") == ["model-a", "model-b"]
+    assert pm.get_model_candidates("groq") == ["llama-existing"]  # preserved
+    assert pm.provider_health_state("openrouter")["state"] == "healthy"
+    assert service.waiting_snapshot() == []
+    assert calls["fetch"].count("openrouter") >= 3
+    assert     calls["fetch"].count("groq") == 2  # groq was never re-discovered during recovery
+    assert ("openrouter", "model-a") in test_calls
+
+
+@pytest.mark.asyncio
+async def test_rate_limited_model_wait_skips_then_recovers_after_retry_after(env, monkeypatch):
+    _store, clock = env
+    statuses = [_status("openrouter")]
+    _setup_discovery(
+        monkeypatch,
+        statuses,
+        probe_plans={"openrouter": [_status("openrouter")]},
+        fetch_plans={
+            "openrouter": [
+                ("ok", _models("openrouter", ["model-a", "model-b"]), None),
+                ("ok", _models("openrouter", ["model-a", "model-b"]), None),
+                ("ok", _models("openrouter", ["model-a", "model-b"]), None),
+            ],
+        },
+    )
+    pm = _manager(monkeypatch, ("openrouter", {"default_model": "primary"}))
+    plan: dict[tuple[str, str], Any] = {
+        ("openrouter", "model-a"): "AVAILABLE",
+        ("openrouter", "model-b"): {"status": "RATE_LIMITED", "retry_after": 120},
+    }
+    test_calls = _install_fake_tester(monkeypatch, plan)
+    service = mm.get_service()
+    await service.update_job("model_testing", enabled=True)
+    await service.run_manual("model_refresh")
+
+    first = await service.run_manual("model_testing")
+    assert first["failed"] == 1 and first["rate_limited"] == 1
+    assert first["passed"] == 1
+    waiting = first["waiting_for_cooldown"]
+    assert any(w["provider"] == "openrouter" and w["model"] == "model-b" for w in waiting)
+    assert service.snapshot()["model_waits"]["openrouter"]["model-b"]["until"] == ISO(
+        clock["now"] + timedelta(seconds=120)
+    )
+    assert pm.get_model_candidates("openrouter") == ["model-a"]
+    assert service.snapshot()["recovery_due_at"] == ISO(clock["now"] + timedelta(seconds=120))
+
+    # While cooling, the pair is skipped without a provider call.
+    plan[("openrouter", "model-b")] = "AVAILABLE"
+    before_calls = list(test_calls)
+    second = await service.run_manual("model_testing")
+    assert ("openrouter", "model-b") not in test_calls[len(before_calls):]
+    assert second["skipped"] >= 1
+    assert second["passed"] >= 1
+    assert all(
+        not (r.get("provider") == "openrouter" and r.get("model") == "model-b")
+        for r in second.get("results") or []
+    )  # skipped pairs are not tested or reported as provider results
+
+    # After Retry-After the scheduler-driven recovery restores the model.
+    plan[("openrouter", "model-b")] = "AVAILABLE"
+    clock["now"] += timedelta(seconds=121)
+    actions = await service.take_due(clock["now"])
+    assert [a["kind"] for a in actions] == ["recovery"]
+    await service.execute_actions(actions)
+    snapshot = service.snapshot()
+    assert snapshot["model_waits"].get("openrouter") is None
+    test_result = snapshot["jobs"]["model_testing"]["last_result"]
+    assert test_result["recovered"] == [{"provider": "openrouter", "model": "model-b"}]
+    assert pm.get_model_candidates("openrouter") == ["model-a", "model-b"]
+    assert pm.provider_health_state("openrouter")["state"] == "healthy"
+
+
+@pytest.mark.asyncio
+async def test_auth_failure_is_not_auto_retried_and_manual_recheck_recovers(env, monkeypatch):
+    _store, clock = env
+    statuses = [_status("openrouter")]
+    calls = _setup_discovery(
+        monkeypatch,
+        statuses,
+        probe_plans={"openrouter": [_status("openrouter")]},
+        fetch_plans={"openrouter": [("ok", _models("openrouter", ["model-a"]), None)]},
+    )
+    pm = _manager(monkeypatch, ("openrouter", {"default_model": "primary"}))
+    _install_fake_tester(monkeypatch, {("openrouter", "model-a"): "AUTH_ERROR"})
+    service = mm.get_service()
+    await service.update_job("model_testing", enabled=True)
+    await service.run_manual("model_refresh")
+
+    result = await service.run_manual("model_testing")
+    assert result["failed"] == 1 and result["auth_error"] == 1
+    assert service.snapshot()["provider_blocks"]["openrouter"]["kind"] == "auth"
+    assert service.snapshot()["recovery_due_at"] is None
+    assert pm.provider_health_state("openrouter")["state"] == "disabled"
+    assert service.waiting_snapshot() == []  # auth is a permanent block, not a cooldown
+
+    # Automatic testing skips the auth-blocked provider without calling it.
+    await _force_due(service, "model_testing")
+    actions = await service.take_due(clock["now"])
+    assert [a["kind"] for a in actions] == ["model_testing"]
+    await service.execute_actions(actions)
+    snapshot = service.snapshot()
+    skipped_entry = snapshot["jobs"]["model_testing"]["last_result"]
+    assert skipped_entry["skipped_providers"][0]["reason"] == "auth_failed"
+    assert snapshot["provider_blocks"]["openrouter"]["kind"] == "auth"
+
+    # Manual provider recheck validates the (now fixed) credential and clears
+    # both the maintenance auth block and runtime health.
+    manual = await service.run_manual("provider_update")
+    assert manual["providers"][0]["status"] == "available"
+    assert manual["providers"][0]["recovered"] is True
+    assert "openrouter" not in service.snapshot()["provider_blocks"]
+    assert pm.provider_health_state("openrouter")["state"] == "healthy"
+    assert calls["probe"] == ["openrouter"]
+
+
+@pytest.mark.asyncio
+async def test_user_disabled_provider_is_never_enabled_or_probed(env, monkeypatch):
+    _store, _clock = env
+    statuses = [_status("openrouter"), _status("groq")]
+    calls = _setup_discovery(
+        monkeypatch,
+        statuses,
+        probe_plans={"openrouter": [_status("openrouter")]},
+        fetch_plans={"openrouter": [("ok", _models("openrouter", ["model-a"]), None)]},
+    )
+    pm = _manager(
+        monkeypatch,
+        ("openrouter", {"default_model": "primary"}),
+        ("groq", {"enabled": False, "default_model": "primary"}),
+    )
+    pm.set_model_candidates("groq", ["legacy-model"])
+    test_calls = _install_fake_tester(
+        monkeypatch, {("openrouter", "model-a"): "AVAILABLE"},
+    )
+    service = mm.get_service()
+
+    update = await service.run_manual("provider_update")
+    groq_update = {p["provider"]: p for p in update["providers"]}["groq"]
+    assert groq_update["status"] == "skipped"
+    assert groq_update["reason"] == "disabled_by_user"
+    assert pm.get_provider_config("groq").enabled is False
+
+    await service.run_manual("model_refresh")
+    refresh = service.snapshot()["jobs"]["model_refresh"]["last_result"]
+    groq_refresh = {p["provider"]: p for p in refresh["providers"]}["groq"]
+    assert groq_refresh["skipped"] is True and groq_refresh["reason"] == "disabled_by_user"
+    assert service.snapshot()["catalogs"]["openrouter"]["models"] == ["model-a"]
+
+    await service.run_manual("model_testing")
+    assert ("groq", "legacy-model") not in test_calls
+    assert pm.get_model_candidates("groq") == ["legacy-model"]
+    assert pm.get_model_candidates("openrouter") == ["model-a"]
+    assert pm.get_provider_config("groq").enabled is False
+    assert "groq" not in calls["probe"]
+    assert "groq" not in calls["fetch"]
+
+
+@pytest.mark.asyncio
+async def test_manual_streaming_payload_records_waits_without_replacing_snapshot(env, monkeypatch):
+    _store, _clock = env
+    service = mm.get_service()
+    await service.update_job("model_testing", enabled=True)
+    payload = {
+        "success": True,
+        "partial": False,
+        "snapshot_saved": True,
+        "tested_at": ISO(_clock["now"]),
+        "providers": [],
+        "models": [],
+        "summary": {"total": 1, "available": 1},
+        "results": [{"provider": "openrouter", "model": "model-a", "status": "AVAILABLE"}],
+    }
+    recorded = await service.record_test_payload(payload, source="panel")
+    assert recorded["manual"] is True and recorded["source"] == "panel"
+    assert recorded["passed"] == 1
+    assert service.snapshot()["jobs"]["model_testing"]["last_result"]["manual"] is True
+    # Partial streaming payloads must never overwrite a saved snapshot.
+    partial = dict(payload, partial=True, snapshot_saved=True)
+    await service.record_test_payload(partial, source="panel", persist_artifacts=True)
+    stored = await mm.get_service()._store_test_payload(partial)
+    assert stored["snapshot_saved"] is False
+    assert stored["snapshot_skipped_partial"] is True
+
+
+# ── shared runtime integrations ─────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_task_scheduler_drives_due_maintenance_on_its_existing_wake_loop():
+    events: list[str] = []
+    started = asyncio.Event()
+
+    class FakeMaintenance:
+        def __init__(self):
+            self.take_due_calls: list[Any] = []
+
+        def next_due(self):
+            return None
+
+        async def take_due(self, reference):
+            self.take_due_calls.append(reference)
+            return [{"kind": "provider_update"}] if len(self.take_due_calls) == 1 else []
+
+        async def execute_actions(self, actions):
+            events.append("started")
+            started.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                events.append("cancelled")
+                raise
+
+    async def empty_due(*args, **kwargs):
+        return []
+
+    repo = InMemoryTaskRepository()
+    repo.list_due_tasks = empty_due  # type: ignore[assignment]
+    maintenance = FakeMaintenance()
+    scheduler = TaskScheduler(repo, 1, maintenance=maintenance)
+    now = datetime(2026, 1, 3, 12, 0, tzinfo=timezone.utc)
+    await scheduler.run_once(now)
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    assert events == ["started"]
+    assert maintenance.take_due_calls == [now]
+    assert len(scheduler._maintenance_tasks) == 1
+    await scheduler.stop()
+    assert events == ["started", "cancelled"]
+    assert scheduler._maintenance_tasks == set()
+
+
+@pytest.mark.asyncio
+async def test_provider_update_and_model_refresh_do_not_require_a_new_provider_endpoint(env, monkeypatch):
+    _store, _clock = env
+    # A provider that has no key remains not_configured; probe/refresh never
+    # invent an endpoint or call a network client for it.
+    statuses = [_status("openrouter"), _status("cohere", has_key=False)]
+    calls = _setup_discovery(
+        monkeypatch,
+        statuses,
+        probe_plans={"openrouter": [_status("openrouter")]},
+        fetch_plans={"openrouter": [("ok", _models("openrouter", ["model-a"]), None)]},
+    )
+    service = mm.get_service()
+    update = await service.run_manual("provider_update")
+    refresh = await service.run_manual("model_refresh")
+    assert {p["provider"]: p["status"] for p in update["providers"]}["cohere"] == "not_configured"
+    assert {p["provider"]: p["status"] for p in refresh["providers"]}["cohere"] == "not_configured"
+    assert calls["probe"] == ["openrouter"]
+    assert calls["fetch"] == ["openrouter"]
+
+
+# ── settings UI ─────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_settings_ui_exposes_manual_and_automatic_controls(env):
+    from backend.bot.handlers import ai as ai_handler
+    from backend.helper.panels import get_panel, get_action, get_input
+
+    ai_handler.register(None, 1)
+    service = mm.get_service()
+    await service.update_job(
+        "model_testing", enabled=True,
+        schedule={"kind": "minutes", "every": 30, "timezone": "UTC"},
+    )
+    service._state["providers"]["openrouter"] = {
+        "status": "available", "validated": True, "has_key": True,
+        "recovered": False, "recovery_status": "healthy",
+    }
+    title, body, buttons = await ai_handler._ai_model_maintenance_panel_handler(MagicMock(), "")
+    assert title == "Model Maintenance"
+    assert "**Manual actions**" in body and "**Automatic schedules**" in body
+    assert "Test Models" in body and "Refresh Models" in body
+    assert "Update Providers" in body and "Refresh Providers and Test Models" in body
+    assert "openrouter: available" in body
+    assert "Every 30 minutes (UTC)" in body
+    assert "**Waiting for cooldown**" in body
+    data, labels = _button_data(buttons)
+    assert "Test Models" in labels and "Refresh Models" in labels
+    assert "action:ai_maint_run:model_refresh" in data
+    assert "action:ai_maint_run:provider_update" in data
+    assert "action:ai_maint_combined" in data
+    assert "panel:ai_maint_job:model_testing" in data
+
+    job_title, job_body, job_buttons = await ai_handler._ai_maint_job_panel_handler(
+        MagicMock(), "model_testing",
+    )
+    assert job_title == mm.JOB_LABELS["model_testing"]
+    assert "Status · On" in job_body
+    assert "Schedule · Every 30 minutes (UTC)" in job_body
+    assert "Last execution ·" in job_body and "Next ·" in job_body
+    job_data, _job_labels = _button_data(job_buttons)
+    assert "action:ai_maint_toggle:model_testing" in job_data
+    assert "action:ai_maint_run:model_testing" in job_data
+    for mode in ("minutes", "hours", "daily", "weekly"):
+        assert f"action:ai_maint_mode:model_testing:{mode}" in job_data
+    assert "input:ai_maint:model_testing_minutes" in job_data
+    assert "action:ai_maint_weekday:model_testing:5" in job_data
+
+    # Existing callbacks/panels stay registered, alongside the new maintenance ones.
+    assert get_panel("ai_model_maintenance") is not None
+    assert get_panel("ai_maint_job") is not None
+    assert get_panel("ai_model_fallback") is not None
+    assert get_action("ai_test_models") is not None
+    assert get_action("ai_refresh_providers") is not None
+    assert get_action("ai_refresh_models") is not None
+    assert get_action("ai_maint_run") is not None
+    assert get_action("ai_maint_combined") is not None
+    assert get_input("ai_maint", "model_refresh_minutes") is not None
+    assert get_input("ai_maint", "combined_weekly_time") is not None
+
+
+@pytest.mark.asyncio
+async def test_settings_ui_toggle_mode_and_weekday_actions_work_without_restart(env):
+    from backend.bot.handlers import ai as ai_handler
+
+    ai_handler.register(None, 1)
+    service = mm.get_service()
+    await service.update_job("provider_update", enabled=False)
+    title, body, _buttons = await ai_handler._ai_maint_mode_action(
+        MagicMock(), "provider_update:daily", 0,
+    )
+    assert title == mm.JOB_LABELS["provider_update"]
+    assert "Daily at 03:00" in body
+    title, body, _ = await ai_handler._ai_maint_toggle_action(
+        MagicMock(), "provider_update", 0,
+    )
+    assert "Status · On" in body
+    assert service.snapshot()["jobs"]["provider_update"]["enabled"] is True
+    title, body, _ = await ai_handler._ai_maint_weekday_action(
+        MagicMock(), "provider_update:5", 0,
+    )
+    assert "Weekly on" in body
+    assert 5 in service.snapshot()["jobs"]["provider_update"]["schedule"]["weekdays"]

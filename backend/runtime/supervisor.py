@@ -269,6 +269,7 @@ class RuntimeSupervisor:
         await self._apply_ai_config_at_boot()
         await self._restore_ai_fallback_settings()
         await self._restore_ai_model_candidates()
+        await self._restore_ai_model_maintenance()
 
     async def _apply_ai_config_at_boot(self) -> None:
         """Apply the persisted AI config to the live runtime once at startup.
@@ -342,6 +343,25 @@ class RuntimeSupervisor:
             raise
         except Exception as exc:  # noqa: BLE001 — candidate restore is never fatal
             logger.warning("AI model candidate restore failed: %s", type(exc).__name__)
+
+    async def _restore_ai_model_maintenance(self) -> None:
+        """Load persisted Model Maintenance schedules/catalogs at boot."""
+        try:
+            from backend.ai import model_maintenance
+
+            result = await asyncio.wait_for(
+                model_maintenance.load(), timeout=CANDIDATE_RESTORE_TIMEOUT_S,
+            )
+            logger.info(
+                "AI model maintenance restore at boot: jobs_enabled=%s",
+                sum(1 for job in result.get("jobs", {}).values() if job.get("enabled")),
+            )
+        except asyncio.TimeoutError:
+            logger.warning("AI model maintenance restore at boot: status=timeout")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — restore is never fatal
+            logger.warning("AI model maintenance restore failed: %s", type(exc).__name__)
 
     async def _provision_media_engines(self) -> None:
         """Provision the OPTIONAL OCR/STT engines behind the media boundary.
@@ -590,8 +610,11 @@ class RuntimeSupervisor:
                 get_task_repository(), notification_service, self.owner_id
             )
 
+            from backend.ai import model_maintenance
+
             self._task_scheduler = TaskScheduler(
-                get_task_repository(), self.owner_id, coordinator, outcome_notifier
+                get_task_repository(), self.owner_id, coordinator, outcome_notifier,
+                maintenance=model_maintenance.get_service(),
             )
 
             # Event-driven automation shares the same repository, execution

@@ -541,6 +541,22 @@ def get_not_configured_providers(results: list[ProviderStatus] | None = None) ->
     return [r for r in results if not r.has_key]
 
 
+def scan_provider_configs() -> list[ProviderStatus]:
+    """ENV-only provider scan (no network probe, no cache write)."""
+    return [_scan_provider(p) for p in _PROVIDERS]
+
+
+async def probe_provider(name: str) -> ProviderStatus | None:
+    """Validate ONE provider's configured key (no global cache write)."""
+    info = get_provider_info(name)
+    if info is None:
+        return None
+    status = _scan_provider(info)
+    if not status.has_key:
+        return status
+    return await _validate_provider(status)
+
+
 def get_provider_info(name: str) -> dict[str, Any] | None:
     """Return the raw provider metadata dict for a provider name."""
     for p in _PROVIDERS:

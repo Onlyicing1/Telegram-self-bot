@@ -183,7 +183,7 @@ async def _persist_test_snapshot(payload: dict) -> dict:
     return payload
 
 
-async def run_streaming_test(owner_id: int, event) -> None:
+async def run_streaming_test(owner_id: int, event, *, claimed: bool = False) -> None:
     """Run the streaming test and edit the launching panel via the guardian.
 
     ``event`` is the CallbackQuery event whose button launched the run; its
@@ -191,6 +191,8 @@ async def run_streaming_test(owner_id: int, event) -> None:
     shared with the batch action path, so the two entry points never drift.
     The running flag is cleared in ``finally`` on success, failure, and
     cancellation alike — even when a helper import dies inside the body.
+    ``claimed`` means the caller already acquired the single-flight Model
+    Maintenance model_testing claim, released here when the run ends.
     """
     import backend.bot.handlers.ai as _ai_mod
 
@@ -244,6 +246,20 @@ async def run_streaming_test(owner_id: int, event) -> None:
         payload = await _persist_test_snapshot(payload)
         _ai_mod._last_test_payload = payload
 
+        # Keep Model Maintenance's last result, cooldown waits and recovery
+        # due in sync with the manual streaming run — no second snapshot write
+        # and no extra database poll (the snapshot was just persisted above).
+        try:
+            from backend.ai import model_maintenance
+
+            await model_maintenance.get_service().record_test_payload(
+                payload, source="panel", persist_artifacts=False,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Test Modules maintenance record failed: %s", exc)
+
         from backend.bot.handlers.ai import _render_test_results
 
         body, buttons = _render_test_results(payload)
@@ -251,4 +267,11 @@ async def run_streaming_test(owner_id: int, event) -> None:
         guardian.submit(title, built, terminal=True)
         await guardian.wait()
     finally:
+        if claimed:
+            try:
+                from backend.ai import model_maintenance
+
+                model_maintenance.get_service().release("model_testing")
+            except Exception:
+                pass
         _ai_mod._test_running = False

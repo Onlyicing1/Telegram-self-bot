@@ -1536,6 +1536,41 @@ it does not depend on or redefine any other UI delivery.
 - Only then may this item be marked implemented; this roadmap entry itself does
   not mark it complete.
 
+## Model availability maintenance — DELIVERED 2026-12-25
+
+Status: **IMPLEMENTED AND TESTED** (details and validation in
+`IMPLEMENTATION_REPORT.md` section 7). This workstream is separate from the
+deferred large-context distribution/chunk scheduling/synthesis work, which was
+not modified.
+
+Delivered:
+
+- Manual **Test Models**, **Refresh Models**, **Update Providers** and
+  **Refresh Providers and Test Models** actions in the existing AI settings
+  surface (Model Maintenance panel linked from AI, Provider and Test Modules).
+- Per-job automatic schedules for provider update, model refresh, Model Testing
+  and the optional combined workflow: toggle, every N minutes/hours, daily
+  HH:MM, weekly on selected weekdays HH:MM, timezone, last/next execution, last
+  result and Run Now. Persisted in the existing `bot_settings` document and
+  restored across restarts without a schema change or restart to edit/disable.
+- Existing `TaskScheduler` wake loop drives due work and recovery; one
+  single-flight claim prevents manual/scheduled overlap, duplicate scheduled
+  runs and catch-up replay; combined-due runs consume overlapping individual
+  due jobs.
+- Provider recovery respects cooldown/`Retry-After`, distinguishes rate limits,
+  exhausted quota, auth, removed models and temporary failures, rechecks when
+  eligible, refreshes catalogs, retests and restores proven models to the shared
+  ProviderManager pool without restart; credentials/user-disabled providers are
+  never overwritten or enabled.
+- Catalog change reporting (new, removed, returned, metadata changed) with
+  last-known-good preservation on temporary discovery failure; only complete
+  test runs publish the runtime pool.
+- New `tests/test_model_maintenance.py` regression suite plus existing
+  model/fallback/runtime/scheduler suites passing.
+
+Remaining: live Telegram/provider/Render verification; large-context
+chunking/synthesis changes remain deferred and untouched.
+
 ## Open items carried over (untouched by this delivery)
 
 - `tests/test_task_scheduler.py::test_recovered_interrupted_occurrence_is_picked_up_by_run_once`

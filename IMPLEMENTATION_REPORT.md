@@ -200,3 +200,90 @@ Inspected baseline: `origin/main` `9216a8900453e800e1dbf8b0c67d26637b686756`.
 ```
 AI_LATENCY_TRACE id=9f3a1c7d2e40 outcome=success total_ms=1619.8 stage_count=11 dropped=0 skipped=0 provider=gemini model=gemini-2.5-flash provider_calls=2 provider_retries=0 tool_calls=0 db_calls=6 db_ms=48.2 stages=telegram_update:1.8:ok,semaphore_wait:0.3:ok,config_load:12.4:ok,telegram_context:41.6:ok(messages=10),ai_history_restore:26.7:ok(depth=1,count=50),context_build:1.2:ok(depth=1),prompt_build:8.9:ok(depth=1),provider_request:1498.3:ok(depth=1,attempt=1,call=primary),conversation_update:0.6:ok(depth=1),ai_engine:1536.9:ok,telegram_delivery:26.8:ok(chunks=1)
 ```
+
+## 7. Model Maintenance delivery — manual/automatic testing, refresh and provider updates
+
+Inspected and implemented on top of `origin/main` `c278712` (2026-12-25).
+
+### Implemented behavior
+
+- **Manual actions** in the new **Model Maintenance** panel (AI main panel,
+  Provider panel and Test Modules results all link to it):
+  - **Test Models** keeps the existing streaming Test Modules diagnostic.
+  - **Refresh Models** runs the new multi-provider refresh and reports added,
+    removed, returned and metadata-changed models.
+  - **Update Providers** validates configured provider keys with isolated
+    per-provider probes.
+  - **Refresh Providers and Test Models** runs the combined workflow in order:
+    Provider Update → Model Refresh → Model Testing → shared candidate pool.
+- **Automatic schedules** for `provider_update`, `model_refresh`,
+  `model_testing` and the optional `combined` workflow. Each job has its own
+  toggle, schedule, Run Now, last/next execution and last result. Modes:
+  every N minutes (1–1440), every N hours (1–168), daily HH:MM and weekly on
+  multiple selected weekdays HH:MM, using the project's existing scheduling
+  primitives and timezone convention (default `TZ`, fallback Asia/Tehran/UTC).
+  Changes and disable take effect without restart; state is persisted in one
+  bounded `bot_settings` document (`ai_model_maintenance:v1`) — no Supabase
+  schema change. Schedules and results restore at boot through the existing
+  `Supervisor` and are driven by the existing `TaskScheduler` wake loop (no
+  second scheduler/executor/loop).
+- **Overlap, duplicate and catch-up safety**: one in-memory single-flight claim
+  covers manual Test Modules streaming, manual maintenance actions, scheduled
+  jobs and recovery. Due boundaries advance before execution; an occurrence
+  more than 60 seconds overdue is skipped forward (`missed_during_downtime`),
+  never replayed. When the combined schedule is due, overlapping individual
+  due jobs are consumed by the combined run instead of duplicated.
+- **Provider recovery**: temporary rate limits, exhausted quota, authentication
+  failures, removed/invalid models and temporary errors stay distinct.
+  Cooldowns and `Retry-After` are respected; eligible due recovery is driven by
+  the same scheduler. Recovery rechecks only the affected provider, refreshes
+  its catalog when possible, retests eligible models and restores proven
+  models to the existing ProviderManager candidate pool and health state.
+  User-disabled providers are never probed, enabled or modified; credentials
+  and endpoints are never overwritten or invented; auth failures are not
+  auto-retried (a manual recheck or changed credential can recover them).
+- **Last-known-good preservation**: a failed or incomplete model discovery
+  keeps the previous catalog and removes nothing; only a complete successful
+  response updates the current catalog. `ever_seen` distinguishes new models
+  from previously unavailable models that returned. Only complete test runs
+  publish the pool; partial runs never replace saved results or the pool.
+- **Resource protection**: bounded provider refresh/probe concurrency (3),
+  one-at-a-time testing per provider, reuse of refreshed catalogs by Model
+  Testing/combined runs to avoid duplicate discovery, isolated per-provider
+  failures, concise credential-free logs, and bounded persisted state.
+- **UI**: manual vs automatic actions are separated; panels show schedule
+  status/configuration, last and next execution, provider discovery results,
+  discovered/tested/passed/failed/skipped counts, cooldown waits, partial
+  failures and recovery status. Existing Test Modules, Provider, Model
+  Fallback and Automatic Fallback panels/callbacks remain registered.
+
+### Changed files
+
+| File | Change |
+|---|---|
+| `backend/ai/model_maintenance.py` | New persisted maintenance service: schedule validation/modes, single-flight claims, provider gating/blocks, catalog change detection/LKG, testing analysis/pool/health/snapshot recording, combined workflow, due scheduling/recovery, formatting helpers. |
+| `backend/ai/model_discovery.py` | Records last discovery HTTP status and `Retry-After` (delta or HTTP date), exposes `get_last_fetch_error`; clears error metadata on resets/cache clears. |
+| `backend/ai/discovery.py` | Added ENV-only `scan_provider_configs()` and isolated `probe_provider(name)` without cache writes. |
+| `backend/ai/model_tester.py` | Optional maintenance inputs (`providers_status`, `catalogs`, `skip_providers`, `skip_pairs`, `preserve_providers`, `per_provider_concurrency`) with backward-compatible call signatures and per-provider semaphores. |
+| `backend/ai/providers/manager/manager.py` | Added `get_model_candidates`, `provider_health_state`, `record_maintenance_success`, `record_maintenance_failure` (auth/quota/rate/removed/temporary classification). |
+| `backend/ai/task_scheduler.py` | Optional maintenance hook on the existing wake loop; launches one tracked execution task and cancels it on stop; next-due hint included in sleep calculation. |
+| `backend/runtime/supervisor.py` | Loads persisted maintenance state at boot (non-fatal timeout-guarded) and passes the service to `TaskScheduler`. |
+| `backend/bot/handlers/ai.py` | Model Maintenance + automatic job panels, manual/automatic callbacks and inputs, links from AI/Provider/Test Modules panels, single-flight coordination for streaming tests. |
+| `backend/bot/handlers/ai_test_progress.py` | Releases the model_testing claim and records the completed streaming payload into maintenance state (without a second snapshot write). |
+| `tests/test_model_maintenance.py` | New regression suite covering all required manual/automatic, scheduling, persistence, overlap, ordering, isolation, recovery, catalog change, runtime pool, UI and backward-compatibility scenarios. |
+| `IMPLEMENTATION_REPORT.md`, `ROADMAP.md` | Delivery record and roadmap status. |
+
+### Validation
+
+- `PYTHONPATH=/tmp/pydeps:. python3 -m pytest -q tests/test_model_maintenance.py tests/test_model_tester*.py tests/test_model_candidate_pool.py tests/test_automatic_model_fallback.py tests/test_automatic_fallback_contract.py tests/test_editor_fallback_catalog_regressions.py tests/test_task_scheduler.py tests/test_11_runtime_wiring.py tests/test_14_tool_honesty_glass.py tests/test_13_model_selection.py`: **223 passed**.
+- Full suite (`PYTHONPATH=/tmp/pydeps:. python3 -m pytest -q`): **8,610 passed, 27 skipped, 1 failed**; the single failure is `tests/test_40_usage_read_side.py::test_daily_usage_read`, an unrelated existing time-of-day boundary test (26-hours-ago sample crosses two UTC dates near midnight); it reproduces alone and was not modified in this delivery.
+- `python3 -m compileall -q backend tests`: exit 0.
+- `python3 -m py_compile` all changed files: exit 0.
+- `git diff --check`: exit 0.
+
+### Remaining verification gaps
+
+- No live Telegram session, live provider/network calls or deployment were run;
+  tests use scripted discovery/providers and an in-memory settings store.
+- Large-context distribution, chunk scheduling and synthesis logic were not
+  modified.

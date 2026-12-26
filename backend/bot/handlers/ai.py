@@ -283,6 +283,7 @@ async def _ai_main_panel_handler(event, extra: str) -> tuple[str, str, list] | N
     builder.add_buttons((sym.label(sym.ICON_PROVIDER, "Provider"), "panel:ai_provider"), (sym.label(sym.OP_MANAGE, "Settings"), "panel:ai_settings"))
     builder.add_row(sym.label(sym.PANEL_HEADING, "Media Analysis"), "panel:ai_media")
     builder.add_row("Test Modules", "action:ai_test_models")
+    builder.add_row("Model Maintenance", "panel:ai_model_maintenance")
     _nav_buttons(builder)
     return "AI", "\n".join(lines), builder.build()
 
@@ -350,6 +351,7 @@ async def _ai_provider_panel_handler(event, extra: str) -> tuple[str, str, list]
         builder.add_row(sym.label(sym.OP_SEARCH, "Search Capability"), "panel:ai_web_search")
 
     builder.add_row(sym.label(sym.OP_REFRESH, "Refresh"), "action:ai_refresh_providers")
+    builder.add_row("Model Maintenance", "panel:ai_model_maintenance")
     _nav_buttons(builder)
     return f"{sym.ICON_PROVIDER} Provider", "\n".join(lines), builder.build()
 
@@ -1672,6 +1674,7 @@ def _render_test_results(
         builder.add_buttons(*nav)
     builder.add_row(sym.label(sym.OP_REFRESH, "Refresh All Models"), "action:ai_test_refresh")
     builder.add_row(sym.label(sym.CONTENT_STATIC, "Saved Results"), "action:ai_test_models")
+    builder.add_row("Model Maintenance", "panel:ai_model_maintenance")
     if results:
         builder.add_row("⌕ All Results", "action:ai_test_details")
     builder.add_row(sym.label(sym.CONTENT_STATIC, "Pick Model"), "panel:ai_model")
@@ -1702,16 +1705,33 @@ async def _launch_test_run(event) -> tuple[str, str, list]:
     or the DB). The panel is edited by the throttled progress renderer — at
     most one progress edit per segment window — and the final view reuses
     the canonical results renderer below, so both paths stay identical.
+    The single-flight Model Maintenance model_testing claim also blocks an
+    overlapping automatic/manual maintenance run.
     """
     global _test_running
     from backend.bot.handlers import ai_test_progress
+    from backend.ai import model_maintenance
 
+    service = model_maintenance.get_service()
+    if not service.try_claim("model_testing"):
+        return _test_running_view()
     owner_id = await _get_owner_id()
     _test_running = True
-    guarded_create_task(
-        ai_test_progress.run_streaming_test(owner_id, event),
-        name="ai_test_models:run",
-    )
+
+    async def _run_claimed():
+        try:
+            await ai_test_progress.run_streaming_test(owner_id, event, claimed=True)
+        finally:
+            # Usually already released by run_streaming_test; this also covers
+            # a mocked/early-return runner so the single-flight never leaks.
+            service.release("model_testing")
+
+    try:
+        guarded_create_task(_run_claimed(), name="ai_test_models:run")
+    except Exception:
+        service.release("model_testing")
+        _test_running = False
+        raise
     builder = InlinePanelBuilder()
     builder.add_row(sym.label(sym.OP_HOME, "Home"), "panel:_nav:home")
     builder.add_row("Overview", "panel:ai")
@@ -1764,7 +1784,9 @@ async def _ai_test_models_action(event, extra: str, chat_id: int) -> tuple[str, 
     global _last_test_payload
     from backend.ai import test_snapshot
 
-    if _test_running:
+    from backend.ai import model_maintenance
+
+    if _test_running or model_maintenance.get_service().is_running():
         return _test_running_view()
 
     # The in-memory payload is the authoritative cache for this process: a
@@ -1790,7 +1812,9 @@ async def _ai_test_models_action(event, extra: str, chat_id: int) -> tuple[str, 
 
 async def _ai_test_refresh_action(event, extra: str, chat_id: int) -> tuple[str, str, list] | None:
     """The ONLY path that spends provider calls: a complete explicit refresh."""
-    if _test_running:
+    from backend.ai import model_maintenance
+
+    if _test_running or model_maintenance.get_service().is_running():
         return _test_running_view()
     return await _launch_test_run(event)
 
@@ -2008,6 +2032,422 @@ async def _ai_test_page_action(event, extra: str, chat_id: int) -> tuple[str, st
     return "Test Modules", body, buttons
 
 
+def _maint_result_lines(job: str, result: dict | None, limit: int = 12) -> list[str]:
+    """Compact, bounded maintenance result lines for the Glass panels."""
+    from backend.ai import model_maintenance as mm
+
+    if not isinstance(result, dict) or not result:
+        return ["_Never run_"]
+    if result.get("error"):
+        return [f"{sym.STATE_FAILED} Failed · {result.get('error')}"]
+    if result.get("skipped"):
+        return [f"{sym.STATE_PAUSED} Skipped · {result.get('skipped')}"]
+    if job == "combined" and isinstance(result.get("steps"), dict):
+        lines = ["Workflow · Provider Update → Model Refresh → Model Testing → Pool update"]
+        for step in ("provider_update", "model_refresh", "model_testing"):
+            step_result = result["steps"].get(step) or {}
+            lines.append(f"**{mm.JOB_LABELS[step]}**")
+            lines.extend(_maint_result_lines(step, step_result, limit=6))
+        lines.append(f"Recovery · {result.get('recovery_status', 'unknown')}")
+        return lines[:limit]
+
+    lines: list[str] = []
+    if job == "provider_update":
+        summary = result.get("summary") or {}
+        lines.append(
+            f"Providers {summary.get('providers_checked', 0)} · available {summary.get('available', 0)} · "
+            f"invalid {summary.get('invalid', 0)} · skipped {summary.get('skipped', 0)}"
+        )
+        recovered = result.get("recovered") or []
+        if recovered:
+            lines.append("Recovered · " + ", ".join(str(x) for x in recovered[:5]))
+        for entry in (result.get("providers") or [])[:6]:
+            text = f"{entry.get('provider')}: {entry.get('status')}"
+            if entry.get("validated"):
+                text += " (validated)"
+            if entry.get("recovered"):
+                text += " · recovered"
+            if entry.get("reason"):
+                text += f" · {entry.get('reason')}"
+            lines.append("  " + text)
+    elif job == "model_refresh":
+        summary = result.get("summary") or {}
+        lines.append(
+            f"Discovered {summary.get('discovered', 0)} · added {summary.get('added', 0)} · "
+            f"removed {summary.get('removed', 0)} · returned {summary.get('returned', 0)} · "
+            f"metadata changed {summary.get('metadata_changed', 0)}"
+        )
+        lines.append(
+            f"Providers failed {summary.get('providers_failed', 0)} · "
+            f"skipped {summary.get('providers_skipped', 0)}"
+        )
+        for key, label in (
+            ("added", "Added"), ("removed", "Removed"),
+            ("returned", "Returned"), ("metadata_changed", "Metadata changed"),
+        ):
+            values = result.get(key) or []
+            if values:
+                shown = ", ".join(str(item)[:42] for item in values[:4])
+                lines.append(f"{label} · {shown}" + (" …" if len(values) > 4 else ""))
+        for entry in (result.get("partial_failures") or [])[:4]:
+            lines.append(
+                f"  Partial · {entry.get('provider')}: "
+                f"{entry.get('reason') or entry.get('status') or 'failed'}"
+            )
+    elif job == "model_testing":
+        lines.append(
+            f"Discovered {result.get('discovered', 0)} · tested {result.get('tested', 0)} · "
+            f"passed {result.get('passed', 0)} · failed {result.get('failed', 0)} · "
+            f"skipped {result.get('skipped', 0)}"
+        )
+        lines.append(
+            f"Rate limited {result.get('rate_limited', 0)} · invalid {result.get('invalid', 0)} · "
+            f"auth {result.get('auth_error', 0)} · no credits {result.get('insufficient_credits', 0)}"
+        )
+        lines.append(f"Recovery · {result.get('recovery_status', 'unknown')}")
+        if result.get("partial"):
+            if result.get("snapshot_saved") is False and "snapshot_saved" in result:
+                lines.append(f"{sym.STATE_WARNING} Partial run — saved snapshot unchanged")
+            else:
+                lines.append(f"{sym.STATE_WARNING} Partial run")
+        elif result.get("snapshot_saved"):
+            lines.append(f"{sym.OP_SAVE} Snapshot saved")
+        recovered = result.get("recovered") or []
+        if recovered:
+            lines.append(
+                "Recovered · " + ", ".join(
+                    f"{item.get('provider')}/{item.get('model')}" for item in recovered[:3]
+                )
+            )
+        for entry in (result.get("partial_failures") or [])[:4]:
+            reasons = ", ".join(str(x) for x in (entry.get("reasons") or [])) or "failed"
+            lines.append(f"  Partial · {entry.get('provider')}: {reasons}")
+    else:
+        summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}
+        if summary:
+            lines.append(" · ".join(f"{k} {v}" for k, v in list(summary.items())[:6]))
+        else:
+            lines.append("Completed.")
+    waiting = result.get("waiting_for_cooldown") or []
+    if waiting:
+        lines.append(f"Waiting for cooldown · {len(waiting)}")
+    return lines[:limit]
+
+
+async def _ai_model_maintenance_panel_handler(event, extra: str) -> tuple[str, str, list] | None:
+    from backend.ai import model_maintenance as mm
+
+    service = mm.get_service()
+    await service.ensure_loaded()
+    state = service.snapshot()
+    lines = [
+        "**Model Maintenance**",
+        "",
+        "**Manual actions**",
+        "Test Models · Refresh Models · Update Providers · Refresh Providers and Test Models",
+        "Run any action below now.",
+        "",
+        "**Automatic schedules**",
+    ]
+    for job in mm.JOB_IDS:
+        job_state = state["jobs"][job]
+        schedule = job_state.get("schedule") or {}
+        tz = schedule.get("timezone")
+        enabled = bool(job_state.get("enabled"))
+        lines.append(f"**{mm.JOB_LABELS[job]}** · {'On' if enabled else 'Off'}")
+        lines.append(f"  {mm.format_schedule(schedule)}")
+        lines.append(
+            f"  Next · {mm.format_time(job_state.get('next_execution_at'), tz) if enabled else '—'} · "
+            f"Last · {mm.format_time(job_state.get('last_execution_at'), tz)}"
+        )
+        result_lines = _maint_result_lines(job, job_state.get("last_result"), limit=2)
+        if result_lines:
+            lines.append("  " + result_lines[0])
+    lines.extend(["", "**Provider discovery**"])
+    provider_result = (state["jobs"]["provider_update"].get("last_result") or {})
+    entries = provider_result.get("providers") if isinstance(provider_result, dict) else None
+    if entries:
+        for entry in entries[:8]:
+            text = f"  {entry.get('provider')}: {entry.get('status')}"
+            if entry.get("validated"):
+                text += " (validated)"
+            if entry.get("recovered"):
+                text += " · recovered"
+            if entry.get("reason"):
+                text += f" · {entry.get('reason')}"
+            lines.append(text)
+    elif state.get("providers"):
+        for name, info in sorted(state["providers"].items())[:8]:
+            text = f"  {name}: {info.get('status', 'unknown')}"
+            if info.get("validated"):
+                text += " (validated)"
+            if info.get("recovered"):
+                text += " · recovered"
+            lines.append(text)
+    else:
+        lines.append("_No provider update recorded yet._")
+    lines.extend(["", "**Waiting for cooldown**"])
+    waiting = service.waiting_snapshot()
+    if waiting:
+        tz_default = mm.default_timezone()
+        for item in waiting[:5]:
+            lines.append(
+                f"  {item.get('provider')} · {item.get('model')} · "
+                f"{mm.format_time(item.get('until'), tz_default)} · {item.get('reason')}"
+            )
+        if len(waiting) > 5:
+            lines.append(f"  _…and {len(waiting) - 5} more_")
+    else:
+        lines.append("_None_")
+    last_combined = state["jobs"]["combined"].get("last_result") or {}
+    last_test = state["jobs"]["model_testing"].get("last_result") or {}
+    test_view = last_combined if isinstance(last_combined, dict) and last_combined.get("steps") else last_test
+    if isinstance(test_view, dict) and test_view.get("steps"):
+        test_view = (test_view.get("steps") or {}).get("model_testing") or {}
+    recovery_status = (test_view or {}).get("recovery_status")
+    if recovery_status:
+        lines.append(f"\nRecovery status · {recovery_status}")
+    failures = (test_view or {}).get("partial_failures") or []
+    refresh_failures = (state["jobs"]["model_refresh"].get("last_result") or {}).get("partial_failures") or []
+    failed_names = []
+    for entry in list(failures) + list(refresh_failures):
+        name = entry.get("provider") or entry.get("reason")
+        if name and str(name) not in failed_names:
+            failed_names.append(str(name))
+    if failed_names:
+        lines.append("Partial failures · " + ", ".join(failed_names[:5]))
+    if state.get("running_job"):
+        lines.append(f"\nRunning · {state['running_job']}")
+
+    builder = InlinePanelBuilder()
+    builder.add_row(sym.label(sym.OP_REFRESH, "Test Models"), "action:ai_test_refresh")
+    builder.add_row(sym.label(sym.OP_REFRESH, "Refresh Models"), "action:ai_maint_run:model_refresh")
+    builder.add_row(sym.label(sym.OP_REFRESH, "Update Providers"), "action:ai_maint_run:provider_update")
+    builder.add_row(sym.label(sym.OP_REFRESH, "Refresh Providers and Test Models"), "action:ai_maint_combined")
+    for job in mm.JOB_IDS:
+        job_state = state["jobs"][job]
+        mark = sym.STATE_ACTIVE if job_state.get("enabled") else sym.STATE_PAUSED
+        builder.add_row(f"{mark} {mm.JOB_LABELS[job]}", f"panel:ai_maint_job:{job}")
+    _nav_buttons(builder)
+    return "Model Maintenance", "\n".join(lines).rstrip(), builder.build()
+
+
+async def _ai_model_maintenance_inline_builder(event, extra: str) -> list:
+    result = await _ai_model_maintenance_panel_handler(event, extra)
+    if result is None:
+        return [render("Model Maintenance", "Error.", [])]
+    title, body, buttons = result
+    return [render(title, body, buttons)]
+
+
+async def _ai_maint_job_panel_handler(event, extra: str) -> tuple[str, str, list] | None:
+    from backend.ai import model_maintenance as mm
+
+    job = (extra or "").strip()
+    if job not in mm.JOB_IDS:
+        return await _ai_model_maintenance_panel_handler(event, "")
+    service = mm.get_service()
+    await service.ensure_loaded()
+    state = service.snapshot()
+    job_state = state["jobs"][job]
+    schedule = job_state.get("schedule") or {}
+    tz = schedule.get("timezone")
+    enabled = bool(job_state.get("enabled"))
+    lines = [
+        f"**{mm.JOB_LABELS[job]}**",
+        "",
+        f"Status · {'On' if enabled else 'Off'}",
+        f"Schedule · {mm.format_schedule(schedule)}",
+        f"Timezone · {tz}",
+        f"Next · {mm.format_time(job_state.get('next_execution_at'), tz) if enabled else '—'}",
+        f"Last execution · {mm.format_time(job_state.get('last_execution_at'), tz)}",
+        "",
+        "**Last result**",
+    ]
+    lines.extend(_maint_result_lines(job, job_state.get("last_result"), limit=14))
+    waiting = service.waiting_snapshot()
+    if waiting:
+        lines.extend(["", "**Waiting for cooldown**"])
+        for item in waiting[:4]:
+            lines.append(
+                f"  {item.get('provider')} · {item.get('model')} · "
+                f"{mm.format_time(item.get('until'), mm.default_timezone())} · {item.get('reason')}"
+            )
+    if state.get("running_job"):
+        lines.append(f"\nRunning · {state['running_job']}")
+    selected_days = set(schedule.get("weekdays") or []) if schedule.get("kind") == "weekly" else set()
+    builder = InlinePanelBuilder()
+    builder.add_row(
+        sym.label(sym.OP_PAUSE if enabled else sym.OP_RESUME, f"Turn {'off' if enabled else 'on'}"),
+        f"action:ai_maint_toggle:{job}",
+    )
+    builder.add_row(sym.label(sym.OP_REFRESH, "Run now"), f"action:ai_maint_run:{job}")
+    builder.add_buttons(
+        (sym.label(sym.SCHEDULE_INTERVAL, "Every N minutes"), f"action:ai_maint_mode:{job}:minutes"),
+        (sym.label(sym.SCHEDULE_INTERVAL, "Every N hours"), f"action:ai_maint_mode:{job}:hours"),
+    )
+    builder.add_buttons(
+        (sym.label(sym.SCHEDULE_DAILY, "Daily at time"), f"action:ai_maint_mode:{job}:daily"),
+        (sym.label(sym.SCHEDULE_WEEKLY, "Weekly on weekdays"), f"action:ai_maint_mode:{job}:weekly"),
+    )
+    builder.add_buttons(
+        ("Set minutes…", f"input:ai_maint:{job}_minutes"),
+        ("Set hours…", f"input:ai_maint:{job}_hours"),
+    )
+    builder.add_buttons(
+        ("Set daily time…", f"input:ai_maint:{job}_daily_time"),
+        ("Set weekly time…", f"input:ai_maint:{job}_weekly_time"),
+    )
+    day_labels = []
+    for day in range(7):
+        mark = sym.SELECT_MARKED if day in selected_days else sym.SELECT_EMPTY
+        day_labels.append((f"{mark} {mm.WEEKDAYS[day]}", f"action:ai_maint_weekday:{job}:{day}"))
+    builder.add_buttons(*day_labels[:4])
+    builder.add_buttons(*day_labels[4:])
+    builder.add_row(sym.label(sym.OP_BACK, "Back"), "panel:ai_model_maintenance")
+    _nav_buttons(builder)
+    return mm.JOB_LABELS[job], "\n".join(lines).rstrip(), builder.build()
+
+
+async def _ai_maint_job_inline_builder(event, extra: str) -> list:
+    result = await _ai_maint_job_panel_handler(event, extra)
+    if result is None:
+        return [render("Model Maintenance", "Error.", [])]
+    title, body, buttons = result
+    return [render(title, body, buttons)]
+
+
+def _maint_notice(result: dict) -> str:
+    if not isinstance(result, dict):
+        return "Completed."
+    if result.get("error"):
+        return f"{sym.STATE_FAILED} {result.get('error')}"
+    if result.get("partial"):
+        notice = f"{sym.STATE_WARNING} Completed with partial failures."
+    else:
+        notice = f"{sym.OP_SAVE} Completed."
+    if result.get("persisted") is False:
+        notice += f" {sym.STATE_WARNING} Settings could not be saved."
+    return notice
+
+
+async def _run_maint_background(job: str) -> None:
+    from backend.ai import model_maintenance as mm
+
+    service = mm.get_service()
+    try:
+        await service.run_manual(job, preclaimed=True)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — background task never crashes loop
+        logger.warning("Model maintenance background job failed (%s): %s", job, type(exc).__name__)
+    finally:
+        if service.is_running(job):
+            service.release(job)
+
+
+def _maint_with_notice(panel, notice: str):
+    title, body, buttons = panel
+    return title, (f"{notice}\n\n{body}" if notice else body), buttons
+
+
+async def _ai_maint_run_action(event, extra: str, chat_id: int):
+    from backend.ai import model_maintenance as mm
+
+    service = mm.get_service()
+    job = (extra or "").split(":", 1)[0].strip()
+    if job not in mm.JOB_IDS:
+        return await _ai_model_maintenance_panel_handler(event, "")
+    await service.ensure_loaded()
+    if job in ("provider_update", "model_refresh"):
+        if service.is_running():
+            notice = f"{sym.MEDIA_UNKNOWN} Already running — wait for the current run."
+        else:
+            result = await service.run_manual(job)
+            notice = _maint_notice(result)
+        panel = await _ai_maint_job_panel_handler(event, job)
+        return _maint_with_notice(panel, notice)
+    if not service.try_claim(job):
+        panel = await _ai_maint_job_panel_handler(event, job)
+        return _maint_with_notice(panel, f"{sym.MEDIA_UNKNOWN} Already running — wait for the current run.")
+    guarded_create_task(_run_maint_background(job), name=f"ai_maint:{job}")
+    panel = await _ai_maint_job_panel_handler(event, job)
+    return _maint_with_notice(panel, "… Started — reopen this panel to see the result.")
+
+
+async def _ai_maint_combined_action(event, extra: str, chat_id: int):
+    from backend.ai import model_maintenance as mm
+
+    service = mm.get_service()
+    await service.ensure_loaded()
+    if not service.try_claim("combined"):
+        panel = await _ai_model_maintenance_panel_handler(event, "")
+        return _maint_with_notice(panel, f"{sym.MEDIA_UNKNOWN} Already running — wait for the current run.")
+    guarded_create_task(_run_maint_background("combined"), name="ai_maint:combined")
+    panel = await _ai_model_maintenance_panel_handler(event, "")
+    return _maint_with_notice(
+        panel,
+        "… Started Refresh Providers and Test Models — reopen this panel to see the result.",
+    )
+
+
+async def _ai_maint_toggle_action(event, extra: str, chat_id: int):
+    from backend.ai import model_maintenance as mm
+
+    job = (extra or "").strip()
+    ok, message = await mm.get_service().toggle_job(job)
+    panel = await _ai_maint_job_panel_handler(event, job)
+    mark = sym.OP_SAVE if ok else sym.STATE_FAILED
+    return _maint_with_notice(panel, f"{mark} {message}")
+
+
+async def _ai_maint_mode_action(event, extra: str, chat_id: int):
+    from backend.ai import model_maintenance as mm
+
+    job, _, mode = (extra or "").partition(":")
+    ok, message = await mm.get_service().set_mode(job.strip(), mode.strip())
+    panel = await _ai_maint_job_panel_handler(event, job.strip())
+    mark = sym.OP_SAVE if ok else sym.STATE_FAILED
+    return _maint_with_notice(panel, f"{mark} {message}")
+
+
+async def _ai_maint_weekday_action(event, extra: str, chat_id: int):
+    from backend.ai import model_maintenance as mm
+
+    job, _, day = (extra or "").partition(":")
+    ok, message = await mm.get_service().set_weekday(job.strip(), day.strip())
+    panel = await _ai_maint_job_panel_handler(event, job.strip())
+    mark = sym.OP_SAVE if ok else sym.STATE_FAILED
+    return _maint_with_notice(panel, f"{mark} {message}")
+
+
+def _make_maint_input_handler(job: str, field: str):
+    async def _handler(text, chat_id, msg_id, inline_chat_id, inline_msg_id):
+        from backend.ai import model_maintenance as mm
+
+        service = mm.get_service()
+        value = (text or "").strip()
+        if field == "minutes":
+            ok, message = await service.set_interval(job, "minutes", value)
+        elif field == "hours":
+            ok, message = await service.set_interval(job, "hours", value)
+        elif field == "daily_time":
+            ok, message = await service.set_clock(job, "daily", value)
+        elif field == "weekly_time":
+            ok, message = await service.set_clock(job, "weekly", value)
+        else:
+            ok, message = False, "Unknown schedule field."
+        result = f"{sym.OP_SAVE} {message}" if ok else f"{sym.STATE_FAILED} {message}"
+
+        async def _restore_panel(event, _extra):
+            return await _ai_maint_job_panel_handler(event, job)
+
+        await _finish_input(
+            result, _restore_panel, chat_id, msg_id, inline_chat_id, inline_msg_id,
+        )
+    return _handler
+
+
 async def _finish_input(
     notice: str,
     restore_panel,
@@ -2199,6 +2639,10 @@ def register(client, owner_id: int) -> None:
         register_inline_builder("ai_details", _ai_details_inline_builder)
         register_panel("ai_diagnostics", _ai_diagnostics_panel_handler, parent="ai", title="⊞ Diagnostics")
         register_inline_builder("ai_diagnostics", _ai_diagnostics_inline_builder)
+        register_panel("ai_model_maintenance", _ai_model_maintenance_panel_handler, parent="ai", title="Model Maintenance")
+        register_inline_builder("ai_model_maintenance", _ai_model_maintenance_inline_builder)
+        register_panel("ai_maint_job", _ai_maint_job_panel_handler, parent="ai_model_maintenance", title="Automatic Maintenance")
+        register_inline_builder("ai_maint_job", _ai_maint_job_inline_builder)
         register_action("ai_select_provider", _ai_select_provider_action)
         register_action("ai_select_model", _ai_select_model_action)
         register_action("ai_model_pick_idx", _ai_model_pick_idx_action)
@@ -2215,6 +2659,34 @@ def register(client, owner_id: int) -> None:
         register_action("ai_toggle_show_question", _ai_toggle_show_question_action)
         register_action("ai_content_language", _ai_content_language_action)
         register_action("ai_toggle_auto_fallback", _ai_toggle_auto_fallback_action)
+        register_action("ai_maint_run", _ai_maint_run_action)
+        register_action("ai_maint_combined", _ai_maint_combined_action)
+        register_action("ai_maint_toggle", _ai_maint_toggle_action)
+        register_action("ai_maint_mode", _ai_maint_mode_action)
+        register_action("ai_maint_weekday", _ai_maint_weekday_action)
+        from backend.ai import model_maintenance as _mm
+        for _maint_job in _mm.JOB_IDS:
+            _job_label = _mm.JOB_LABELS[_maint_job]
+            register_input("ai_maint", f"{_maint_job}_minutes", {
+                "handler": _make_maint_input_handler(_maint_job, "minutes"),
+                "prompt": f"**{_job_label}**\n\nRun every N minutes.\nEnter a whole number from 1 to 1440.\n\n_Reply below._",
+                "back": f"panel:ai_maint_job:{_maint_job}",
+            })
+            register_input("ai_maint", f"{_maint_job}_hours", {
+                "handler": _make_maint_input_handler(_maint_job, "hours"),
+                "prompt": f"**{_job_label}**\n\nRun every N hours.\nEnter a whole number from 1 to 168.\n\n_Reply below._",
+                "back": f"panel:ai_maint_job:{_maint_job}",
+            })
+            register_input("ai_maint", f"{_maint_job}_daily_time", {
+                "handler": _make_maint_input_handler(_maint_job, "daily_time"),
+                "prompt": f"**{_job_label}**\n\nRun daily at HH:MM (24-hour time).\nExample: 03:00\n\n_Reply below._",
+                "back": f"panel:ai_maint_job:{_maint_job}",
+            })
+            register_input("ai_maint", f"{_maint_job}_weekly_time", {
+                "handler": _make_maint_input_handler(_maint_job, "weekly_time"),
+                "prompt": f"**{_job_label}**\n\nRun weekly on the selected weekdays at HH:MM (24-hour time).\nExample: 04:30\n\n_Reply below._",
+                "back": f"panel:ai_maint_job:{_maint_job}",
+            })
         register_input("ai_settings", "trigger_en", {
             "handler": _ai_trigger_en_input,
             "prompt": "**English wake word**\n\nOne word, said before your message.\nSend 'clear' to remove.\n\n_Reply below._",

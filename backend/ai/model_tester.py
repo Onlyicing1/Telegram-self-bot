@@ -74,7 +74,7 @@ _MODELS_IN_RESPONSE = 30
 
 # Fixed vocabulary for the launch source. Anything else is reported as
 # ``unknown`` so a log line can never carry caller-supplied text.
-_RUN_SOURCES = frozenset({"panel", "http", "unknown"})
+_RUN_SOURCES = frozenset({"panel", "http", "maintenance", "unknown"})
 
 
 def _run_source(source: str | None) -> str:
@@ -481,6 +481,10 @@ test_single_model.__test__ = False  # Tell pytest not to collect this as a test 
 async def _build_targets(
     providers_status: list[Any],
     active_config: dict[str, Any] | None = None,
+    *,
+    catalogs: dict[str, list[Any]] | None = None,
+    skip_providers: set[str] | None = None,
+    skip_pairs: set[tuple[str, str]] | None = None,
 ) -> tuple[list[dict[str, str]], list[dict[str, Any]], dict[str, list[Any]]]:
     """Select every chat-capable model of every chat provider.
 
@@ -521,11 +525,17 @@ async def _build_targets(
     for p in providers_status:
         if p.capability_kind != "chat":
             continue
+        if skip_providers and p.name in skip_providers:
+            complete_models[p.name] = []
+            continue
         base = {"provider": p.name, "display_name": p.display_name, "icon": p.icon}
 
         models: list[Any] = []
         discovery_source = ""
-        if p.has_key:
+        if catalogs is not None and p.name in catalogs:
+            models = list(catalogs.get(p.name) or [])
+            discovery_source = "maintenance"
+        elif p.has_key:
             info = get_provider_info(p.name) or {}
             api_key = _get_env(info.get("env_vars", []))
             base_url = p.base_url or info.get("default_base_url", "")
@@ -590,6 +600,8 @@ async def _build_targets(
             pair = (p.name, model_id)
             if pair in seen_pairs:
                 continue
+            if skip_pairs and pair in skip_pairs:
+                continue
             seen_pairs.add(pair)
             targets.append({**base, "model": model_id})
 
@@ -601,18 +613,29 @@ async def _run_test_with_semaphore(
     target: dict[str, str],
     per_model_timeout: float,
     auth_blocked: set[str] | None = None,
+    provider_sem: asyncio.Semaphore | None = None,
 ):
     async with sem:
         provider = target["provider"]
         if auth_blocked is not None and provider in auth_blocked:
             return _auth_short_circuit_result(target)
-        result = await test_single_model(
-            provider,
-            target["display_name"],
-            target["icon"],
-            target["model"],
-            timeout=per_model_timeout,
-        )
+        if provider_sem is not None:
+            async with provider_sem:
+                result = await test_single_model(
+                    provider,
+                    target["display_name"],
+                    target["icon"],
+                    target["model"],
+                    timeout=per_model_timeout,
+                )
+        else:
+            result = await test_single_model(
+                provider,
+                target["display_name"],
+                target["icon"],
+                target["model"],
+                timeout=per_model_timeout,
+            )
         if auth_blocked is not None and result.get("status") == "AUTH_ERROR":
             auth_blocked.add(provider)
         return result
@@ -624,6 +647,7 @@ async def _run_targets_bounded(
     overall_timeout: float | None,
     auth_blocked: set[str],
     on_result=None,
+    per_provider_concurrency: int | None = None,
 ) -> tuple[list[dict[str, Any] | None], bool]:
     """Run every target with a FIXED number of worker tasks.
 
@@ -640,6 +664,13 @@ async def _run_targets_bounded(
 
     concurrency = max(1, min(_TEST_CONCURRENCY, len(targets)))
     sem = asyncio.Semaphore(concurrency)
+    provider_sems: dict[str, asyncio.Semaphore] = {}
+    if per_provider_concurrency is not None:
+        provider_limit = max(1, int(per_provider_concurrency))
+        for target in targets:
+            name = target["provider"]
+            if name not in provider_sems:
+                provider_sems[name] = asyncio.Semaphore(provider_limit)
     next_index = 0
     index_lock = asyncio.Lock()
 
@@ -654,7 +685,8 @@ async def _run_targets_bounded(
             target = targets[index]
             try:
                 item = await _run_test_with_semaphore(
-                    sem, target, per_model_timeout, auth_blocked
+                    sem, target, per_model_timeout, auth_blocked,
+                    provider_sems.get(target["provider"]),
                 )
             except asyncio.CancelledError:
                 raise
@@ -759,6 +791,7 @@ def _feed_production_candidates(
     providers_status: list[Any],
     *,
     partial: bool = False,
+    preserve_providers: set[str] | None = None,
 ) -> dict[str, list[str]] | None:
     """Publish the AVAILABLE test results to the runtime model-level pool.
 
@@ -786,6 +819,11 @@ def _feed_production_candidates(
         for p in providers_status:
             if p.capability_kind != "chat" or not p.has_key or p.name == "dummy":
                 continue
+            if preserve_providers and p.name in preserve_providers:
+                existing = pm.get_model_candidates(p.name)
+                published[p.name] = list(existing)
+                pm.set_model_candidates(p.name, published[p.name])
+                continue
             published[p.name] = list(feed.get(p.name, []))
             pm.set_model_candidates(p.name, published[p.name])
         for provider, models in feed.items():
@@ -805,6 +843,13 @@ async def test_all_models(
     overall_timeout: float | None = None,
     global_budget: int | None = None,
     source: str = "unknown",
+    *,
+    providers_status: list[Any] | None = None,
+    catalogs: dict[str, list[Any]] | None = None,
+    skip_providers: set[str] | None = None,
+    skip_pairs: set[tuple[str, str]] | None = None,
+    preserve_providers: set[str] | None = None,
+    per_provider_concurrency: int | None = None,
 ) -> dict[str, Any]:
     """Test every chat-capable model of every chat provider.
 
@@ -822,15 +867,26 @@ async def test_all_models(
     run_source = _run_source(source)
     started = time.monotonic()
     logger.info("MODEL_TEST_RUN_START run_id=%s source=%s", run_id, run_source)
-    providers_status = await discover_providers(force_refresh=True)
+    if providers_status is None:
+        providers_status = await discover_providers(force_refresh=True)
 
+    build_kwargs: dict[str, Any] = {}
+    if catalogs is not None:
+        build_kwargs["catalogs"] = catalogs
+    if skip_providers is not None:
+        build_kwargs["skip_providers"] = skip_providers
+    if skip_pairs is not None:
+        build_kwargs["skip_pairs"] = skip_pairs
     targets, discovered_models, complete_models = await _build_targets(
-        providers_status,
+        providers_status, **build_kwargs,
     )
 
     auth_blocked: set[str] = set()
+    run_kwargs: dict[str, Any] = {}
+    if per_provider_concurrency is not None:
+        run_kwargs["per_provider_concurrency"] = per_provider_concurrency
     by_index, partial = await _run_targets_bounded(
-        targets, per_model_timeout, overall_timeout, auth_blocked,
+        targets, per_model_timeout, overall_timeout, auth_blocked, **run_kwargs,
     )
     tested_at = datetime.now(timezone.utc).isoformat()
 
@@ -857,6 +913,7 @@ async def test_all_models(
     annotate_is_free(results, complete_models, providers_status)
     feed = _feed_production_candidates(
         results, complete_models, providers_status, partial=partial,
+        preserve_providers=preserve_providers,
     )
     if feed is not None:
         # Persist only a COMPLETE feed; a partial run already refused above.
@@ -969,6 +1026,13 @@ async def test_all_models_streaming(
     on_progress: Callable[[int, int], None] | None = None,
     on_result: Callable[[dict[str, Any]], None] | None = None,
     source: str = "unknown",
+    *,
+    providers_status: list[Any] | None = None,
+    catalogs: dict[str, list[Any]] | None = None,
+    skip_providers: set[str] | None = None,
+    skip_pairs: set[tuple[str, str]] | None = None,
+    preserve_providers: set[str] | None = None,
+    per_provider_concurrency: int | None = None,
 ) -> dict[str, Any]:
     """Streaming twin of ``test_all_models`` (same targets, same results).
 
@@ -984,10 +1048,18 @@ async def test_all_models_streaming(
     run_source = _run_source(source)
     started = time.monotonic()
     logger.info("MODEL_TEST_RUN_START run_id=%s source=%s", run_id, run_source)
-    providers_status = await discover_providers(force_refresh=True)
+    if providers_status is None:
+        providers_status = await discover_providers(force_refresh=True)
 
+    build_kwargs: dict[str, Any] = {}
+    if catalogs is not None:
+        build_kwargs["catalogs"] = catalogs
+    if skip_providers is not None:
+        build_kwargs["skip_providers"] = skip_providers
+    if skip_pairs is not None:
+        build_kwargs["skip_pairs"] = skip_pairs
     targets, discovered_models, complete_models = await _build_targets(
-        providers_status,
+        providers_status, **build_kwargs,
     )
 
     total = len(targets)
@@ -1029,8 +1101,12 @@ async def test_all_models_streaming(
         }
 
     auth_blocked: set[str] = set()
+    run_kwargs: dict[str, Any] = {}
+    if per_provider_concurrency is not None:
+        run_kwargs["per_provider_concurrency"] = per_provider_concurrency
     by_index, partial = await _run_targets_bounded(
         targets, per_model_timeout, overall_timeout, auth_blocked, on_result=_note,
+        **run_kwargs,
     )
 
     results: list[dict[str, Any]] = []
@@ -1049,6 +1125,7 @@ async def test_all_models_streaming(
     annotate_is_free(results, complete_models, providers_status)
     feed = _feed_production_candidates(
         results, complete_models, providers_status, partial=partial,
+        preserve_providers=preserve_providers,
     )
     if feed is not None:
         # Persist only a COMPLETE feed; a partial run already refused above.

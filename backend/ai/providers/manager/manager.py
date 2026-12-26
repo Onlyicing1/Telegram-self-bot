@@ -51,8 +51,10 @@ from backend.ai.providers.manager.config_manager import ProviderConfigManager
 from backend.ai.providers.manager.health import (
     AUTH_FAILURES,
     DEFAULT_COOLDOWN_SECONDS,
+    FAILURE_PENALTIES,
     RETRYABLE_FAILURES,
     ProviderHealthTracker,
+    ProviderHealthState,
     classify_rate_limit_scope,
     is_tool_capability_rejection,
     request_exceeds_rate_limit,
@@ -1609,6 +1611,94 @@ class ProviderManager:
             "attempts": attempts,
         }
         return replace(response, metadata=meta)
+
+    def get_model_candidates(self, provider_name: str) -> list[str]:
+        """Current proven Model Testing candidates for one provider (copy)."""
+        return list(self._model_candidates.get(provider_name, []))
+
+    def provider_health_state(self, provider: str) -> dict[str, Any]:
+        """Compact health/cooldown view used by maintenance gating."""
+        health = self._health
+        state = health.state(provider)
+        return {
+            "state": state,
+            "available": state == ProviderHealthState.HEALTHY,
+            "reason": health.last_failure_category(provider),
+            "cooldown_remaining_s": round(health.cooldown_remaining(provider), 1),
+            "quarantine_remaining_s": round(health.quarantine_remaining(provider), 1),
+        }
+
+    def record_maintenance_success(self, provider: str, model: str) -> bool:
+        """A Model Maintenance test PROVED this pair usable.
+
+        A user-disabled provider config is never touched; only health state
+        from runtime failures is cleared by a real successful test. The model
+        pool entry itself is published by the existing candidate feed.
+        """
+        if not provider:
+            return False
+        registered = self._registry.get(provider)
+        if registered is not None and not bool(getattr(registered, "is_enabled", True)):
+            return False
+        self._health.record_success(provider)
+        if model:
+            self._health.record_model_success(provider, model)
+        self._provider_model_failures.pop(provider, None)
+        if model:
+            self._unavailable_models.pop((provider, model), None)
+        return True
+
+    def record_maintenance_failure(
+        self,
+        provider: str,
+        model: str,
+        status: str,
+        retry_after: float | None = None,
+    ) -> str:
+        """Apply one maintenance TEST failure at its evidence-supported scope.
+
+        Temporary limits cool down (honoring Retry-After), exhausted quota
+        cools the provider, auth disables it until configuration changes, and
+        a removed model is marked unavailable for that pair only. Returns the
+        normalized class for the maintenance state.
+        """
+        name = (provider or "").strip()
+        model = (model or "").strip()
+        kind = (status or "").strip().upper()
+        if not name:
+            return "unknown"
+        try:
+            wait = max(0.0, float(retry_after)) if retry_after is not None else 0.0
+        except (TypeError, ValueError):
+            wait = 0.0
+        if kind == "AUTH_ERROR":
+            self._health.mark_disabled(name)
+            return "auth"
+        if kind == "INSUFFICIENT_CREDITS":
+            self._health.mark_cooling_down(name, wait or 600.0, "billing")
+            return "quota"
+        if kind == "RATE_LIMITED":
+            seconds = wait or DEFAULT_COOLDOWN_SECONDS
+            if model:
+                self._health.record_model_failure(name, model, "rate_limited", wait or DEFAULT_COOLDOWN_SECONDS)
+            else:
+                self._health.mark_cooling_down(name, seconds, "rate_limited")
+            return "rate_limited"
+        if kind == "INVALID_MODEL":
+            if model:
+                self._mark_model_unavailable(name, model)
+            return "removed_model"
+        category = {
+            "TIMEOUT": "timeout",
+            "BLOCKED": "request",
+            "NOT_CONFIGURED": "request",
+        }.get(kind, "unknown" if kind not in ("PROVIDER_ERROR", "UNKNOWN_ERROR") else "server" if kind == "PROVIDER_ERROR" else "unknown")
+        seconds = wait or FAILURE_PENALTIES.get(category, DEFAULT_COOLDOWN_SECONDS)
+        if model:
+            self._health.record_model_failure(name, model, category, seconds)
+        else:
+            self._health.record_failure(name, category, seconds)
+        return "temporary"
 
     def set_model_candidates(self, provider_name: str, models: list[str]) -> None:
         """Feed discovery-derived candidate models for one provider.
