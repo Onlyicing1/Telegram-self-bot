@@ -1222,6 +1222,131 @@ ProviderManager ownership were unchanged.
 
 ---
 
+## Delivered: Exceptional large-context processing (2026-12-25)
+
+Status: **Implemented and offline-tested. Live Telegram/provider verification not performed.**
+
+Base `890f813`: automatic bounded large-context processing for explicit History
+summarization/translation only. Normal AI requests keep the existing path.
+
+- Activation is automatic when the assembled history exceeds the selected
+  primary model's safe input budget (existing context metadata; conservative
+  8192-token fallback when metadata is missing; instruction/output reserves
+  and 15% safety margin) or the existing path's capacity is exceeded and
+  parallel chunks are needed.
+- Chunking preserves chronology, message boundaries and available reply
+  relationships. Chunks are assigned ONE model each, using only the active
+  primary (if Model Testing-tested) and the persisted Model Testing AVAILABLE
+  candidate pool, filtered by existing provider enablement, health, model
+  cooldown/quarantine/unavailable, capability and measured latency rules.
+- Bounded limits: at most 4 eligible models, global concurrency 4, per-model
+  concurrency 1, 3 attempts per failed chunk on distinct eligible models, and
+  the existing request envelope/capacity controls. No broadcast to all models,
+  no partial summary on failure, no second executor/scheduler/provider stack.
+- Final synthesis is one eligible-model merge; oversized intermediate summaries
+  merge hierarchically. Dispatcher history-tool loop prevention deduplicates
+  completed calls and caps executions, preserving a completed summary even when
+  a later continuation provider round fails.
+- Latency tracing adds activation reason/estimated input, chunk count/model
+  assignment/concurrency, per-chunk duration/attempts/retries/failures,
+  synthesis duration/levels/hierarchical flags, total latency, and separates
+  provider success from confirmed delivery. Logs carry no message content,
+  prompts or credentials.
+- Added `tests/test_large_context_processing.py` (18 tests) plus focused
+  regression run: **315 passed**; compile and diff checks passed. Controlled
+  scripted delay shows parallel overlap; no production speedup is claimed.
+- This delivery does **not** implement the General AI Execution Orchestrator or
+  Scheduled History Phase 6/7; those remain future/deferred items.
+
+---
+
+## Delivered: Dynamic multi-model large-context scheduling (2026-12-25)
+
+Status: **Implemented and offline-tested. Live Telegram/provider verification not performed.**
+
+Forward fix on `e63a339` for production request `233b79b9abb0` (~52,506 tokens,
+11 chunks, 8 success / 3 failed after ~60.5s, no synthesis, unconfirmed delivery).
+
+- Proven causes: static per-chunk reservation/up-front tasks meant failed/slow
+  models held chunks while idle eligible models could not take them; provider
+  failures were collapsed to one generic error with no 429/404/context-length/
+  timeout classification; no per-provider concurrency bound allowed same-
+  provider model fan-out; production Model Testing feed excluded the configured
+  default model while the pool required it; `shared_enabled=false` was a
+  per-manual-call log label and did not itself prevent multi-model selection in
+  the history service.
+- Strict Model Testing eligibility: complete AVAILABLE evidence (including a
+  tested configured primary) is published as `tested_available` and reused by
+  `context_model_pool`; every dispatch rechecks existing manager eligibility.
+  Global fallback disabled remains primary-only; no untested model is used.
+- Dynamic shared queue replaces static assignment: all pending chunks share one
+  work-conserving queue; eligible models with capacity take compatible work,
+  fast models naturally take more chunks, failed chunks requeue/split without
+  restarting successes, and completion order does not affect chronological
+  synthesis. Global concurrency, per-provider concurrency (1 unless the existing
+  manager limit is lower) and per-model concurrency (1) are enforced together.
+- Error-specific recovery: 429 uses existing cooldown and other providers keep
+  working; 404 excludes that model for the request and requeues the chunk;
+  context-length reduces that model's learned budget then uses a compatible
+  model or ordered bounded splitting (depth 3, split-event cap 32, safe split of
+  single oversized messages without dropping id/reply/content); auth excludes
+  the provider; timeout/transient/empty errors have bounded retry/reassignment.
+  Attempts, total calls, recovery wait (10s cap) and request deadline are bounded;
+  cancellation/deadline/terminal failure cancels in-flight child tasks.
+- Final synthesis is chronological and runs only after all required chunks have
+  valid results; hierarchical synthesis uses the same eligibility/queue rules
+  and never reruns successful chunks. Translation shares the queue and preserves
+  ids/chronology/reply metadata. Incomplete work fails honestly; provider success
+  remains distinct from confirmed Telegram delivery.
+- Diagnostics add chunks total/pending/in-flight/completed/failed/split, total
+  attempts, model/provider assignment, durations, reassignment/retry reasons,
+  provider limits, synthesis status/timing and total elapsed under the existing
+  correlation/request trace without logging message content, prompts or
+  credentials.
+- `tests/test_large_context_processing.py` expanded from 18 to **34 tests**
+  covering all 15 required dynamic-queue/error/eligibility/delivery/cancellation/
+  regression scenarios; history AI tools and focused regression suites pass.
+  No production speedup or live delivery is claimed from mocked tests.
+
+---
+
+## Delivered: Resilient adaptive large-context synthesis (2026-12-25)
+
+Status: **Implemented and offline-tested. Live Telegram/provider verification not performed.**
+
+Forward fix on `bc4127d` for production request `2b5fcac5aa9d` (~53,928 tokens,
+11 chunks all successful, hierarchical synthesis failed with `context_length`
+and `rate_limit` errors, ~77s, delivery skipped/unconfirmed).
+
+- Proven causes: learned context budgets and 404/auth exclusions were local to
+  one queue call and lost before synthesis; synthesis sized one final payload
+  against the maximum static map budget instead of each model's full synthesis
+  budget (reduce system prompt + payload + reserved output); synthesis could not
+  wait past the 10s chunk recovery cap for 60s provider cooldowns; synthesis
+  failures discarded all successful chunk summaries; hierarchy had no total
+  request bound or no-progress detection.
+- Synthesis now shares request-scoped learned budgets/exclusions with chunk
+  processing, computes per-model full synthesis input budgets, and uses the same
+  dynamic queue for final merges and chronological hierarchical groups with
+  provider/model/global concurrency and cooldowns. Rate limits reassign or wait
+  within the request deadline; context-length errors reduce the affected model
+  budget and split/retry; completed reductions and chunk results are never
+  restarted. Depth (4), attempts (3), total synthesis requests, queue splits and
+  runtime are bounded, and no-progress is detected.
+- When complete synthesis is still impossible, a clearly labeled chronological
+  partial summary assembled from all successful chunk summaries is delivered
+  instead of discarding them; no failed section is silently omitted. Provider
+  success, synthesis status (`ok`/`partial`/`failed`) and confirmed Telegram
+  delivery stay separate in logs/metadata.
+- Synthesis logs add request id, stage, group count/sizes, estimated input and
+  output tokens, target budget, provider/model, reduction depth, retry reason,
+  cooldown and remaining budget without message content or credentials.
+- `tests/test_large_context_processing.py` expanded from 34 to **44 tests**;
+  focused 12-file regression run **340 passed**; `compileall` and
+  `git diff --check` passed. No live production success or speedup is claimed.
+
+---
+
 ## Future roadmap: General AI Execution Orchestrator
 
 **Status: APPROVED DIRECTION / DESIGN REQUIRED / NOT IMPLEMENTED.**

@@ -45,7 +45,7 @@ def _required(functions, name):
 
 def test_every_registered_tool_reaches_the_provider_exactly_once():
     registry, functions = _functions()
-    assert len(registry.list_names()) == 58
+    assert len(registry.list_names()) == 59
     assert set(functions) == set(registry.list_names())
 
 

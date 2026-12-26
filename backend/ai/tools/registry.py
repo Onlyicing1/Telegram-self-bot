@@ -156,6 +156,7 @@ tool receives the same ``ToolContext`` (telegram, owner_id, tz_str).
     from backend.ai.tools.settings import SettingsGetTool, SettingsSetTool
     from backend.ai.tools.organize import OrganizeListTool, OrganizeCleanTool
     from backend.ai.tools.websearch import WebSearchTool
+    from backend.ai.tools.webfetch import WebFetchTool
     from backend.ai.tools.task import CreateTaskTool
     from backend.ai.tools.task_management_tools import (
         TaskListTool,
@@ -229,6 +230,7 @@ tool receives the same ``ToolContext`` (telegram, owner_id, tz_str).
     registry.register(OrganizeListTool(context))
     registry.register(OrganizeCleanTool(context))
     registry.register(WebSearchTool(context))
+    registry.register(WebFetchTool(context))
     registry.register(CreateTaskTool(context))
     registry.register(TaskListTool(context))
     registry.register(TaskInspectTool(context))

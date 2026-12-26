@@ -546,16 +546,23 @@ async def _ai_wizard_inline_builder(event, extra: str) -> list:
     return [render(title, body, buttons)]
 
 
-async def _ai_settings_panel_handler(event, extra: str) -> tuple[str, str, list] | None:
+async def _ai_settings_panel_handler(
+    event, extra: str, notice: str = "",
+) -> tuple[str, str, list] | None:
     """Personal settings: how you reach the assistant and what replies show.
 
     Informational state lives in the text; actions live in buttons; the
     technical knobs live behind Advanced so this surface stays readable.
     """
+    from backend.ai import content_language as content_language_settings
     from backend.ai.config_store import DEGRADED_READ_KEY
     from backend.ai.engine.telemetry import telemetry
 
     owner_id = await _get_owner_id()
+    try:
+        await content_language_settings.ensure_loaded(owner_id)
+    except Exception as exc:  # noqa: BLE001 — settings text never blocks the panel
+        logger.warning("AI settings: content language load failed: %s", type(exc).__name__)
     config = await _get_saved_config(owner_id)
     reply_stats = telemetry.get_telemetry_pref(owner_id)
     show_question = bool(config.get("show_question", False))
@@ -567,6 +574,8 @@ async def _ai_settings_panel_handler(event, extra: str) -> tuple[str, str, list]
     fa = (config.get("trigger_fa", "") or "").strip()
 
     lines = ["**Settings**", ""]
+    if notice:
+        lines.extend([notice, ""])
     if en and fa:
         lines.append(f'Say "{en}" (or "{fa}" in Persian) to talk to the assistant.')
     elif en:
@@ -590,6 +599,11 @@ async def _ai_settings_panel_handler(event, extra: str) -> tuple[str, str, list]
         lines.append("My message in replies · unavailable (database read failed)")
     else:
         lines.append(f"My message in replies · {'On' if show_question else 'Off'}")
+    lines.append(
+        "Interaction mode · automatic ("
+        "auto-delete timer active → Default/Edit; disabled → Replace; "
+        "unknown → Default/Edit)"
+    )
 
     builder = InlinePanelBuilder()
     builder.add_row("English wake word", "input:ai_settings:trigger_en")
@@ -606,6 +620,7 @@ async def _ai_settings_panel_handler(event, extra: str) -> tuple[str, str, list]
         f"Output language: {content_language['label']} → next",
         "action:ai_content_language",
     )
+    builder.add_row("Interaction mode", "action:ai_chat_modes_current")
     builder.add_row("Model fallback", "panel:ai_model_fallback")
     builder.add_row("Advanced", "panel:ai_settings_adv")
     _nav_buttons(builder)
@@ -613,60 +628,60 @@ async def _ai_settings_panel_handler(event, extra: str) -> tuple[str, str, list]
 
 
 def _content_language_state(owner_id: int) -> dict[str, str]:
-    """The stored global content language, honestly labelled.
-
-    ``ai_preferences`` is not deployed as a table in this build, so the ONE
-    preferences repository is in-process memory. The panel says so instead of
-    presenting the value as durably stored.
-    """
+    """The stored global content language, shown with its real store state."""
+    from backend.ai import content_language as content_language_settings
     from backend.ai import language as language_ai
     from backend.ai.database.manager import get_repository_manager
 
-    try:
-        record = get_repository_manager().preferences.get_or_create(int(owner_id))
-        code = language_ai.normalize(getattr(record, "language", ""))
-    except Exception:  # noqa: BLE001 — a preferences read never breaks the panel
-        code = ""
-    durable = False
-    try:
-        repo = get_repository_manager().preferences
-        durable = type(repo).__name__.startswith("Supabase")
-    except Exception:  # noqa: BLE001
-        durable = False
+    snapshot = content_language_settings.snapshot()
+    if snapshot.get("loaded"):
+        code = str(snapshot.get("language") or "")
+        note = str(snapshot.get("storage_note") or "")
+        if not snapshot.get("readable"):
+            return {
+                "code": "",
+                "label": "Unavailable",
+                "storage_note": note,
+            }
+    else:
+        try:
+            record = get_repository_manager().preferences.get_or_create(int(owner_id))
+            code = language_ai.normalize(getattr(record, "language", ""))
+        except Exception:  # noqa: BLE001 — a preferences read never breaks the panel
+            code = ""
+        note = str(snapshot.get("storage_note") or "")
     return {
-        "code": code if code != language_ai.AUTO else language_ai.AUTO,
+        "code": code,
         "label": (
             "Auto" if code == language_ai.AUTO
             else language_ai.label(code or language_ai.DEFAULT_CODE)
         ),
-        "storage_note": (
-            "Saved durably." if durable
-            else "Held in memory for this process: the ai_preferences table is "
-            "not deployed, so this resets on restart."
-        ),
+        "storage_note": note,
     }
 
 
 async def _ai_content_language_action(event, extra: str, chat_id: int):
-    """Cycle the global content language through the ONE preferences record."""
+    """Cycle the global content language through the durable bot_settings document."""
+    from backend.ai import content_language as content_language_settings
     from backend.ai import language as language_ai
-    from backend.ai.database.manager import get_repository_manager
 
     owner_id = await _get_owner_id()
-    repo = get_repository_manager().preferences
-    record = repo.get_or_create(owner_id)
-    try:
-        current = language_ai.normalize(getattr(record, "language", ""))
-    except language_ai.LanguageError:
-        current = ""
+    snapshot = await content_language_settings.ensure_loaded(owner_id)
+    current = str(snapshot.get("language") or "") if snapshot.get("readable") else ""
     choices = ["", *language_ai.TASK_CODES, language_ai.AUTO]
     try:
         index = choices.index(current)
     except ValueError:
         index = 0
     next_code = choices[(index + 1) % len(choices)]
-    repo.update(owner_id, {"language": next_code or language_ai.DEFAULT_CODE})
-    return await _ai_settings_panel_handler(event, "")
+    ok, detail = await content_language_settings.set_language(
+        next_code or language_ai.DEFAULT_CODE, owner_id,
+    )
+    notice = (
+        f"{sym.OP_SAVE} {detail}" if ok
+        else f"{sym.STATE_FAILED} {detail}"
+    )
+    return await _ai_settings_panel_handler(event, "", notice=notice)
 
 
 async def _ai_settings_inline_builder(event, extra: str) -> list:

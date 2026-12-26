@@ -125,8 +125,9 @@ class ProviderManager:
 
     __slots__ = (
         "_registry", "_metrics", "_config_mgr", "_fallback_chain", "_health",
-        "_unavailable_models", "_model_candidates", "_provider_model_failures",
-        "_tool_incompatible_models", "_fallback_settings",
+        "_unavailable_models", "_model_candidates", "_tested_available",
+        "_provider_model_failures", "_tool_incompatible_models",
+        "_fallback_settings",
     )
 
     def __init__(self, registry: ProviderRegistry | None = None) -> None:
@@ -155,6 +156,11 @@ class ProviderManager:
         # needs tools, so a model stays usable for plain chat.
         self._tool_incompatible_models: dict[tuple[str, str], float] = {}
         self._model_candidates: dict[str, list[str]] = {}
+        # Complete Model Testing AVAILABLE evidence (including a provider's
+        # configured primary, which the routing candidate feed excludes because
+        # the router already tries it first). Read-only eligibility input for
+        # bounded large-context work; never a second router.
+        self._tested_available: dict[str, list[str]] = {}
         # Which DIFFERENT models of one provider failed recently — the
         # evidence that turns model-level failures into a provider outage.
         self._provider_model_failures: dict[str, dict[str, float]] = {}
@@ -1700,6 +1706,89 @@ class ProviderManager:
             self._health.record_failure(name, category, seconds)
         return "temporary"
 
+    def replace_tested_models(self, feed: dict[str, list[str]]) -> None:
+        """Replace the completed Model Testing AVAILABLE evidence snapshot.
+
+        Includes the configured model of a provider when Model Testing proved it
+        AVAILABLE. Routing still uses ``_model_candidates`` exactly as before;
+        this is only the authoritative eligibility evidence for bounded
+        large-context scheduling.
+        """
+        clean: dict[str, list[str]] = {}
+        if isinstance(feed, dict):
+            for provider_name, models in feed.items():
+                name = str(provider_name or "").strip()
+                if not name or name == "dummy" or not isinstance(models, list):
+                    continue
+                ids: list[str] = []
+                for raw in models:
+                    mid = str(raw or "").strip()
+                    if mid and mid not in ids:
+                        ids.append(mid)
+                if ids:
+                    clean[name] = ids
+        self._tested_available = clean
+
+    def provider_concurrency_limit(self, provider_name: str) -> int:
+        """Existing per-provider concurrency ceiling for one provider."""
+        name = str(provider_name or "").strip()
+        if not name:
+            return 1
+        try:
+            return max(1, int(self._health.concurrency_limit(name)))
+        except Exception:  # noqa: BLE001 — missing state is a conservative bound
+            return 1
+
+    def context_model_wait_seconds(
+        self, provider_name: str, model: str,
+    ) -> float | None:
+        """Seconds until one pair can run again; ``None`` when unrecoverable.
+
+        Read-only: consults existing provider/model health, cooldown,
+        quarantine, unavailable TTL and provider enablement/credentials. Used by
+        bounded large-context scheduling to wait only when recovery fits the
+        request deadline, never to busy-wait or retry a permanent failure.
+        """
+        from backend.ai.providers.manager.health import ProviderHealthState
+
+        name = str(provider_name or "").strip()
+        model = str(model or "").strip()
+        if not name or not model or name == "dummy":
+            return None
+        provider = self._registry.get(name)
+        if provider is None:
+            return None
+        try:
+            if not bool(getattr(provider, "is_enabled", True)):
+                return None
+        except Exception:  # noqa: BLE001
+            return None
+        if self._capability_kind(provider) != "chat":
+            return None
+        health = self._health
+        state = health.state(name)
+        if state == ProviderHealthState.DISABLED:
+            return None
+        provider_wait = 0.0
+        if state == ProviderHealthState.QUARANTINED:
+            provider_wait = health.quarantine_remaining(name)
+        elif state == ProviderHealthState.COOLING_DOWN:
+            provider_wait = health.cooldown_remaining(name)
+        elif not self._provider_healthy(provider):
+            return None
+        model_wait = 0.0
+        until = self._unavailable_models.get((name, model))
+        if until is not None:
+            left = until - time.monotonic()
+            if left > 0:
+                model_wait = max(model_wait, left)
+        model_state = health.model_state(name, model)
+        if model_state == ProviderHealthState.QUARANTINED:
+            model_wait = max(model_wait, health.model_quarantine_remaining(name, model))
+        elif model_state == ProviderHealthState.COOLING_DOWN:
+            model_wait = max(model_wait, health.model_cooldown_remaining(name, model))
+        return max(provider_wait, model_wait)
+
     def set_model_candidates(self, provider_name: str, models: list[str]) -> None:
         """Feed discovery-derived candidate models for one provider.
 
@@ -1737,6 +1826,194 @@ class ProviderManager:
 
     def fallback_settings_snapshot(self) -> dict[str, Any]:
         return dict(self._fallback_settings)
+
+    def context_model_eligible(
+        self,
+        provider_name: str,
+        model: str,
+        *,
+        needs_tools: bool = False,
+        needs_json: bool = False,
+    ) -> bool:
+        """True when one (provider, model) pair is usable RIGHT NOW.
+
+        Reuses the manager's existing routing eligibility rules: registered,
+        enabled, healthy, model not cooling/quarantined/unavailable and the
+        requested capabilities present. No request is sent and no state
+        changes, so a caller can honor cooldowns before assigning work.
+        """
+        provider_name = str(provider_name or "").strip()
+        model = str(model or "").strip()
+        if not provider_name or not model or provider_name == "dummy":
+            return False
+        provider = self._registry.get(provider_name)
+        if provider is None:
+            return False
+        try:
+            if not bool(getattr(provider, "is_enabled", True)):
+                return False
+        except Exception:  # noqa: BLE001 — an unreadable flag is not eligibility
+            return False
+        if self._skip_reason_token(provider_name, provider, needs_tools, needs_json):
+            return False
+        return not self._model_unavailable(provider_name, model, needs_tools)
+
+    def context_model_pool(
+        self,
+        *,
+        max_models: int = 4,
+        needs_tools: bool = False,
+        needs_json: bool = False,
+    ) -> dict[str, Any]:
+        """Snapshot of eligible models for bounded large-context work.
+
+        The authoritative eligibility source is the Model Testing AVAILABLE
+        evidence: the complete tested snapshot when present, plus the routing
+        candidate pool for callers/tests that feed candidates directly. The
+        active primary is included only when it is in that tested evidence.
+        Alternatives are never untested defaults or legacy fallback lists.
+        Every entry is re-checked with the manager's existing eligibility rules.
+        When the global Automatic Fallback switch is off, only the primary may
+        be returned (fallback-disabled behavior is never silently overridden).
+        No provider call is made and no routing policy changes.
+        """
+        from backend.ai.model_discovery import get_model_context_length
+
+        try:
+            limit = max(1, min(int(max_models or 1), 8))
+        except (TypeError, ValueError):
+            limit = 4
+
+        def _context_limit(provider_name: str, model: str) -> int:
+            try:
+                return max(0, int(get_model_context_length(provider_name, model) or 0))
+            except Exception:  # noqa: BLE001 — missing metadata is a valid state
+                return 0
+
+        provider_candidates = [
+            (name, provider)
+            for name, provider in self._ordered_candidates(include_all=True)
+            if name and name != "dummy"
+        ]
+        primary: dict[str, Any] | None = None
+        primary_pair: tuple[str, str] = ("", "")
+        if provider_candidates:
+            primary_name, primary_provider = provider_candidates[0]
+            primary_model = self._effective_model(primary_provider)
+            if primary_name and primary_model:
+                primary_pair = (primary_name, primary_model)
+                primary = {
+                    "provider": primary_name,
+                    "model": primary_model,
+                    "source": "primary",
+                    "context_limit": _context_limit(primary_name, primary_model),
+                }
+
+        # Model Testing evidence: the complete snapshot (includes configured
+        # primary) plus the routing candidate feed for direct-candidate callers.
+        tested_by_provider: dict[str, list[str]] = {}
+        for source in (self._model_candidates, self._tested_available):
+            for provider_name, models in source.items():
+                bucket = tested_by_provider.setdefault(provider_name, [])
+                for model in models:
+                    if model and model not in bucket:
+                        bucket.append(model)
+        provider_order: list[str] = []
+        if primary_pair[0]:
+            provider_order.append(primary_pair[0])
+        for name, _provider in self._ordered_candidates(include_all=True):
+            if name and name not in provider_order:
+                provider_order.append(name)
+        for name in tested_by_provider:
+            if name not in provider_order:
+                provider_order.append(name)
+        tested_pairs: list[tuple[str, str]] = []
+        for provider_name in provider_order:
+            if not provider_name or provider_name == "dummy":
+                continue
+            for model in tested_by_provider.get(provider_name, []):
+                pair = (provider_name, model)
+                if pair not in tested_pairs:
+                    tested_pairs.append(pair)
+        tested_set = set(tested_pairs)
+        fallback_enabled = bool(self._fallback_settings.get("enabled", True))
+
+        ordered: list[tuple[str, str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        if primary is not None and primary_pair in tested_set:
+            ordered.append((primary["provider"], primary["model"], "primary"))
+            seen.add(primary_pair)
+        if fallback_enabled:
+            for provider_name, model in tested_pairs:
+                pair = (provider_name, model)
+                if pair in seen:
+                    continue
+                seen.add(pair)
+                ordered.append((provider_name, model, "tested_pool"))
+
+        metrics_by_provider = self._metrics.snapshot()
+        models: list[dict[str, Any]] = []
+        skipped: list[dict[str, str]] = []
+        for provider_name, model, source in ordered:
+            reason = ""
+            provider = self._registry.get(provider_name)
+            if provider is None:
+                reason = "not_registered"
+            else:
+                try:
+                    enabled = bool(getattr(provider, "is_enabled", True))
+                except Exception:  # noqa: BLE001
+                    enabled = False
+                if not enabled:
+                    reason = "disabled"
+                else:
+                    skip = self._skip_reason_token(
+                        provider_name, provider, needs_tools, needs_json,
+                    )
+                    if skip:
+                        reason = skip
+                    elif self._model_unavailable(provider_name, model, needs_tools):
+                        from backend.ai.providers.manager.health import ProviderHealthState
+
+                        state = self._health.model_state(provider_name, model)
+                        if self._model_tool_incompatible(provider_name, model):
+                            reason = "tool_incompatible"
+                        elif state == ProviderHealthState.QUARANTINED:
+                            reason = "quarantined"
+                        elif state == ProviderHealthState.COOLING_DOWN:
+                            reason = "cooling_down"
+                        else:
+                            reason = "model_unavailable"
+            if reason:
+                skipped.append({
+                    "provider": provider_name, "model": model, "reason": reason,
+                })
+                continue
+            metrics = metrics_by_provider.get(provider_name) or {}
+            requests = int(metrics.get("requests", 0) or 0)
+            models.append({
+                "provider": provider_name,
+                "model": model,
+                "source": source,
+                "context_limit": _context_limit(provider_name, model),
+                "average_latency_s": (
+                    round(float(metrics.get("average_latency", 0.0) or 0.0), 3)
+                    if requests else 0.0
+                ),
+                "success_rate": (
+                    round(float(metrics.get("success_rate", 1.0) or 1.0), 4)
+                    if requests else 1.0
+                ),
+                "requests": requests,
+            })
+            if len(models) >= limit:
+                break
+        return {
+            "primary": primary,
+            "models": models,
+            "skipped": skipped[:16],
+            "fallback_enabled": fallback_enabled,
+        }
 
     async def _call_once(
         self,

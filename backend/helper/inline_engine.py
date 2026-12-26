@@ -5,7 +5,10 @@ The helper bot answers InlineQuery events by generating panel results.
 The self-bot triggers inline mode via client.inline_query(bot_username, query)
 and auto-sends the first result.
 """
+import asyncio
+import base64
 import logging
+import struct
 import time
 from typing import Awaitable, Callable, Any
 
@@ -283,9 +286,154 @@ async def trigger(self_client, chat_id: int, query: str) -> tuple[bool, int, int
     return True, msg_chat_id, msg_id, inline_msg_id
 
 
+#: Pending Replace requests waiting for Telegram's inline identity. Keyed by the
+#: exact query text (which contains the request id) and the choosing user id.
+#: Each entry is removed by its caller in a finally block.
+_inline_send_waiters: dict[tuple[str, int], asyncio.Future] = {}
+
+
+def pack_inline_message_id(inline_id: Any) -> str:
+    """Serialize an InputBotInlineMessageID into one bounded string."""
+    if isinstance(inline_id, types.InputBotInlineMessageID64):
+        try:
+            raw = struct.pack(
+                "<iqiq",
+                int(inline_id.dc_id), int(inline_id.owner_id),
+                int(inline_id.id), int(inline_id.access_hash),
+            )
+        except (TypeError, ValueError, struct.error):
+            return ""
+    elif isinstance(inline_id, types.InputBotInlineMessageID):
+        try:
+            raw = struct.pack(
+                "<iqq", int(inline_id.dc_id), int(inline_id.id),
+                int(inline_id.access_hash),
+            )
+        except (TypeError, ValueError, struct.error):
+            return ""
+    else:
+        return ""
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def unpack_inline_message_id(value: Any) -> Any | None:
+    """Rebuild the TL identifier stored by :func:`pack_inline_message_id`."""
+    if not isinstance(value, str) or not value or len(value) > 128:
+        return None
+    padded = value + "=" * (-len(value) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+    except Exception:
+        return None
+    try:
+        if len(raw) == 20:
+            dc_id, msg_id, access_hash = struct.unpack("<iqq", raw)
+            return types.InputBotInlineMessageID(
+                dc_id=dc_id, id=msg_id, access_hash=access_hash,
+            )
+        if len(raw) == 24:
+            dc_id, owner_id, msg_id, access_hash = struct.unpack("<iqiq", raw)
+            return types.InputBotInlineMessageID64(
+                dc_id=dc_id, owner_id=owner_id, id=msg_id,
+                access_hash=access_hash,
+            )
+    except (ValueError, struct.error):
+        return None
+    return None
+
+
+def inline_message_message_id(inline_id: Any) -> int:
+    """The chat message id encoded in an InputBotInlineMessageID."""
+    if isinstance(inline_id, types.InputBotInlineMessageID64):
+        return int(getattr(inline_id, "id", 0) or 0)
+    if isinstance(inline_id, types.InputBotInlineMessageID):
+        try:
+            msg_id, _peer_id = struct.unpack(
+                "<ii", struct.pack("<q", int(getattr(inline_id, "id", 0) or 0)),
+            )
+            return int(msg_id)
+        except (TypeError, ValueError, struct.error):
+            return 0
+    return 0
+
+
+def expect_inline_send(query: str, owner_id: int) -> asyncio.Future:
+    """Register the waiter BEFORE the inline result is clicked."""
+    key = (str(query or ""), int(owner_id or 0))
+    previous = _inline_send_waiters.pop(key, None)
+    if previous is not None and not previous.done():
+        previous.cancel()
+    waiter = asyncio.get_running_loop().create_future()
+    _inline_send_waiters[key] = waiter
+    return waiter
+
+
+def discard_inline_send_waiter(
+    query: str, owner_id: int, waiter: asyncio.Future | None,
+) -> None:
+    key = (str(query or ""), int(owner_id or 0))
+    if waiter is not None and _inline_send_waiters.get(key) is waiter:
+        _inline_send_waiters.pop(key, None)
+    if waiter is not None and not waiter.done():
+        waiter.cancel()
+
+
+def handle_bot_inline_send(
+    update: Any, *, owner_id: int | None = None,
+) -> bool:
+    """Capture updateBotInlineSend.msg_id for the exact pending query/owner.
+
+    Telegram sends this update to the inline bot when the owner's client sends
+    one of its results. ``msg_id`` exists only when the result carried an
+    inline keyboard; it is the InputBotInlineMessageID needed for
+    messages.editInlineBotMessage. Nothing is guessed from chat/message ids.
+    """
+    if not isinstance(update, types.UpdateBotInlineSend):
+        return False
+    query = str(getattr(update, "query", "") or "")
+    user_id = int(getattr(update, "user_id", 0) or 0)
+    if owner_id is not None and user_id != int(owner_id):
+        logger.warning(
+            "[INLINE_SEND] ignored update from non-owner user=%s query='%s'",
+            user_id, query[:80],
+        )
+        return False
+    inline_id = getattr(update, "msg_id", None)
+    if not isinstance(
+        inline_id, (types.InputBotInlineMessageID, types.InputBotInlineMessageID64)
+    ):
+        logger.warning(
+            "[INLINE_SEND] update carried no inline message id query='%s' user=%s",
+            query[:80], user_id,
+        )
+        return False
+    waiter = _inline_send_waiters.get((query, user_id))
+    if waiter is None or waiter.done():
+        logger.info(
+            "[INLINE_SEND] no pending request for query='%s' user=%s",
+            query[:80], user_id,
+        )
+        return False
+    waiter.set_result(inline_id)
+    logger.info(
+        "[INLINE_SEND] captured inline identity query='%s' user=%s msg=%s",
+        query[:80], user_id, inline_message_message_id(inline_id),
+    )
+    return True
+
+
 def register_inline_handler(helper_client, owner_id: int) -> None:
     """Wire the InlineQuery handler onto the helper bot client."""
     set_helper_client_ref(helper_client)
+
+    # Registered before the InlineQuery router so existing callers that read
+    # the last registered handler still see the inline router.
+    @helper_client.on(events.Raw(types.UpdateBotInlineSend))
+    async def _inline_send_capture(update):
+        try:
+            handle_bot_inline_send(update, owner_id=_owner_id or None)
+        except Exception:
+            logger.exception("[INLINE_SEND] capture failed")
 
     @helper_client.on(events.InlineQuery())
     async def _inline_router(event):

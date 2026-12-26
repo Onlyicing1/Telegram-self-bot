@@ -516,10 +516,13 @@ class ProviderHealthTracker:
 
     # ── Concurrency ──
 
+    def concurrency_limit(self, name: str) -> int:
+        """Configured per-provider concurrency ceiling (read-only)."""
+        return max(1, int(self._concurrency_overrides.get(name, self._default_concurrency)))
+
     def acquire(self, name: str) -> asyncio.Semaphore:
         if name not in self._semaphores:
-            limit = self._concurrency_overrides.get(name, self._default_concurrency)
-            self._semaphores[name] = asyncio.Semaphore(limit)
+            self._semaphores[name] = asyncio.Semaphore(self.concurrency_limit(name))
         return self._semaphores[name]
 
     # ── Introspection ──

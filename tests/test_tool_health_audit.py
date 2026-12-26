@@ -132,6 +132,7 @@ EXPECTED_TOOLS = {
     "organize_list": PermissionLevel.READ_ONLY,
     "organize_clean": PermissionLevel.DANGEROUS,
     "web_search": PermissionLevel.READ_ONLY,
+    "web_fetch": PermissionLevel.READ_ONLY,
     "create_task": PermissionLevel.READ_WRITE,
     "task_list": PermissionLevel.READ_ONLY,
     "task_inspect": PermissionLevel.READ_ONLY,
@@ -170,7 +171,7 @@ def test_registry_contains_exactly_the_expected_tools():
         f"registry mismatch: missing={set(EXPECTED_TOOLS) - names} "
         f"extra={names - set(EXPECTED_TOOLS)}"
     )
-    assert len(registry.list()) == 58
+    assert len(registry.list()) == 59
 
 
 @pytest.mark.asyncio
@@ -216,6 +217,7 @@ def _service_patches(reply_fetch=None):
         organize_service,
         save_service,
         username_service,
+        web_fetch_service,
         web_search_service,
     )
 
@@ -256,6 +258,7 @@ def _service_patches(reply_fetch=None):
         patch.object(organize_service, "do_list", AsyncMock(side_effect=ok)),
         patch.object(organize_service, "do_clean", AsyncMock(side_effect=ok)),
         patch.object(web_search_service, "do_web_search", AsyncMock(return_value=(True, "🌐 results", {}))),
+        patch.object(web_fetch_service, "do_web_fetch", AsyncMock(return_value=(True, "⊛ fetched page", {}))),
     ]
 
 
@@ -300,6 +303,7 @@ EXECUTOR_CASES = {
     "organize_list": ({}, "success"),
     "organize_clean": ({}, "success"),
     "web_search": ({"query": "q"}, "success"),
+    "web_fetch": ({"url": "https://example.com/page"}, "success"),
     "send_message": ({"text": "hi"}, "success"),
 }
 

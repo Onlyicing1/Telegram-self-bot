@@ -15,6 +15,7 @@ from telethon import events
 
 from backend.bot.handlers import misc, save, retrieve, delete, bio, discover, database, username, ai, ghost_seen_v2, history, evidence
 from backend.bot.handlers import (
+    ai_chat_mode,
     ai_unified,
     appearance,
     ai_credentials,
@@ -124,6 +125,7 @@ def register_all(client, owner_id: int, tz_str: str):
         ("database", lambda: database.register(client, owner_id, tz_str)),
         ("username", lambda: username.register(client, owner_id, tz_str)),
         ("ai", lambda: ai.register(client, owner_id)),
+        ("ai_chat_mode", lambda: ai_chat_mode.register(client, owner_id)),
         ("history", lambda: history.register(client, owner_id, tz_str)),
         ("evidence", lambda: evidence.register(client, owner_id)),
         ("ai_stt_settings", lambda: ai_stt_settings.register(client, owner_id)),
