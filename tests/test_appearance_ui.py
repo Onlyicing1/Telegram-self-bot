@@ -119,28 +119,33 @@ def test_appearance_sections_are_registered_sub_panels():
 
     assert get_panel_def("appearance").parent_panel == "menu"
     assert get_panel_def("appearance").title == "Appearance"
-    for panel_id in ("appearance_header", "appearance_pages"):
+    for panel_id in ("appearance_header", "appearance_pages", "appearance_video"):
         assert get_panel_def(panel_id).parent_panel == "appearance"
     assert get_panel_def("appearance_preview") is None
     assert get_panel_def("appearance_page").parent_panel == "appearance_pages"
 
 
-def test_no_appearance_image_routes_are_registered():
+def test_appearance_video_routes_are_registered_not_legacy_image_routes():
     from backend.web.app import app
 
     paths = {getattr(route, "path", "") for route in app.routes}
-    assert not any(str(path).startswith("/appearance/") for path in paths)
+    appearance_paths = {str(path) for path in paths if str(path).startswith("/appearance/")}
+    assert "/appearance/video/{version}/file.mp4" in appearance_paths
+    assert "/appearance/video/{version}/thumb.jpg" in appearance_paths
+    assert not any("image" in path or "preview" in path for path in appearance_paths)
 
 
-def test_appearance_home_offers_two_text_sections():
+def test_appearance_home_offers_text_sections_and_video_preview():
     title, body, buttons = asyncio.run(appearance._home(None, ""))
     data = _data(buttons)
     assert title == "Appearance"
     assert "panel:appearance_header" in data
     assert "panel:appearance_pages" in data
+    assert "panel:appearance_video" in data
     assert "panel:appearance_preview" not in data
     assert "Header" in body and "Pages" in body
-    assert "Preview" not in body and "image" not in body.lower()
+    assert "Preview video" in body
+    assert "image" not in body.lower()
 
 
 def test_appearance_labels_use_registry_symbols_only():

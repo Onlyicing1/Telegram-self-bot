@@ -95,6 +95,20 @@ class SessionManager:
                 return session
         return None
 
+    def set_inline_message_id(
+        self, chat_id: int | None, msg_id: int | None, inline_message_id: str,
+    ) -> None:
+        """Attach Telegram's Helper inline identity to an existing session."""
+        if chat_id is None or msg_id is None or not inline_message_id:
+            return
+        session = self._sessions.get((chat_id, msg_id))
+        if session is None:
+            return
+        if session.inline_message_id and session.inline_message_id != inline_message_id:
+            self._inline_index.pop(session.inline_message_id, None)
+        session.inline_message_id = inline_message_id
+        self._inline_index[inline_message_id] = (chat_id, msg_id)
+
     def destroy(self, chat_id: int | None, msg_id: int | None) -> Session | None:
         if chat_id is None or msg_id is None:
             return None

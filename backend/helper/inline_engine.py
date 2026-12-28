@@ -100,6 +100,49 @@ def _sanitize_results(results: list) -> list:
     return results
 
 
+#: Telegram errors that mean the composed VIDEO/MEDIA inline result itself was
+#: refused (bad content/thumb URL or document attributes, invalid media, or a
+#: caption Telegram will not accept). Only these degrade to the explicit text
+#: failure panel; unrelated RPC errors keep their normal failure path.
+_MEDIA_RESULT_ERRORS = frozenset({
+    "PhotoThumbUrlEmptyError",
+    "PhotoContentUrlEmptyError",
+    "PhotoContentTypeInvalidError",
+    "PhotoExtInvalidError",
+    "PhotoInvalidDimensionsError",
+    "PhotoSaveFileInvalidError",
+    "PhotoFileMissingError",
+    "PhotoInvalidError",
+    "MediaEmptyError",
+    "MediaInvalidError",
+    "WebpageMediaEmptyError",
+    "MediaCaptionTooLongError",
+    "DocumentInvalidError",
+    "DocumentAttributeInvalidError",
+})
+
+
+def is_media_result_rejection(exc: BaseException) -> bool:
+    """Whether ``exc`` is Telegram refusing the composed MEDIA result itself."""
+    name = type(exc).__name__
+    if name in _MEDIA_RESULT_ERRORS:
+        return True
+    upper = name.upper()
+    if any(token in upper for token in ("PHOTO", "VIDEO", "THUMB", "MEDIA", "DOCUMENT")):
+        return True
+    try:
+        from telethon.errors import RPCError
+    except Exception:  # pragma: no cover - telethon is a pinned dependency
+        return False
+    if not isinstance(exc, RPCError):
+        return False
+    text = (str(exc) or "").upper()
+    return any(
+        token in text
+        for token in ("THUMB", "PHOTO", "VIDEO", "MEDIA", "DOCUMENT", "WEBPAGE")
+    )
+
+
 def register_inline_builder(query_key: str, builder: InlineResultBuilder) -> None:
     _builders[query_key] = builder
 
@@ -465,23 +508,61 @@ def register_inline_handler(helper_client, owner_id: int) -> None:
             return
 
         built: list = []
+        answer_ok = False
+        answer_error = ""
         try:
-            built = await builder(event, extra)
-            built = _sanitize_results(built)
+            built = _sanitize_results(await builder(event, extra))
             # The initial panel is an inline result, so it never passes through
             # the callback boundary: the Appearance layer is applied HERE, with
-            # the SAME text composition later edits use. A panel is text with
-            # buttons only.
-            try:
-                from backend.services import appearance_service
+            # the SAME text composition later edits use. For a main-page home
+            # view the Helper Bot attaches an HTTP inline video result whose
+            # caption and keyboard are on that same via-bot message.
+            from backend.services import appearance_service
 
+            text_results = list(built)
+            media_attempted = False
+            try:
                 built = await appearance_service.apply_to_inline_results(
                     panel_id, extra, built
                 )
+                media_attempted = appearance_service.contains_video_result(built)
             except Exception as exc:  # noqa: BLE001 — never break a panel render
                 logger.warning("appearance: inline composition skipped: %s", exc)
+                media_attempted = False
+                built = text_results
             built = _sanitize_results(built)
-            await event.answer(built)
+
+            try:
+                await event.answer(built)
+                answer_ok = True
+            except Exception as answer_exc:
+                if not media_attempted or not is_media_result_rejection(answer_exc):
+                    raise
+                # Telegram refused the optional video result itself. Rebuild the
+                # preserved text panel with an explicit failure notice; never a
+                # stale video, never an upload, never a self-chat path.
+                reason = f"{type(answer_exc).__name__}: {answer_exc}"
+                appearance_service.note_failure(reason)
+                logger.warning(
+                    "Inline router: video result rejected for panel '%s' (%s) — "
+                    "answering with an explicit text failure panel",
+                    panel_id, type(answer_exc).__name__,
+                )
+                fallback = await appearance_service.apply_to_inline_results(
+                    panel_id, extra, text_results, failure_reason=reason,
+                )
+                fallback = _sanitize_results(fallback)
+                await event.answer(fallback)
+                built = fallback
+                answer_ok = False
+                answer_error = (
+                    "media delivery failed "
+                    f"({type(answer_exc).__name__}); the panel was delivered as text"
+                )
+                logger.error(
+                    "Inline router: video preview failed explicitly for panel "
+                    "'%s': %s", panel_id, reason,
+                )
         except Exception as exc:
             logger.exception("Inline router error for panel '%s'", panel_id)
             record_inline_answer(
@@ -495,7 +576,7 @@ def register_inline_handler(helper_client, owner_id: int) -> None:
             except Exception:
                 pass
         else:
-            record_inline_answer(panel_id, built, ok=True)
+            record_inline_answer(panel_id, built, ok=answer_ok, error=answer_error)
 
 
 def make_result(

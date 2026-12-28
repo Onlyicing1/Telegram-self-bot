@@ -6,9 +6,9 @@ import asyncio
 import logging
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
 from backend.db import client as db_client
 from backend.health import snapshot as health_snapshot
@@ -359,6 +359,136 @@ def _apply_runtime_selection(provider: str, model: str) -> None:
         apply_runtime_selection(provider, model)
     except Exception as exc:
         logger.warning("api/ai: runtime selection apply failed: %s", exc)
+
+
+# ── Appearance preview video (HTTP inline media) ─────────────────────────────
+#
+# Telegram fetches these public, versioned URLs itself when the Helper Bot
+# sends an inline video result. They are registered BEFORE the SPA fallback,
+# serve ONLY the currently selected video version, and never proxy arbitrary
+# Storage keys. Traffic uses the existing outbound governor and emergency
+# admission; the selected bytes are served from a bounded RAM cache.
+
+_APPEARANCE_CHUNK = 64 * 1024
+
+
+async def _admit_appearance_egress(byte_count: int):
+    """Enforce the existing outbound policy before serving media bytes."""
+    from backend.services import egress_emergency, outbound_bandwidth_service as bw
+
+    size = int(byte_count or 0)
+    if size <= 0:
+        return None
+    await bw.ensure_action_allowed(bw.ACTION_SINGLE_MEDIA, size)
+    admission = await egress_emergency.admit_transfer(
+        size, label="appearance_download",
+    )
+    try:
+        await bw.reserve_outbound_bytes("telegram_media", size)
+    except BaseException:
+        admission.release()
+        raise
+    return admission
+
+
+async def _stream_appearance_bytes(data: bytes, start: int, end: int, admission):
+    try:
+        position = start
+        while position <= end:
+            stop = min(position + _APPEARANCE_CHUNK, end + 1)
+            yield data[position:stop]
+            position = stop
+    finally:
+        if admission is not None:
+            admission.release()
+
+
+def _appearance_media_headers(total: int, length: int, *, thumb: bool) -> dict:
+    return {
+        "Content-Type": "image/jpeg" if thumb else "video/mp4",
+        "Content-Length": str(length),
+        "Accept-Ranges": "bytes" if not thumb else "none",
+        "Cache-Control": "public, max-age=31536000, immutable",
+        "X-Content-Type-Options": "nosniff",
+    }
+
+
+@app.api_route("/appearance/video/{version}/file.mp4", methods=["GET", "HEAD"])
+async def appearance_video_file(version: str, request: Request):
+    from backend.services import appearance_service
+
+    try:
+        entry = await appearance_service.video_delivery_data(version)
+    except appearance_service.VideoDeliveryError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+    data: bytes = entry["data"]
+    total = len(data)
+    try:
+        parsed = appearance_service.parse_byte_range(
+            request.headers.get("range"), total,
+        )
+    except ValueError:
+        return Response(
+            status_code=416,
+            headers={
+                "Content-Range": f"bytes */{total}",
+                "Accept-Ranges": "bytes",
+                "Cache-Control": "no-store",
+            },
+        )
+    if parsed is None:
+        start, end, status_code = 0, total - 1, 200
+    else:
+        start, end = parsed
+        status_code = 206
+    length = end - start + 1
+    headers = _appearance_media_headers(total, length, thumb=False)
+    if status_code == 206:
+        headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+    if request.method == "HEAD":
+        return Response(content=b"", status_code=status_code, headers=headers)
+    try:
+        admission = await _admit_appearance_egress(length)
+    except Exception:  # noqa: BLE001 — fail closed before any video byte
+        logger.warning("appearance video transfer refused by outbound policy")
+        raise HTTPException(
+            status_code=503,
+            detail="Outbound bandwidth policy refused this media transfer.",
+        )
+    return StreamingResponse(
+        _stream_appearance_bytes(data, start, end, admission),
+        status_code=status_code,
+        headers=headers,
+    )
+
+
+@app.api_route("/appearance/video/{version}/thumb.jpg", methods=["GET", "HEAD"])
+async def appearance_video_thumb(version: str, request: Request):
+    from backend.services import appearance_service
+
+    try:
+        entry = await appearance_service.video_delivery_data(version)
+    except appearance_service.VideoDeliveryError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+    data: bytes = entry["thumb"]
+    headers = _appearance_media_headers(len(data), len(data), thumb=True)
+    if request.method == "HEAD":
+        return Response(content=b"", status_code=200, headers=headers)
+    try:
+        admission = await _admit_appearance_egress(len(data))
+    except Exception:  # noqa: BLE001 — fail closed before any thumbnail byte
+        logger.warning("appearance thumbnail refused by outbound policy")
+        raise HTTPException(
+            status_code=503,
+            detail="Outbound bandwidth policy refused this media transfer.",
+        )
+    return StreamingResponse(
+        _stream_appearance_bytes(data, 0, len(data) - 1, admission),
+        status_code=200,
+        headers=headers,
+    )
 
 
 def mount_static():

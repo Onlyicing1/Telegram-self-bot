@@ -53,8 +53,11 @@ Architecture:
 | appearance_header_title | str     | ""      | bounded text ("" = default header) |
 | appearance_header_body  | str     | ""      | bounded text ("" = default header) |
 | appearance_page_overrides | jsonb | {}      | page id → {title?, body?}, each bounded |
+| appearance_preview_enabled | bool | false | must be boolean |
+| appearance_preview_image_key | str | "" | existing column: Storage key of the selected video ("" = none) |
 """
 import logging
+import re
 from typing import Any, Callable
 
 from backend.helper.font_style import FONT_KEYS
@@ -92,10 +95,20 @@ _DEFAULTS: dict[str, Any] = {
     "appearance_page_overrides": {},
 }
 
+#: Existing panel_settings columns reused by the Appearance preview video. They
+#: stay outside the generic 19-key registry (and its allowlist) exactly as the
+#: retired image feature left them, but are loaded once with the same startup
+#: row into the cache and written only through these dedicated accessors.
+_PREVIEW_DEFAULTS: dict[str, Any] = {
+    "appearance_preview_enabled": False,
+    "appearance_preview_image_key": "",
+}
+
 #: Appearance text is owner-supplied, so it is bounded here (the service layer
 #: applies the tighter per-field limits). 1024 characters is far more than a
 #: Glass UI panel title or description can usefully show.
 _APPEARANCE_TEXT_LIMIT = 1024
+_STORAGE_KEY_RE = re.compile(r"^appearance/video/[0-9a-f]{32}\.mp4$")
 
 _cache: dict[str, Any] = {}
 _loaded: bool = False
@@ -132,6 +145,20 @@ def _validate_appearance_text(value: Any) -> bool:
         and len(value) <= _APPEARANCE_TEXT_LIMIT
         and "\x00" not in value
     )
+
+
+def _validate_storage_key(value: Any) -> bool:
+    """Storage-key contract for the selected preview video object.
+
+    Empty clears the selection. Anything else must be one generated MP4 key
+    inside the Appearance video prefix, so an unrelated Storage object can
+    never be selected or served through the public video endpoint.
+    """
+    if not isinstance(value, str) or len(value) > 256 or "\x00" in value:
+        return False
+    if value == "":
+        return True
+    return bool(_STORAGE_KEY_RE.match(value))
 
 
 def _validate_page_overrides(value: Any) -> bool:
@@ -178,6 +205,28 @@ _VALIDATORS: dict[str, ValidatorFn] = {
     "appearance_page_overrides": _validate_page_overrides,
 }
 
+_PREVIEW_VALIDATORS: dict[str, ValidatorFn] = {
+    "appearance_preview_enabled": _validate_bool,
+    "appearance_preview_image_key": _validate_storage_key,
+}
+
+
+def _load_preview_cache(
+    row: dict[str, Any] | None, *, default_missing: bool = True,
+) -> None:
+    """Populate the two reused preview columns from the already-loaded row."""
+    data = row if isinstance(row, dict) else {}
+    if default_missing or "appearance_preview_enabled" in data:
+        enabled = data.get(
+            "appearance_preview_enabled", _PREVIEW_DEFAULTS["appearance_preview_enabled"],
+        )
+        _cache["appearance_preview_enabled"] = enabled if isinstance(enabled, bool) else False
+    if default_missing or "appearance_preview_image_key" in data:
+        key = data.get(
+            "appearance_preview_image_key", _PREVIEW_DEFAULTS["appearance_preview_image_key"],
+        )
+        _cache["appearance_preview_image_key"] = key if isinstance(key, str) else ""
+
 
 # ── Cache lifecycle ──
 
@@ -195,10 +244,12 @@ def load_all() -> None:
         _cache = {}
         for key, default in _DEFAULTS.items():
             _cache[key] = row.get(key, default)
+        _load_preview_cache(row)
         logger.info("Panel settings loaded.")
         return
 
     _cache = dict(_DEFAULTS)
+    _load_preview_cache(None)
     logger.info("Panel settings loaded. (defaults — no DB)")
 
 
@@ -213,6 +264,7 @@ def _refresh_from_db() -> None:
     if row is not None:
         for key in _DEFAULTS:
             _cache[key] = row.get(key, _DEFAULTS[key])
+        _load_preview_cache(row, default_missing=False)
 
 
 def _ensure_loaded() -> None:
@@ -581,3 +633,43 @@ def appearance_page_overrides() -> dict[str, dict[str, str]]:
 
 def set_appearance_page_overrides(value: dict[str, dict[str, str]]) -> bool:
     return set_setting_strict("appearance_page_overrides", value)
+
+
+def _set_preview_setting_strict(key: str, value: Any) -> bool:
+    """Persist one reused preview column, fail-closed like the generic strict setter."""
+    if key not in _PREVIEW_VALIDATORS:
+        return False
+    if not _PREVIEW_VALIDATORS[key](value):
+        logger.warning("settings_service: validation failed for '%s' = %r", key, value)
+        return False
+    if repo.update_field(key, value):
+        _cache[key] = value
+        return True
+    if _db_configured():
+        logger.warning(
+            "settings_service: '%s' was NOT persisted (repository rejected the write)",
+            key,
+        )
+        return False
+    _cache[key] = value
+    return True
+
+
+def appearance_preview_enabled() -> bool:
+    _ensure_loaded()
+    return bool(_cache.get("appearance_preview_enabled", False))
+
+
+def set_appearance_preview_enabled(enabled: bool) -> bool:
+    return _set_preview_setting_strict("appearance_preview_enabled", bool(enabled))
+
+
+def appearance_preview_image_key() -> str:
+    """The existing column: Storage key of the selected preview video."""
+    _ensure_loaded()
+    value = _cache.get("appearance_preview_image_key", "")
+    return value if isinstance(value, str) else ""
+
+
+def set_appearance_preview_image_key(key: str) -> bool:
+    return _set_preview_setting_strict("appearance_preview_image_key", key)
