@@ -8,8 +8,9 @@ Three sections, one navigation level apart from the main menu:
 * **Preview Image** — an independent enable/disable switch plus a bounded
   gallery (at most ``MAX_GALLERY_IMAGES`` original images and videos) whose
   objects are listed from Storage itself, with per-item selection and
-  deletion. Images are delivered through Telegram's photo result; videos are
-  delivered through a bot-scoped Telegram document identifier.
+  deletion. Images are delivered through Telegram's photo result; MP4 videos
+  are delivered through a Helper-owned HTTP inline video result that Telegram
+  fetches directly from public, versioned Render URLs.
 
 Everything is persisted through the existing singleton settings service
 (`settings_service` → `panel_settings_repository` → `panel_settings`) and
@@ -274,14 +275,16 @@ def _preview_view(
             f"{sym.STATE_WARNING} Preview is ON without a selected image or video, so the "
             "panels stay text-only."
         )
+    if state.get("video_error"):
+        warnings.append(str(state["video_error"]))
     if (
         state["stored"]
-        and state.get("kind") == "image"
+        and state.get("kind") in ("image", "video")
         and not state["public_base"]
     ):
         warnings.append(
             f"{sym.STATE_WARNING} PUBLIC_BASE_URL is not set, so Telegram cannot "
-            "load an image preview."
+            "load a media preview."
         )
     if warnings:
         lines.extend(["", *warnings])
@@ -371,10 +374,7 @@ async def _toggle_preview(event, extra: str, chat_id: int) -> tuple[str, str, li
         )
         if appearance_service.selected_media_kind() == "video":
             if not await appearance_service.prepare_video_delivery():
-                notice += (
-                    f" {sym.STATE_WARNING} Telegram video delivery is not ready; "
-                    "panels stay text-only until it can be prepared."
-                )
+                notice += " " + appearance_service.video_attachment_notice()
         return await _preview_after(notice=notice)
     return await _preview_after(
         notice=f"{sym.OP_STOP} Preview disabled; every stored image, video and "
@@ -384,12 +384,6 @@ async def _toggle_preview(event, extra: str, chat_id: int) -> tuple[str, str, li
 
 async def _select_image(event, extra: str, chat_id: int) -> tuple[str, str, list] | None:
     _ok, notice = await appearance_service.select_image((extra or "").strip())
-    if _ok and appearance_service.selected_media_kind() == "video":
-        if not await appearance_service.prepare_video_delivery():
-            notice += (
-                f" {sym.STATE_WARNING} Telegram video delivery is not ready; "
-                "panels stay text-only until it can be prepared."
-            )
     return await _preview_after(notice=notice)
 
 
@@ -599,7 +593,8 @@ async def _video_input(
     """Take the owner's video from the EXISTING input listener.
 
     The original bytes are streamed into a bounded buffer, validated by
-    container header and uploaded untouched; no transcode or resize occurs.
+    container header and uploaded untouched to Storage; no transcode or resize
+    occurs, and the Helper Bot attaches it through the public HTTPS video URL.
     """
     data, notice = await _download_bounded(
         event,
@@ -608,7 +603,7 @@ async def _video_input(
         label="video",
         label_mb="appearance_video_download",
         prompt=(
-            f"{sym.STATE_FAILED} Send an MP4, MOV, WebM or MKV video as a file."
+            f"{sym.STATE_FAILED} Send an MP4 video as a file."
         ),
     )
     if data is None:
@@ -618,12 +613,6 @@ async def _video_input(
         _ok, notice = await appearance_service.install_video(
             data, _declared_mime(event)
         )
-        if _ok and appearance_service.selected_media_kind() == "video":
-            if not await appearance_service.prepare_video_delivery():
-                notice += (
-                    f" {sym.STATE_WARNING} Telegram video delivery is not ready; "
-                    "panels stay text-only until it can be prepared."
-                )
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 — a bad upload is reported, never fatal
@@ -698,13 +687,14 @@ def register(client, owner_id: int) -> None:
     register_input(_PANEL, "video", {
         "handler": _video_input,
         "prompt": (
-            f"{sym.MEDIA_VIDEO} **Preview video**\n\nSend an MP4, MOV, WebM or "
-            "MKV video as a file.\n\n"
-            "_No duration, resolution or quality limit is applied and the original "
-            "bytes are stored exactly as sent; no transcode or resize occurs. "
-            f"The only byte ceiling is Telegram's upload limit "
-            f"({appearance_service.MAX_VIDEO_MB} MB), and images and videos share "
-            f"the {appearance_service.MAX_GALLERY_IMAGES}-item gallery._\n\n"
+            f"{sym.MEDIA_VIDEO} **Preview video**\n\nSend an MP4 video as a "
+            "file.\n\n"
+            "_Original bytes are stored exactly as sent; no transcode or resize "
+            f"occurs. The byte ceiling is {appearance_service.MAX_VIDEO_MB} MB "
+            "(Telegram's inline HTTP media fetch limit), and images and videos "
+            f"share the {appearance_service.MAX_GALLERY_IMAGES}-item gallery._\n\n"
+            "_The Helper Bot attaches it through its public HTTPS video URL; "
+            "Telegram fetches the MP4 directly._\n\n"
             "_Send it below._"
         ),
         "back": f"panel:{_PREVIEW_PANEL}",

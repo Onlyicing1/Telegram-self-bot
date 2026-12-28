@@ -4,11 +4,15 @@ and exposes read-only API endpoints for the dashboard UI.
 """
 import asyncio
 import logging
+from datetime import datetime, timezone
+from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import (
+    FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse,
+)
 
 from backend.db import client as db_client
 from backend.health import snapshot as health_snapshot
@@ -412,6 +416,249 @@ async def appearance_image(version: str, fmt: str = "", thumb: int = 0):
         content=data,
         media_type=media_type,
         headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
+
+
+# ── Appearance preview video (HTTP inline media) ─────────────────────────────
+#
+# Telegram fetches these public, versioned URLs itself when the Helper Bot
+# sends an inline video result. They are registered BEFORE the SPA fallback,
+# serve ONLY the currently selected MP4 version, and never proxy arbitrary
+# Storage keys. Traffic uses the existing outbound governor and emergency
+# admission; the selected bytes are served from a bounded RAM cache.
+
+_APPEARANCE_CHUNK = 64 * 1024
+
+
+async def _admit_appearance_egress(byte_count: int):
+    """Enforce the existing outbound policy before serving media bytes."""
+    from backend.services import egress_emergency, outbound_bandwidth_service as bw
+
+    size = int(byte_count or 0)
+    if size <= 0:
+        return None
+    # The Appearance preview scope bypasses only staged percentage tiers; the
+    # independent hard monthly/daily limits and trusted measurement still run.
+    with bw.appearance_preview_scope():
+        await bw.ensure_action_allowed(bw.ACTION_SINGLE_MEDIA, size)
+        admission = await egress_emergency.admit_transfer(
+            size, label="appearance_download",
+        )
+        try:
+            await bw.reserve_outbound_bytes("telegram_media", size)
+        except BaseException:
+            admission.release()
+            raise
+    return admission
+
+
+async def _stream_appearance_bytes(data: bytes, start: int, end: int, admission):
+    try:
+        position = start
+        while position <= end:
+            stop = min(position + _APPEARANCE_CHUNK, end + 1)
+            yield data[position:stop]
+            position = stop
+    finally:
+        if admission is not None:
+            admission.release()
+
+
+def _appearance_etag(version: str, *, thumb: bool) -> str:
+    return f'"appearance-{"thumb" if thumb else "video"}-{version}"'
+
+
+def _appearance_last_modified(entry: dict) -> tuple[str, float]:
+    raw = str(entry.get("created_at") or "").strip()
+    seconds = 0
+    if raw:
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            seconds = max(0, int(parsed.timestamp()))
+        except (ValueError, TypeError, OverflowError):
+            seconds = 0
+    return formatdate(seconds, usegmt=True), float(seconds)
+
+
+def _etag_matches(if_none_match: str, etag: str) -> bool:
+    target = etag[2:].strip() if etag.startswith("W/") else etag.strip()
+    for raw in str(if_none_match or "").split(","):
+        candidate = raw.strip()
+        if not candidate:
+            continue
+        if candidate == "*":
+            return True
+        if candidate.startswith("W/"):
+            candidate = candidate[2:].strip()
+        if candidate == target:
+            return True
+    return False
+
+
+def _appearance_not_modified(request: Request, etag: str, mtime: float) -> bool:
+    if_none_match = request.headers.get("if-none-match")
+    if if_none_match is not None:
+        return _etag_matches(if_none_match, etag)
+    if_modified_since = request.headers.get("if-modified-since")
+    if not if_modified_since or mtime <= 0:
+        return False
+    try:
+        parsed = parsedate_to_datetime(if_modified_since)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if parsed is None:
+        return False
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return int(mtime) <= int(parsed.timestamp())
+
+
+def _appearance_cache_headers(*, thumb: bool, etag: str, last_modified: str) -> dict:
+    return {
+        "ETag": etag,
+        "Last-Modified": last_modified,
+        "Accept-Ranges": "bytes" if not thumb else "none",
+        "Cache-Control": "public, max-age=31536000, immutable",
+        "X-Content-Type-Options": "nosniff",
+    }
+
+
+def _appearance_media_headers(
+    total: int, length: int, *, thumb: bool, etag: str, last_modified: str,
+) -> dict:
+    headers = _appearance_cache_headers(
+        thumb=thumb, etag=etag, last_modified=last_modified,
+    )
+    headers["Content-Type"] = "image/jpeg" if thumb else "video/mp4"
+    headers["Content-Length"] = str(length)
+    return headers
+
+
+def _note_appearance_http(
+    route: str, method: str, status_code: int, sent_bytes: int, *, partial: bool = False,
+) -> None:
+    try:
+        from backend.services import appearance_service
+
+        appearance_service.record_appearance_http(
+            route, method, status_code, sent_bytes, partial=partial,
+        )
+    except Exception:  # noqa: BLE001 — diagnostics never affect delivery
+        pass
+
+
+@app.api_route("/appearance/video/{version}/file.mp4", methods=["GET", "HEAD"])
+async def appearance_video_file(version: str, request: Request):
+    from backend.services import appearance_service
+
+    try:
+        entry = await appearance_service.video_delivery_data(version)
+    except appearance_service.VideoDeliveryError as exc:
+        _note_appearance_http("video", request.method, exc.status_code, 0)
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+    data: bytes = entry["data"]
+    total = len(data)
+    etag = _appearance_etag(version, thumb=False)
+    last_modified, mtime = _appearance_last_modified(entry)
+    if _appearance_not_modified(request, etag, mtime):
+        _note_appearance_http("video", request.method, 304, 0)
+        return Response(
+            status_code=304,
+            headers=_appearance_cache_headers(
+                thumb=False, etag=etag, last_modified=last_modified,
+            ),
+        )
+    try:
+        parsed = appearance_service.parse_byte_range(
+            request.headers.get("range"), total,
+        )
+    except ValueError:
+        _note_appearance_http("video", request.method, 416, 0)
+        headers = _appearance_cache_headers(
+            thumb=False, etag=etag, last_modified=last_modified,
+        )
+        headers["Content-Range"] = f"bytes */{total}"
+        headers["Cache-Control"] = "no-store"
+        return Response(status_code=416, headers=headers)
+    if parsed is None:
+        start, end, status_code = 0, total - 1, 200
+    else:
+        start, end = parsed
+        status_code = 206
+    length = end - start + 1
+    headers = _appearance_media_headers(
+        total, length, thumb=False, etag=etag, last_modified=last_modified,
+    )
+    if status_code == 206:
+        headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+    if request.method == "HEAD":
+        _note_appearance_http(
+            "video", "HEAD", status_code, 0, partial=status_code == 206,
+        )
+        return Response(content=b"", status_code=status_code, headers=headers)
+    try:
+        admission = await _admit_appearance_egress(length)
+    except Exception:  # noqa: BLE001 — fail closed before any video byte
+        _note_appearance_http("video", request.method, 503, 0)
+        logger.warning("appearance video transfer refused by outbound policy")
+        raise HTTPException(
+            status_code=503,
+            detail="Outbound bandwidth policy refused this media transfer.",
+        )
+    _note_appearance_http(
+        "video", "GET", status_code, length, partial=status_code == 206,
+    )
+    return StreamingResponse(
+        _stream_appearance_bytes(data, start, end, admission),
+        status_code=status_code,
+        headers=headers,
+    )
+
+
+@app.api_route("/appearance/video/{version}/thumb.jpg", methods=["GET", "HEAD"])
+async def appearance_video_thumb(version: str, request: Request):
+    from backend.services import appearance_service
+
+    try:
+        entry = await appearance_service.video_delivery_data(version)
+    except appearance_service.VideoDeliveryError as exc:
+        _note_appearance_http("thumb", request.method, exc.status_code, 0)
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+    data: bytes = entry["thumb"]
+    etag = _appearance_etag(version, thumb=True)
+    last_modified, mtime = _appearance_last_modified(entry)
+    if _appearance_not_modified(request, etag, mtime):
+        _note_appearance_http("thumb", request.method, 304, 0)
+        return Response(
+            status_code=304,
+            headers=_appearance_cache_headers(
+                thumb=True, etag=etag, last_modified=last_modified,
+            ),
+        )
+    headers = _appearance_media_headers(
+        len(data), len(data), thumb=True, etag=etag, last_modified=last_modified,
+    )
+    if request.method == "HEAD":
+        _note_appearance_http("thumb", "HEAD", 200, 0)
+        return Response(content=b"", status_code=200, headers=headers)
+    try:
+        admission = await _admit_appearance_egress(len(data))
+    except Exception:  # noqa: BLE001 — fail closed before any thumbnail byte
+        _note_appearance_http("thumb", request.method, 503, 0)
+        logger.warning("appearance thumbnail refused by outbound policy")
+        raise HTTPException(
+            status_code=503,
+            detail="Outbound bandwidth policy refused this media transfer.",
+        )
+    _note_appearance_http("thumb", "GET", 200, len(data))
+    return StreamingResponse(
+        _stream_appearance_bytes(data, 0, len(data) - 1, admission),
+        status_code=200,
+        headers=headers,
     )
 
 

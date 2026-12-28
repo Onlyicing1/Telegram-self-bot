@@ -102,6 +102,11 @@ _DEFAULTS: dict[str, Any] = {
 #: Glass UI panel title or description can usefully show.
 _APPEARANCE_TEXT_LIMIT = 1024
 _STORAGE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9/_.-]*$")
+#: The only keys the Appearance preview may persist are gallery objects under
+#: its own prefix (the exact shape the service validator and HTTP routes use).
+_GALLERY_KEY_RE = re.compile(
+    r"^appearance/preview/[0-9a-f]{32}\.(png|jpg|webp|mp4|mov|webm|mkv)$"
+)
 
 _cache: dict[str, Any] = {}
 _loaded: bool = False
@@ -166,7 +171,7 @@ def _validate_storage_key(value: Any) -> bool:
     """A Storage object key (never a URL): empty, or a bounded safe path."""
     if not isinstance(value, str) or len(value) > 256 or "\x00" in value:
         return False
-    return value == "" or bool(_STORAGE_KEY_RE.match(value))
+    return value == "" or bool(_GALLERY_KEY_RE.match(value))
 
 
 

@@ -250,10 +250,12 @@ Other test-verified counts:
 - Broader relevant suite (chat interaction, Anti-Edit, scheduler/task
   efficiency/optimizations/reliability, Todo lifecycle, STT credential pool,
   credential vault): 464 passed.
-- Full suite: 9,023 passed, 27 skipped, 11 failed. The 11 failures are in the
-  pre-existing unstaged Appearance/history-panel area (`test_appearance_video.py`
-  9, `test_history_panel.py` 1, `test_panel_update_delivery.py` 1); no
-  task-related test failed.
+- Post-integration focused suite including the remote Appearance fixes
+  (`test_appearance_video.py`, `test_history_panel.py`,
+  `test_panel_update_delivery.py`, task suites and the new hotspot suite):
+  587 passed.
+- Full suite after the forward-only merge of `origin/main` `84c2b97`:
+  **9,032 passed, 27 skipped, 0 failed** in 188.51 s.
 - `python3 -m compileall -q backend tests` and `git diff --check` passed.
 
 These are offline source/test results only. No live Render/Supabase measurement

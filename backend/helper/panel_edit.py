@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "ExistingPanelEditor",
+    "edit_helper_inline_panel",
     "begin_panel_operation",
     "finish_panel_operation",
     "inline_message_id_from_event",
@@ -89,6 +90,54 @@ def inline_message_id_from_event(event: Any) -> Any | None:
     ):
         return candidate
     return None
+
+
+def _inline_id_object(value: Any):
+    try:
+        from telethon.tl import types
+
+        if isinstance(
+            value, (types.InputBotInlineMessageID, types.InputBotInlineMessageID64)
+        ):
+            return value
+    except Exception:
+        pass
+    if not isinstance(value, str) or not value:
+        return None
+    from backend.helper.inline_engine import unpack_inline_message_id
+
+    return unpack_inline_message_id(value)
+
+
+async def edit_helper_inline_panel(
+    helper: Any,
+    inline_id: Any,
+    text: str,
+    buttons: list | None = None,
+) -> bool:
+    """Edit a Helper-owned via-bot panel through ``editInlineBotMessage`` ONLY.
+
+    Never falls back to the Self-Bot: the via-bot inline message belongs to the
+    Helper Bot and the owner's account cannot edit it (Telegram answers
+    ``INLINE_BOT_REQUIRED``). ``buttons=None`` omits the reply_markup flag;
+    callers that need to preserve or replace a keyboard pass explicit rows.
+    """
+    if helper is None:
+        return False
+    target = _inline_id_object(inline_id)
+    if target is None:
+        return False
+    try:
+        await helper.edit_message(target, text=text, buttons=buttons)
+        return True
+    except Exception as exc:  # noqa: BLE001 — caller decides whether to replace
+        if "not modified" in str(exc).lower():
+            return True
+        logger.warning(
+            "[PANEL_EDIT] Helper inline edit failed (%s): %s",
+            type(exc).__name__, exc,
+        )
+        return False
 
 
 def begin_panel_operation(chat_id: int, msg_id: int) -> int:

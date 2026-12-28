@@ -191,6 +191,16 @@ class RuntimeSupervisor:
 
         settings_service.load_all()
 
+        # The selected Appearance video is restored into Self-Bot RAM ONCE here
+        # from the settings cache just loaded. Menu/category/Appearance opens
+        # read this RAM state and never re-query the database.
+        try:
+            from backend.services import appearance_service
+
+            appearance_service.restore_video_selection_at_startup()
+        except Exception as exc:  # noqa: BLE001 — startup restore is never fatal
+            logger.warning("Appearance selection restore failed: %s", exc)
+
         # Optional outbound-traffic controls: one durable read at startup. A
         # missing or unreadable document resolves to OFF, never to enabled.
         try:

@@ -124,6 +124,11 @@ _MEDIA_RESULT_ERRORS = frozenset({
     "MediaInvalidError",
     "WebpageMediaEmptyError",
     "MediaCaptionTooLongError",
+    "WebdocumentSizeTooBigError",
+    "WebdocumentInvalidError",
+    "WebdocumentMimeInvalidError",
+    "WebdocumentUrlEmptyError",
+    "WebdocumentUrlInvalidError",
 })
 
 
@@ -326,7 +331,26 @@ async def trigger(self_client, chat_id: int, query: str) -> tuple[bool, int, int
     results, reason = await query_results(self_client, chat_id, query)
     if results is None:
         return False, chat_id, 0, ""
-    msg, reason = await click_result(self_client, chat_id, results[0])
+    first = results[0]
+    media_type = getattr(first, "type", "") in ("photo", "video", "document", "gif")
+    msg, reason = await click_result(self_client, chat_id, first)
+    if msg is None and media_type:
+        logger.warning(
+            "[PANEL] trigger stage=media_click_failed query='%s' type=%s reason='%s' — retrying with fallback",
+            query, getattr(first, "type", ""), reason,
+        )
+        try:
+            from backend.services import appearance_service
+
+            if getattr(first, "type", "") == "video":
+                appearance_service.invalidate_video_delivery()
+        except Exception:  # noqa: BLE001 — retry must still run
+            pass
+        retry_results, retry_reason = await query_results(self_client, chat_id, query)
+        if retry_results:
+            msg, reason = await click_result(self_client, chat_id, retry_results[0])
+        else:
+            reason = retry_reason or reason
     if msg is None:
         return False, chat_id, 0, ""
     msg_id = getattr(msg, "id", 0) or 0
@@ -570,16 +594,23 @@ def register_inline_handler(helper_client, owner_id: int) -> None:
                     "answering with the preserved text panel",
                     panel_id, type(exc).__name__,
                 )
-                try:
-                    if any(
-                        getattr(r, "type", "") == "video" for r in built
-                    ):
-                        from backend.services import appearance_service
-
-                        appearance_service.invalidate_video_delivery()
-                except Exception:  # noqa: BLE001 — fallback must still answer
-                    pass
+                media_is_video = any(
+                    getattr(r, "type", "") == "video" for r in built
+                )
                 fallback = text_fallback_results(text_results)
+                if media_is_video:
+                    try:
+                        from backend.services import appearance_service as appearance_module
+
+                        reason = f"{type(exc).__name__}: {exc}"
+                        appearance_module.note_failure(reason)
+                        composed = await appearance_module.apply_to_inline_results(
+                            panel_id, extra, text_results,
+                            failure_reason=reason,
+                        )
+                        fallback = text_fallback_results(_sanitize_results(composed))
+                    except Exception:  # noqa: BLE001 — fallback must still answer
+                        fallback = text_fallback_results(text_results)
                 await event.answer(fallback)
                 record_inline_answer(
                     panel_id,

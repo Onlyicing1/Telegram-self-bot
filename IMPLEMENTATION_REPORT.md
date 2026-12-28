@@ -93,13 +93,11 @@ All commands were run offline with the repository's existing dependencies.
 - Broader relevant suite:
   `python3 -m pytest -q tests/test_chat_interaction_modes.py tests/test_anti_edit_delete.py tests/test_task_scheduler_next_hint.py tests/test_task_request_efficiency.py tests/test_task_request_optimizations.py tests/test_task_reliability_repair.py tests/test_todo_lifecycle.py tests/test_stt_credential_pool.py tests/test_credential_vault.py`
   → **464 passed**.
-- Full suite: `python3 -m pytest -q` → **9,023 passed, 27 skipped, 11 failed**
-  in 182.90 s. All 11 failures are outside the task's changed code, in
-  Appearance/history-panel tests where the working tree already contains
-  pre-existing unstaged edits: `tests/test_appearance_video.py` (9),
-  `tests/test_history_panel.py` (1) and `tests/test_panel_update_delivery.py`
-  (1). They were not fixed or staged as part of this task; no task-related test
-  failed.
+- Post-integration focused suite (task suites, new hotspot suite, Appearance
+  video, history panel and panel update delivery, plus the preserved latency
+  example contract): **587 passed**.
+- Full suite after merging `origin/main` `84c2b97` forward-only:
+  `python3 -m pytest -q` → **9,032 passed, 27 skipped, 0 failed** in 188.51 s.
 - `python3 -m compileall -q backend tests` → passed.
 - `git diff --check` → passed.
 
@@ -171,10 +169,20 @@ AI_LATENCY_TRACE id=9f3a1c7d2e40 outcome=success total_ms=1619.8 stage_count=11 
 
 - Target branch: `main`; base HEAD:
   `e4a03e09dd0d90a058788e525ecd08ce40dbb039`.
-- Preserved pre-existing unstaged Appearance edits in the worktree; only task
-  files and these reports are staged for the commit.
-- No reset, clean, rebase, force-push or history rewrite was used.
-- The task commit is created on `main` and pushed to `origin/main`; after the
-  push, remote `main` is fetched and checked to contain this commit with the
-  base history preserved. The final commit SHA and remote verification result
-  are reported in the task response and are visible in `git log origin/main`.
+- Task commit `0ae2f74` contains the code, tests and reports. The push was
+  rejected because `origin/main` had advanced to `84c2b97` (six upstream
+  Appearance video commits on top of the same base). That remote history was
+  preserved by fetching and merging it forward-only into `main`; no reset,
+  clean, rebase, force-push or history rewrite was used.
+- The merge resolves only the overlapping canonical reports in favor of this
+  task's latest state; `ROADMAP.md` auto-merged preserving both the remote
+  Appearance status updates and the new hotspot-pass entry; all remote
+  Appearance code and test changes are retained.
+- The pre-existing unstaged Appearance WIP (the three files from the initial
+  worktree) was preserved in `stash@{0}` at commit
+  `9f77b63560f1c5d5d20205099ee32406d8259c26` instead of being discarded or
+  applied over the newer upstream Appearance implementation.
+- The final merge commit on `main` is pushed to `origin/main`; post-push fetch
+  verifies that remote `main` contains this commit and preserves both
+  `0ae2f74` and the fetched `84c2b97` ancestry. The exact merge commit SHA is
+  reported in the task response and in `git log origin/main`.

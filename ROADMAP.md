@@ -367,10 +367,10 @@ RPC frequency, task occurrence traffic, `panel_settings` reads and Profile
 Engine minute reads were left unchanged because they are required or lack
 proven redundant source paths. No bandwidth decrease or production effect is
 claimed; live deployment and measurement comparison remain separate. Focused
-new/scheduler tests: 23 passed; broader relevant suite: 464 passed; full suite:
-9,023 passed, 27 skipped, 11 unrelated Appearance/history-panel failures
-in appearance/history-panel tests outside this task. Detail: `INVESTIGATION.md` and
-`IMPLEMENTATION_REPORT.md`.
+new/scheduler tests: 23 passed; broader relevant suite: 464 passed; after a
+forward-only merge of upstream Appearance commits (`84c2b97`), the full suite
+passed with 9,032 passed, 27 skipped and 0 failures. Detail:
+`INVESTIGATION.md` and `IMPLEMENTATION_REPORT.md`.
 
 ## Current delivery: G4-A / F1 — Single-source evidence foundation
 
@@ -1210,13 +1210,18 @@ The image-preview implementation removed in `d2343bf` was restored from the
 last working pre-removal tree (image UI/handlers/service/gallery, media delivery
 and inline-result integration, image cache and panel lifecycle, settings
 accessors, tests and documentation) while preserving unrelated later changes.
-Video previews use the same lifecycle and gallery with two delivery methods:
-direct server-cache upload of the served Storage object bytes, or Telegram
-file-ID delivery that saves the video to the owner's Saved Messages and reuses
-the retained document reference; `APPEARANCE_VIDEO_DELIVERY` selects the
-preferred method, with fallback to the other method and then to a working text
-panel. Video bytes/duration/resolution are not transcoded or restricted beyond
-Telegram's upload ceiling, and delivery state is bounded.
+Video previews use the same lifecycle and gallery with direct Helper Bot
+upload only: the selected video's Storage bytes are uploaded through
+`messages.UploadMediaRequest` (`InputPeerEmpty`, `InputMediaUploadedDocument`,
+no chat message), the prepared Helper `InputDocument` is cached and persisted
+in the existing `bot_settings` document `appearance_media_refs:v1`, and the
+inline result attaches that document and the panel keyboard to the same panel
+message in the originating chat. Saved Messages is never used; missing,
+expired or refused references show a bounded error notice with the keyboard
+and refresh through one bounded direct upload outside the inline window, while
+Menu opens never trigger media work. Video bytes/duration/resolution are not
+transcoded or restricted beyond Telegram's upload ceiling, and delivery state
+is bounded.
 
 Deep Save to Saved Messages now has a narrow staged-bandwidth exception (single
 and album), with the independent 4 GB monthly hard limit, daily limit,
@@ -1224,7 +1229,7 @@ large-transfer concurrency, fail-closed accounting and ledger attribution
 preserved.
 
 Appearance preview uploads (gallery Storage write and the single-video Telegram
-upload for both delivery methods) now have a narrow scoped staged-bandwidth
+upload for direct Helper delivery) now have a narrow scoped staged-bandwidth
 exception through `appearance_preview_scope()`, following the same pattern as
 Deep Save. It bypasses only the staged percentage tiers inside the explicit
 Appearance upload scope; unrelated Telegram media, provider, storage, reupload,

@@ -155,17 +155,33 @@ class PanelTimerManager:
         msg_id: int,
         seconds: int,
     ) -> None:
+        """Update the countdown on the SAME Helper-owned panel message.
+
+        The via-bot panel belongs to the Helper Bot: the Self-Bot never edits
+        it through chat/message ids. If no Helper inline identity or Helper
+        client is available the countdown edit is simply skipped (the expiry
+        cleanup still runs).
+        """
         k = self._key(chat_id, msg_id)
         entry = self._panels.get(k)
         if entry is None:
             return
-        header = f"**{entry.title}**\n\n⏱ {seconds}s"
-        if entry.body:
-            full_text = f"{header}\n\n{entry.body}"
-        else:
-            full_text = header
+        session = self._lifecycle.sessions.get(chat_id, msg_id)
+        inline_packed = session.inline_message_id if session else ""
+        if not inline_packed:
+            return
         try:
-            await self_client.edit_message(chat_id, msg_id, message=full_text)
+            from backend.helper.client import get_client
+            from backend.helper.panel_edit import edit_helper_inline_panel
+
+            header = f"**{entry.title}**\n\n⏱ {seconds}s"
+            if entry.body:
+                full_text = f"{header}\n\n{entry.body}"
+            else:
+                full_text = header
+            await edit_helper_inline_panel(
+                get_client(), inline_packed, full_text, buttons=entry.buttons or [],
+            )
         except Exception:
             pass
 
