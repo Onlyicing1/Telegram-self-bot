@@ -1864,3 +1864,54 @@ Implemented on `c278712` and merged forward with `origin/main` `6c74d00`
    `delivery_confirmed=true` and `delivery_outcome=confirmed` only when the
    Telegram message was actually accepted; a failed delivery must stay
    `delivery_confirmed=false` while synthesis status remains separate.
+
+---
+
+# Follow-up — Appearance Media + Menu Panel Flow (2026-12-28)
+
+- **Root cause:** the deployed/current Menu path deleted the command, then the
+  Helper inline-query composition called `appearance_service.apply_to_inline_results`
+  → `_as_video_result` → `ensure_video_document` inside Telegram's inline answer
+  window. Missing/in-memory-only video references were prepared there: the Self
+  client ran `send_file("me", ...)` (the observed standalone Saved Messages video),
+  then the result was relayed/uploaded. Slow preparation or a rejected inline
+  media result meant Telegram never created a clickable result in the originating
+  chat, so no panel opened; the command had already been deleted and the fallback
+  had no buttons.
+- **Fix:** selection/update (`install_video` / `select_image` / preview enable)
+  saves the video once to Saved Messages, prepares the Helper Bot's own
+  client-scoped reference, and persists both in the existing `bot_settings` JSON
+  document `appearance_media_refs:v1` via `appearance_media_refs.py` (no schema
+  change). Inline composition uses only the in-memory/persisted Helper
+  `InputDocument`; it never downloads, uploads, relays or sends to Saved
+  Messages. Missing/expired/refused references fall back to the visible text
+  panel and schedule one bounded repair task (`_VIDEO_REPAIR_TIMEOUT_S = 180s`)
+  outside the inline window; repair relays the existing Saved Messages copy
+  first, then falls back to bounded saved/Storage bytes + Helper upload, without
+  a new Saved Messages upload. Selection changes invalidate old references and
+  panels; concurrent writers use revision-checked persistence so an old
+  invalidation snapshot cannot overwrite a newer reference.
+- **Menu/lifecycle:** `misc.py` sends the panel first and deletes the Menu
+  command only after success; failure keeps the command with a visible fallback
+  edit and buttons. `lifecycle.py` uses per-chat locks (global lock only for
+  state), applies Appearance on reuse, and replaces panels when delivery state
+  changes. `inline_sender.py` serializes per-chat reuse/create; `inline_engine.py`
+  retries media click rejection once with text fallback and schedules repair;
+  `panels.py` forwards the configured input timeout; `supervisor.py` performs a
+  bounded startup reference load.
+- **Tests:** new `tests/test_appearance_media_menu_flow.py` (11 end-to-end fake
+  Telegram/Storage rig tests: selection save/persist, idempotent repeat, exact
+  chat panel/buttons/no media side effects, repeated/concurrent Menu reuse,
+  callback owner/chat/message validation, selection change stale-panel
+  replacement, failed prep never showing old media, restart reuse, stale-write
+  persistence race, media click rejection fallback + relay repair, missing-ref
+  repair, failed panel creation fallback); `tests/test_appearance_video.py`
+  updated (43 passed together with the new file). Focused regression run
+  (Appearance, panel, callback and history suites): **378 passed**; full suite
+  excluding pre-existing untracked broken test files: **9030 passed, 27
+  skipped**, with one unrelated order-dependent `test_history_panel.py` failure
+  that passes alone (66 passed).
+  `python3 -m compileall -q backend tests` and `git diff --check`: passed.
+- **Live gap:** no live Telegram/Render credentials in this environment; real
+  inline cached-document rendering, Saved Messages message format and production
+  deployment remain unverified live.

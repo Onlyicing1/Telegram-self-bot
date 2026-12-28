@@ -19,6 +19,17 @@ from backend.helper.rpc_timeout import rpc_await
 
 logger = logging.getLogger(__name__)
 
+_send_locks: dict[int, asyncio.Lock] = {}
+
+
+def _send_lock(chat_id: int) -> asyncio.Lock:
+    key = int(chat_id or 0)
+    lock = _send_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _send_locks[key] = lock
+    return lock
+
 
 async def send_inline_panel(self_client, chat_id: int, query: str) -> bool:
     helper_username = inline_engine.get_helper_username()
@@ -56,20 +67,33 @@ async def send_inline_panel(self_client, chat_id: int, query: str) -> bool:
 
     lifecycle = get_lifecycle()
 
-    if settings_service.is_reuse_existing_panel():
-        reused = await lifecycle.try_reuse_panel(chat_id, panel_id, extra)
-        if reused:
-            return True
+    async with _send_lock(chat_id):
+        if settings_service.is_reuse_existing_panel():
+            reused = await lifecycle.try_reuse_panel(chat_id, panel_id, extra)
+            if reused:
+                _schedule_video_repair()
+                return True
 
-    success, msg_chat_id, msg_id = await lifecycle.create_panel(
-        chat_id, panel_id, extra
-    )
+        success, msg_chat_id, msg_id = await lifecycle.create_panel(
+            chat_id, panel_id, extra
+        )
 
+    _schedule_video_repair()
     logger.info(
         "[PANEL] send_inline_panel query='%s' chat=%s msg=%s success=%s",
         query, msg_chat_id, msg_id, success,
     )
     return success
+
+
+def _schedule_video_repair() -> None:
+    """Recover a missing video reference outside the inline-query window."""
+    try:
+        from backend.services import appearance_service
+
+        appearance_service.schedule_video_repair()
+    except Exception:  # noqa: BLE001 — panel creation already succeeded
+        pass
 
 
 def register_input_listener(self_client, owner_id: int) -> None:

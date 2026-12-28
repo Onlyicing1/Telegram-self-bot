@@ -697,6 +697,8 @@ def register(client, owner_id: int) -> None:
     })
     register_input(_PANEL, "video", {
         "handler": _video_input,
+        # Selection may download once and upload twice (Saved Messages + Helper).
+        "timeout": appearance_service._VIDEO_UPLOAD_TIMEOUT_S + 120.0,
         "prompt": (
             f"{sym.MEDIA_VIDEO} **Preview video**\n\nSend an MP4, MOV, WebM or "
             "MKV video as a file.\n\n"

@@ -265,22 +265,30 @@ layer — an execution interface, never just a text response.
   dynamic results, pickers and confirmations are never rewritten. Images are
   delivered as the panel message's OWN PHOTO with the page text as its caption
   (`/appearance/image/<version>`); videos are delivered as the panel's own
-  video result through one of two independent methods selected by
-  `APPEARANCE_VIDEO_DELIVERY` (`server_cache`, default, uploads the served
-  gallery bytes directly; `telegram_file_id` saves the video to the owner's
-  Saved Messages and reuses the retained Telegram document reference, with
-  automatic fallback to the other method). Only a durable Storage object key
-  is stored, never bytes or a signed URL. Enabling, disabling or switching the
-  selected media REPLACES the panel message through
-  `PanelLifecycleManager.replace_panel` (create first, delete the old message
-  after), and any media-delivery failure falls back to a working text panel.
-  Owner-initiated preview uploads use a narrow staged-bandwidth exception
-  (`appearance_preview_scope`) covering only the gallery Storage write and the
-  single-video Telegram upload; unrelated upload classes stay restricted, and
-  the 4 GB hard limit, daily limit, large-transfer concurrency, fail-closed
-  accounting and ledger recording remain enforced. The Helper Bot is the only
-  editor of this panel. See §31.3 part 15 of `DATABASE_ARCHITECTURE.md` and
-  `IMPLEMENTATION_REPORT.md`.
+  video result from a reusable Helper-Bot document reference. Selecting or
+  updating a video is the ONLY place that saves one copy to the owner's Saved
+  Messages and prepares the Helper Bot's own reference: both are persisted in
+  the existing `bot_settings` JSON document `appearance_media_refs:v1` (no
+  schema change). `APPEARANCE_VIDEO_DELIVERY` chooses the Helper-prep method
+  preference (`server_cache` uploads from the bounded server cache;
+  `telegram_file_id` relays the existing Saved Messages copy), with automatic
+  fallback to the other method. Inline-query results are composed from the
+  in-memory/persisted Helper reference only, never downloads, uploads, relays
+  or Saved Messages sends; missing, expired or refused references fall back
+  to a visible text panel and are repaired by one bounded background task
+  outside the inline window. Only a durable Storage object key is stored,
+  never bytes or a signed URL. Enabling, disabling or switching the selected
+  media REPLACES the panel message through `PanelLifecycleManager.replace_panel`
+  (create first, delete the old message after), and any media-delivery failure
+  falls back to a working text panel. The Menu command is deleted only after
+  the panel exists; failure keeps the command and edits in a visible fallback
+  with buttons. Owner-initiated preview uploads use a narrow staged-bandwidth
+  exception (`appearance_preview_scope`) covering only the gallery Storage
+  write and the single-video Telegram upload; unrelated upload classes stay
+  restricted, and the 4 GB hard limit, daily limit, large-transfer concurrency,
+  fail-closed accounting and ledger recording remain enforced. The Helper Bot
+  is the only editor of this panel. See §31.3 part 15 of
+  `DATABASE_ARCHITECTURE.md` and `IMPLEMENTATION_REPORT.md`.
 
 Actions (`action:*`), panels (`panel:*`), and inputs (`input:*`) are registered
 through `backend/helper` registries and dispatched by `panels._callback_router`.
@@ -867,7 +875,7 @@ treated as a disconnect or trigger recovery.
 | `EXA_API_KEY` | `""` | Exa Search API key (`POST https://api.exa.ai/search`); empty → search capability unregistered |
 | `RENDER_API_KEY` | `""` | Workspace-scoped, read-only Render API key for this service outbound-bandwidth metrics; empty → Render metrics unavailable |
 | `SAVE_TRACE` | `""` | `1/true/yes/on` enables bounded `[SAVE_TRACE]` instrumentation of one Save attempt; empty → tracing fully off |
-| `APPEARANCE_VIDEO_DELIVERY` | `server_cache` | Appearance video delivery method: `server_cache` uploads the served Storage object bytes directly from the bounded server cache; `telegram_file_id` saves the video to the owner's Saved Messages and reuses the retained Telegram document reference. Any other value uses `server_cache`. If the preferred method fails, the other method is tried before falling back to a text panel |
+| `APPEARANCE_VIDEO_DELIVERY` | `server_cache` | Appearance Helper-reference preparation preference. Selection always saves one copy to the owner's Saved Messages and persists both references; `server_cache` prepares the Helper reference by uploading from the bounded server cache, `telegram_file_id` prepares it by relaying the existing Saved Messages copy (repair prefers that relay). Any other value uses `server_cache`. If the preferred method fails, the other method is tried before falling back to a text panel |
 | `RENDER_EGRESS_ATTRIBUTION` | `""` | Exactly `1` enables bounded `[RENDER_EGRESS]` payload attribution (process-local counters, a summary at most every 5 minutes) plus FastAPI/ASGI response-body bytes per fixed route class, fixed-vocabulary Supabase call-site labels, HTTP method counts and Telegram new-message/update-constructor counts; any other value → measurement fully off |
 
 RENDER_SERVICE_ID is injected automatically by Render at runtime. Do not hardcode it or copy it between accounts.

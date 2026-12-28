@@ -322,7 +322,6 @@ async def _install_video(store, data: bytes | None = None) -> str:
     ok, notice = await appearance_service.install_video(data)
     assert ok is True, notice
     assert settings_service.set_appearance_preview_enabled(True) is True
-    appearance_service.reset_delivery_state()
     return appearance_service.preview_version()
 
 
@@ -446,11 +445,15 @@ async def test_server_cache_upload_builds_video_result_and_reuses_cache(
     assert result.send_message.reply_markup is not None
     assert second[0].document.id == 9001
 
-    # One upload and one server-cache download for repeated panel renders.
+    # One Helper upload and one Saved Messages save at selection; repeated
+    # panel renders reuse the reference with no download or upload.
     assert len(helper.uploaded) == 1
     assert helper.uploaded[0][1] == data  # original bytes uploaded untouched
-    assert store.downloads == 1
+    assert store.downloads == 0  # the just-uploaded bytes were used, not re-downloaded
     assert appearance_service.cached_video_document(version) == result.document
+    assert len(self_client.sends) == 1
+    assert self_client.sends[0][0] == "me"
+    assert self_client.sends[0][1] == data
 
     # The uploaded media keeps the original resolution/duration attributes.
     media = helper.requests[0].media
@@ -460,7 +463,6 @@ async def test_server_cache_upload_builds_video_result_and_reuses_cache(
     assert (video_attr.w, video_attr.h) == (3840, 2160)
     assert video_attr.duration == 10
     assert video_attr.supports_streaming is True
-    assert self_client.sends == []  # server-cache method creates no owner message
 
 
 @pytest.mark.asyncio
@@ -502,7 +504,7 @@ async def test_telegram_file_id_method_uses_bot_scoped_document_and_reuses_it(
     assert result.document.access_hash == 333
     assert result.document.file_reference == b"bot-relay-ref"
     assert helper.uploaded == []  # no Helper Bot upload under this method
-    assert store.downloads == 1
+    assert store.downloads == 0
 
     # Saved Messages received the original bytes, the relay was cleaned up,
     # and the saved message itself was NOT deleted.
@@ -524,7 +526,7 @@ async def test_telegram_file_id_method_uses_bot_scoped_document_and_reuses_it(
     assert again[0].document.id == 9002
     assert len(self_client.sends) == 1
     assert len(self_client.forwards) == 1
-    assert store.downloads == 1
+    assert store.downloads == 0
     assert appearance_service.cached_video_document(
         version, appearance_service.VIDEO_DELIVERY_TELEGRAM_FILE_ID
     ) == result.document
@@ -546,17 +548,27 @@ async def test_file_id_refresh_reuses_saved_message_without_reuploading(
     assert len(self_client.sends) == 1
 
     # Telegram rejected the bot's cached file reference: drop the document but
-    # keep the Saved Messages reference, then refresh by forwarding again.
+    # keep the Saved Messages reference. The inline-query path must NOT refresh
+    # media; it answers the working text panel.
     appearance_service.invalidate_video_delivery()
+    fallback = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [])]
+    )
+    assert fallback[0].type != "video"
+    assert isinstance(fallback[0].send_message, types.InputBotInlineMessageText)
+    assert appearance_service.contains_media_result(fallback) is False
+
+    # Bounded preparation outside the inline-query window refreshes by
+    # forwarding the SAME saved message again, without re-uploading bytes.
+    assert await appearance_service.prepare_video_delivery() is True
     refreshed = await appearance_service.apply_to_inline_results(
         "menu", "", [render("LifeOS", "Choose a category:", [])]
     )
-
     assert refreshed[0].type == "video"
     assert refreshed[0].document.id == 9002
     assert len(self_client.sends) == 1  # same bytes were NOT uploaded again
     assert len(self_client.forwards) == 2
-    assert store.downloads == 1
+    assert store.downloads == 0
 
 
 @pytest.mark.asyncio
@@ -639,7 +651,7 @@ async def test_a_new_selection_never_serves_stale_video_or_old_document(
 
 @pytest.mark.asyncio
 async def test_video_transition_replaces_panel_and_failed_replace_keeps_it(
-    store, monkeypatch,
+    store, clients, monkeypatch,
 ):
     await _install_video(store)
     assert await appearance_service.delivery_ready() is True
@@ -825,8 +837,10 @@ async def test_server_cache_video_delivery_works_at_90_percent_tier(
     assert built[0].type == "video"
     assert built[0].document.id == 9001
     assert helper.uploaded and helper.uploaded[0][1] == data
-    assert self_client.sends == []
-    assert policy_store["state"]["monthly"]["bytes"] == 2 * len(data)
+    assert len(self_client.sends) == 1  # Saved Messages copy made at selection
+    assert self_client.sends[0][0] == "me"
+    # Storage upload + Saved Messages save + Helper upload.
+    assert policy_store["state"]["monthly"]["bytes"] == 3 * len(data)
 
 
 @pytest.mark.asyncio
@@ -1041,7 +1055,6 @@ async def test_appearance_upload_keeps_large_transfer_concurrency_limit(
     helper, self_client = clients
     _install_policy(monkeypatch, 3_600_000_000)
     data = mp4_bytes(pad=9 * 1024 * 1024)
-    await _install_video(store, data)
     token = bw.acquire_large_transfer_slot("telegram_media", len(data))
     assert token is not None
     try:
@@ -1049,13 +1062,25 @@ async def test_appearance_upload_keeps_large_transfer_concurrency_limit(
             with bw.appearance_preview_scope():
                 with bw.large_transfer_slot("telegram_media", len(data)):
                     pass
+        # Selection cannot prepare media while the Telegram transfer slot is
+        # busy; the panel safely falls back to text instead of blocking.
+        await _install_video(store, data)
         built = await appearance_service.apply_to_inline_results(
             "menu", "", [render("LifeOS", "Choose a category:", [])]
         )
+        assert isinstance(built[0].send_message, types.InputBotInlineMessageText)
+        assert appearance_service.contains_media_result(built) is False
     finally:
         bw.release_large_transfer_slot(token)
-    assert isinstance(built[0].send_message, types.InputBotInlineMessageText)
     assert helper.uploaded == []
     assert self_client.sends == []
     assert bw.large_transfers_in_flight() == 0
     assert policy_store["state"]["monthly"]["bytes"] == len(data)
+
+    # Once the slot is free, bounded preparation (outside the inline query)
+    # prepares the reusable references; the next Menu shows the video.
+    assert await appearance_service.prepare_video_delivery() is True
+    recovered = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [])]
+    )
+    assert recovered[0].type == "video"

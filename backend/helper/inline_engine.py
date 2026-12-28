@@ -326,8 +326,35 @@ async def trigger(self_client, chat_id: int, query: str) -> tuple[bool, int, int
     results, reason = await query_results(self_client, chat_id, query)
     if results is None:
         return False, chat_id, 0, ""
-    msg, reason = await click_result(self_client, chat_id, results[0])
+    first = results[0]
+    media_type = getattr(first, "type", "") in ("photo", "video", "document", "gif")
+    msg, reason = await click_result(self_client, chat_id, first)
+    if msg is None and media_type:
+        logger.warning(
+            "[PANEL] trigger stage=media_click_failed query='%s' type=%s reason='%s' — retrying with fallback",
+            query, getattr(first, "type", ""), reason,
+        )
+        try:
+            from backend.services import appearance_service
+
+            if getattr(first, "type", "") == "video":
+                appearance_service.invalidate_video_delivery()
+                appearance_service.schedule_video_repair()
+        except Exception:  # noqa: BLE001 — retry must still run
+            pass
+        retry_results, retry_reason = await query_results(self_client, chat_id, query)
+        if retry_results:
+            msg, reason = await click_result(self_client, chat_id, retry_results[0])
+        else:
+            reason = retry_reason or reason
     if msg is None:
+        try:
+            from backend.services import appearance_service
+
+            if getattr(first, "type", "") == "video":
+                appearance_service.schedule_video_repair()
+        except Exception:  # noqa: BLE001 — failure is already reported
+            pass
         return False, chat_id, 0, ""
     msg_id = getattr(msg, "id", 0) or 0
     msg_chat_id = getattr(msg, "chat_id", 0) or chat_id
@@ -570,13 +597,15 @@ def register_inline_handler(helper_client, owner_id: int) -> None:
                     "answering with the preserved text panel",
                     panel_id, type(exc).__name__,
                 )
+                media_is_video = any(
+                    getattr(r, "type", "") == "video" for r in built
+                )
                 try:
-                    if any(
-                        getattr(r, "type", "") == "video" for r in built
-                    ):
-                        from backend.services import appearance_service
+                    from backend.services import appearance_service
 
+                    if media_is_video:
                         appearance_service.invalidate_video_delivery()
+                        appearance_service.note_built(panel_id, ("text", ""))
                 except Exception:  # noqa: BLE001 — fallback must still answer
                     pass
                 fallback = text_fallback_results(text_results)
@@ -590,8 +619,21 @@ def register_inline_handler(helper_client, owner_id: int) -> None:
                         "the panel was delivered as text"
                     ),
                 )
+                try:
+                    from backend.services import appearance_service
+
+                    if media_is_video:
+                        appearance_service.schedule_video_repair()
+                except Exception:  # noqa: BLE001 — repair is best effort
+                    pass
             else:
                 record_inline_answer(panel_id, built, ok=True)
+                try:
+                    from backend.services import appearance_service
+
+                    appearance_service.schedule_video_repair()
+                except Exception:  # noqa: BLE001 — repair is best effort
+                    pass
         except Exception as exc:
             logger.exception("Inline router error for panel '%s'", panel_id)
             record_inline_answer(

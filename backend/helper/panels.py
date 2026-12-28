@@ -918,6 +918,7 @@ async def _handle_input(event, remainder: str, owner_id: int, chat_id: int, msg_
         inline_chat_id=chat_id or 0, inline_msg_id=msg_id or 0,
         inline_id=inline_message_id_from_event(event),
         extra=extra,
+        timeout=input_cfg.get("timeout", 60.0),
     )
 
     # The prompt is a SUB-VIEW of the panel. Its first row re-opens the panel
