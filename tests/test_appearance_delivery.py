@@ -638,8 +638,11 @@ def _inline_handler(monkeypatch, builder):
     monkeypatch.setitem(inline_engine._builders, "menu", builder)
     monkeypatch.setattr(inline_engine, "_last_answers", {})
     inline_engine.register_inline_handler(helper, OWNER)
-    assert len(helper.handlers) == 1
-    return helper.handlers[0]
+    # The current inline registration adds the bot-inline-send capture handler
+    # as well as the query router; exercise the query router itself.
+    routers = [fn for fn in helper.handlers if fn.__name__ == "_inline_router"]
+    assert len(routers) == 1
+    return routers[0]
 
 
 @pytest.mark.asyncio

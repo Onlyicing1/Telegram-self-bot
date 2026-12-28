@@ -122,11 +122,25 @@ added.
 - Updated `tests/test_save_album_view_once_progress.py` tests that previously
   asserted Deep Save refusal at staged thresholds now assert the narrow
   exemption while also proving ordinary bulk/single media stays denied.
+- Restored `tests/test_appearance_delivery.py` now picks the real
+  `_inline_router` handler from the current registration (which also registers
+  the newer bot-inline-send capture handler); it no longer assumes exactly one
+  registered handler.
 - Focused/regression suite (30 test files covering Appearance, video, insertion/
   inline/panel/callback ownership, History panel, Save engine + albums + album
   view-once + metadata + semantics, bandwidth governor/policy/egress/panel and
-  database architecture doc): **855 passed** (exit 0, 3 unrelated deprecation
-  warnings).
+  database architecture doc), rerun after merging latest `origin/main`
+  `50a4ae7`: **855 passed** (exit 0, 3 unrelated deprecation warnings).
+- Upstream latest-main suite (`test_chat_interaction_modes.py`,
+  `test_history_ai_tools.py`, `test_large_context_processing.py`,
+  `test_model_maintenance.py`, `test_auto_delete_mode_and_interactions.py`)
+  after the merge: **221 passed** (exit 0).
+- A combined run that places `test_bandwidth_panel.py` before
+  `test_chat_interaction_modes.py` shows 1074 passed plus 2 order-dependent
+  failures in the Replace follow-up tests; the same 2 failures reproduce on
+  unmodified `origin/main` `50a4ae7` and both pass when the suites are run
+  separately, so they are pre-existing upstream test-order coupling rather than
+  this change.
 - `compileall -q backend tests`: passed (exit 0).
 - `git diff --check`: passed (exit 0).
 
