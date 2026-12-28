@@ -1,3 +1,154 @@
+# Implementation Report — Appearance Preview Restore + Video, Deep Save Bandwidth Exception (2026-12-28)
+
+**Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)
+
+**Baseline:** `origin/main` `a133a75bd2b87e36151b6005b043186d5ceb3c50`
+
+**Status:** Appearance image preview restored from the last pre-removal tree
+(`d2343bf` removed it; `4115732` reconciled the removal with bandwidth work),
+video previews added on the same architecture/lifecycle with two independent
+delivery methods, and a narrow staged-bandwidth exception added for
+user-initiated Deep Save to Saved Messages. Focused/regression checks pass
+locally. Live Telegram verification was not performed. No database schema,
+Supabase write, RLS, migration history, production data, secret, Render change,
+deployment or manual restart was made.
+
+## 1. Historical image implementation restored (only image-related parts)
+
+Restored from `d2343bf^` (the last working pre-removal implementation), without
+reverting either `d2343bf` or `4115732`:
+
+- `backend/services/appearance_service.py` — image validation/upload/gallery,
+  versioned image serving, JPEG/thumbnail renditions, image URL/Open Graph
+  metadata, delivery state, panel-message replacement need calculation, and
+  inline photo-result composition.
+- `backend/bot/handlers/appearance.py` — restored Appearance UI, image gallery,
+  upload input, select/toggle handlers and image preparation on the shared panel
+  lifecycle.
+- `backend/helper/inline_engine.py` — restored media-result fallback to the
+  preserved text panel when Telegram rejects the composed photo result, plus
+  narrow media-rejection classification.
+- `backend/helper/panels.py` — restored delivery-state replacement/home-view
+  handling so enabling/disabling/switching media replaces the panel through
+  `PanelLifecycleManager.replace_panel` while preserving callback ownership and
+  Helper Bot editing rules.
+- `backend/helper/lifecycle.py` — restored the delivery-state hooks; preserved
+  later external-session attachment/detachment work.
+- `backend/bot/handlers/ai.py` — restored the media-caption-fit fallback for
+  Test Modules results.
+- `backend/bot/handlers/history.py` — restored media/video-aware panel text
+  limit and delivery-state lookup.
+- `backend/web/app.py` — restored `/appearance/preview/{version}` and
+  `/appearance/image/{version}` routes before static/SPA mounting; preserved
+  later egress middleware/optional-traffic controls.
+- `backend/services/settings_service.py` — restored the two preview settings
+  accessors, defaults and validators.
+- Tests restored: `tests/test_appearance_delivery.py`,
+  `tests/test_appearance_gallery.py`, `tests/test_appearance_image_cache.py`,
+  `tests/test_appearance_ui.py`, `tests/test_panel_update_delivery.py`,
+  `tests/test_history_panel.py`; the Appearance assertions in
+  `tests/test_database_architecture_doc.py` were restored to the 21-accessor
+  state while keeping the later migration counts.
+- Documentation updated: `AGENTS.md`, `DATABASE_ARCHITECTURE.md`, `ROADMAP.md`.
+
+## 2. Video preview architecture and delivery methods
+
+Video support reuses the restored image state, gallery, validation,
+replacement, cache, pending-input, Helper Bot, inline-result and lifecycle
+infrastructure; no second client/listener/scheduler/loop/executor or schema was
+added.
+
+- **Storage/gallery:** videos live under the same `appearance/preview` prefix
+  and share the bounded 10-item gallery; the existing key column selects an
+  image or video. Videos are kept byte-for-byte (no silent transcode, resize,
+  compression or duration/resolution limit; only Telegram's upload ceiling,
+  `MAX_VIDEO_BYTES = 2 GiB`, applies). Bounded caches: 128 MiB video-byte
+  budget, at most 8 retained document entries, with invalidation on selection/
+  deletion/reset.
+- **Method 1 — server-cache upload (`server_cache`, default):** reads the
+  already-served Storage bytes into the bounded server cache and uploads them
+  directly to the Helper Bot inline video result, reusing cached bytes and
+  official `InputBotInlineResultDocument`/document attributes rather than
+  downloading or re-uploading the same bytes again on repeated panel builds.
+- **Method 2 — Telegram file-ID delivery (`telegram_file_id`):** saves the
+  video to the owner's Saved Messages (user client), retains the saved message
+  id and the Helper-Bot-scoped document reference, then builds the inline video
+  result from that document. Saved messages that were migrated to the Helper
+  Bot retain their owner-side message id; a stale/expired reference is resolved
+  without re-uploading the bytes when the saved message still exists.
+- `APPEARANCE_VIDEO_DELIVERY` selects the preferred method; if it fails the
+  other method is tried, and if both fail the panel is answered with its
+  preserved working TEXT panel (never an empty/broken panel). Media-result
+  rejection invalidates the affected video delivery state.
+- All video uploads go through the existing outbound governor/egress
+  admission/large-transfer slot with `telegram_media` accounting; inline
+  results use the existing Helper lifecycle, callback ownership validation and
+  Helper-only edit rules.
+
+## 3. Deep Save to Saved Messages bandwidth exception and retained limits
+
+- Added the scoped `ACTION_DEEP_SAVE_SAVED_MESSAGES` classification and
+  `deep_save_saved_messages_scope()` in
+  `backend/services/outbound_bandwidth_service.py`. `execute_save` wraps
+  single-item and album Deep Save (`_deep_save_one`/`_deep_save_album`) in that
+  scope.
+- Inside the scope only the user-initiated Deep Save pipeline to the owner's
+  Saved Messages skips the staged percentage tiers (single saves and albums).
+  Automatic media (`automatic_media_scope`) still takes precedence and remains
+  blocked, and unrelated `storage_upload`, `provider_media`, `reupload`,
+  `file_upload`, `media_forward` and other destinations remain subject to the
+  staged policy.
+- Every Deep Save upload still reserves/records bytes in the outbound bandwidth
+  ledger under its existing `telegram_media` category and keeps attribution
+  labels (`deep_save`/`album_member`).
+- Retained unchanged: independent 4 GB monthly hard limit, daily limit,
+  large-transfer concurrency slot, trusted/fail-closed measurement and
+  accounting-failure denial. No monitoring was disabled and no limit changed
+  globally.
+
+## 4. Tests and actual results
+
+- New `tests/test_appearance_video.py`: **16 passed** (validation, WebM metadata,
+  gallery/UI, server-cache upload + cache reuse + single-flight, Saved Messages
+  file-ID flow + bot-scoped document + refresh without re-upload, relay-failure
+  fallback, all-failure text fallback, stale selection disable, video
+  transition/failed replacement, lifecycle replacement state, media rejection
+  classification, same-panel select action).
+- New `tests/test_deep_save_bandwidth_exception.py`: **20 passed** (staged tiers
+  50–90 exemption, automatic-media precedence, unrelated-action denial, ledger
+  accounting, daily limit, 4 GB hard limit and reservation ceiling, fail-closed
+  untrusted measurement/accounting, single save and album end-to-end, attribution
+  labels).
+- Updated `tests/test_save_album_view_once_progress.py` tests that previously
+  asserted Deep Save refusal at staged thresholds now assert the narrow
+  exemption while also proving ordinary bulk/single media stays denied.
+- Focused/regression suite (30 test files covering Appearance, video, insertion/
+  inline/panel/callback ownership, History panel, Save engine + albums + album
+  view-once + metadata + semantics, bandwitdh governor/policy/egress/panel and
+  database architecture doc): **855 passed** (exit 0, 3 unrelated deprecation
+  warnings).
+- `compileall -q backend tests`: passed (exit 0).
+- `git diff --check`: passed (exit 0).
+
+## 5. Remaining live Telegram/API verification gaps
+
+- No live Telegram client/Helper Bot credentials were used here, so these are
+  verified only by implementation and offline tests, not live delivery:
+  - Helper Bot accepting `messages.UploadMediaRequest(peer=InputPeerEmpty(), …)`
+    for the server-cache method;
+  - owner Saved Messages → Helper Bot document relay/reference resolution for
+    the file-ID method (including helper username/entity resolution);
+  - real `file_reference` expiry/rotation, Saved Messages deletion/replacement,
+    video inline-result rendering/playback and keyboard preservation in current
+    Telegram clients;
+  - live panel replacement transitions between text/image/video and caption
+    limits across clients.
+- No live Supabase/Render/bandwidth measurement was performed; limits and
+  accounting behavior above are verified by the offline test suites and source
+  review only.
+
+---
+
 # Implementation Report — Replace Mode Inline Flow and RTL Layout (2026-12-25)
 
 **Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)

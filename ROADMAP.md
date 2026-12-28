@@ -106,7 +106,11 @@ real egress sources continue to be investigated.
 Intended behavior (all on the EXISTING governor and lifecycle):
 
 - the staged monthly policy (50/60/70/80/90 %) and the independent 4 GB monthly
-  hard limit stay in force, unchanged;
+  hard limit stay in force, unchanged for unrelated traffic; a narrow
+  user-initiated Deep Save → Saved Messages exception bypasses only the staged
+  percentage tiers (single saves and albums), while the 4 GB hard limit, daily
+  limit, large-transfer slot, fail-closed accounting and ledger recording remain
+  enforced;
 - text and owner control paths remain exempt and prioritized;
 - a large governed upload (≥ 8 MiB) now holds a process-wide slot for its whole
   duration, so two large uploads cannot run concurrently; the second is refused
@@ -1167,11 +1171,29 @@ by those suites; the audit confirmed no Appearance coverage was lost.
 Implemented: one Appearance category, shared header overrides, per-main-page
 title/body overrides, and a preview image with an independent switch, delivered
 as the panel's own photo with a versioned `/appearance/image/<version>` rendition,
-backed by a durable Storage object key and a ten-image bounded gallery.
+backed by a durable Storage object key and a ten-item bounded gallery.
 
-Still required (Stage 2): live Telegram verification of small-preview rendering,
-tap-through and keyboard preservation on current clients; optional strict-write
-hardening for the remaining panel settings.
+The image-preview implementation removed in `d2343bf` was restored from the
+last working pre-removal tree (image UI/handlers/service/gallery, media delivery
+and inline-result integration, image cache and panel lifecycle, settings
+accessors, tests and documentation) while preserving unrelated later changes.
+Video previews use the same lifecycle and gallery with two delivery methods:
+direct server-cache upload of the served Storage object bytes, or Telegram
+file-ID delivery that saves the video to the owner's Saved Messages and reuses
+the retained document reference; `APPEARANCE_VIDEO_DELIVERY` selects the
+preferred method, with fallback to the other method and then to a working text
+panel. Video bytes/duration/resolution are not transcoded or restricted beyond
+Telegram's upload ceiling, and delivery state is bounded.
+
+Deep Save to Saved Messages now has a narrow staged-bandwidth exception (single
+and album), with the independent 4 GB monthly hard limit, daily limit,
+large-transfer concurrency, fail-closed accounting and ledger attribution
+preserved.
+
+Still required (Stage 2): live Telegram verification of image/video preview
+rendering, video playback, file-reference retention/expiry and keyboard
+preservation on current clients; optional strict-write hardening for the
+remaining panel settings.
 
 Explicitly out of scope: a generated default image, web-dashboard upload,
 multiple selected images, per-page preview images, scheduled rotation, or any

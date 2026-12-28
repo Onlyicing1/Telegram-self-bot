@@ -257,16 +257,25 @@ layer — an execution interface, never just a text response.
   Anti-Edit / Anti-Delete keeps its existing private-chat capture scope.
 - **Settings / General**, **Context Panel**, **Health Dashboard**.
 - **Appearance** — the owner's personalization, kept out of Settings: a
-  shared static header and per-main-page title/body overrides for exactly the
-  top-level pages. Values are three `panel_settings` columns owned by
-  `settings_service` (`appearance_*`) and composed centrally by
+  shared static header, per-main-page title/body overrides for exactly the
+  top-level pages, and an optional preview image or video with its own switch.
+  Values are five `panel_settings` columns owned by `settings_service`
+  (`appearance_*`) and composed centrally by
   `backend/services/appearance_service.py` at the panel render boundary, so
-  dynamic results, pickers and confirmations are never rewritten. Panels are
-  text-and-buttons only: no image, photo result, uploaded media, Storage
-  object, URL or web-page card is ever part of a panel, and there is no
-  image endpoint or preview route. The Helper Bot is the only editor of this
-  panel. See §31.3 part 15 of `DATABASE_ARCHITECTURE.md` and
-  `IMPLEMENTATION_REPORT.md`.
+  dynamic results, pickers and confirmations are never rewritten. Images are
+  delivered as the panel message's OWN PHOTO with the page text as its caption
+  (`/appearance/image/<version>`); videos are delivered as the panel's own
+  video result through one of two independent methods selected by
+  `APPEARANCE_VIDEO_DELIVERY` (`server_cache`, default, uploads the served
+  gallery bytes directly; `telegram_file_id` saves the video to the owner's
+  Saved Messages and reuses the retained Telegram document reference, with
+  automatic fallback to the other method). Only a durable Storage object key
+  is stored, never bytes or a signed URL. Enabling, disabling or switching the
+  selected media REPLACES the panel message through
+  `PanelLifecycleManager.replace_panel` (create first, delete the old message
+  after), and any media-delivery failure falls back to a working text panel.
+  The Helper Bot is the only editor of this panel. See §31.3 part 15 of
+  `DATABASE_ARCHITECTURE.md` and `IMPLEMENTATION_REPORT.md`.
 
 Actions (`action:*`), panels (`panel:*`), and inputs (`input:*`) are registered
 through `backend/helper` registries and dispatched by `panels._callback_router`.
@@ -400,6 +409,13 @@ source message
   TTL, in `_deep_save_one` and in every album member. The classification is
   kept only as safe `[SAVE_TRACE]` evidence (`ephemeral_guard`,
   `member_N_ephemeral`); there is no refusal branch and no bypass to maintain.
+- **Bandwidth policy**: user-initiated Deep Save to the owner's Saved Messages
+  is narrowly exempt from the staged monthly percentage tiers (single saves
+  and albums) through a scoped policy action; unrelated media/provider/
+  automatic/other-destination uploads stay subject to the staged policy. Every
+  Deep Save upload is still recorded in the outbound bandwidth ledger and
+  attribution, and the independent 4 GB monthly hard limit, daily limit,
+  large-transfer concurrency slot and fail-closed accounting remain enforced.
 - **Transfer progress**: `execute_save` / `execute_link_save` accept an optional
   `progress` observer (`SaveProgressEvent`, real Telethon byte counts). Both
   Glass inputs bind
@@ -846,6 +862,7 @@ treated as a disconnect or trigger recovery.
 | `EXA_API_KEY` | `""` | Exa Search API key (`POST https://api.exa.ai/search`); empty → search capability unregistered |
 | `RENDER_API_KEY` | `""` | Workspace-scoped, read-only Render API key for this service outbound-bandwidth metrics; empty → Render metrics unavailable |
 | `SAVE_TRACE` | `""` | `1/true/yes/on` enables bounded `[SAVE_TRACE]` instrumentation of one Save attempt; empty → tracing fully off |
+| `APPEARANCE_VIDEO_DELIVERY` | `server_cache` | Appearance video delivery method: `server_cache` uploads the served Storage object bytes directly from the bounded server cache; `telegram_file_id` saves the video to the owner's Saved Messages and reuses the retained Telegram document reference. Any other value uses `server_cache`. If the preferred method fails, the other method is tried before falling back to a text panel |
 | `RENDER_EGRESS_ATTRIBUTION` | `""` | Exactly `1` enables bounded `[RENDER_EGRESS]` payload attribution (process-local counters, a summary at most every 5 minutes) plus FastAPI/ASGI response-body bytes per fixed route class, fixed-vocabulary Supabase call-site labels, HTTP method counts and Telegram new-message/update-constructor counts; any other value → measurement fully off |
 
 RENDER_SERVICE_ID is injected automatically by Render at runtime. Do not hardcode it or copy it between accounts.

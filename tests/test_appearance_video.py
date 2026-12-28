@@ -1,0 +1,704 @@
+"""Appearance video gallery and the two independent Telegram delivery methods.
+
+These tests exercise the real inline-result builder, the service caches, the
+Singleton Helper Bot / self-client boundaries (through fakes), and the panel
+lifecycle. They never contact Telegram, Supabase or any provider.
+"""
+from __future__ import annotations
+
+import asyncio
+import struct
+from types import SimpleNamespace
+
+import pytest
+from telethon.tl import types
+
+from backend.bot.handlers import appearance
+from backend.helper import client as helper_client_mod
+from backend.helper import inline_engine
+from backend.helper import lifecycle as lifecycle_mod
+from backend.helper import panels
+from backend.helper import symbols as sym
+from backend.helper.panel_render import render
+from backend.services import (
+    appearance_service,
+    panel_settings_repository,
+    settings_service,
+)
+
+CHAT = -1001234567890
+MSG = 700
+NEW_MSG = 701
+OWNER = 4242
+
+
+def _box(tag: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I", len(payload) + 8) + tag + payload
+
+
+def mp4_bytes(
+    width: int = 3840,
+    height: int = 2160,
+    duration_ms: int = 10_000,
+) -> bytes:
+    """A small structurally valid MP4 header with real metadata boxes."""
+    ftyp = _box(b"ftyp", b"isom" + struct.pack(">I", 1) + b"isommp42")
+    timescale = 1000
+    duration = max(1, duration_ms * timescale // 1000)
+    mvhd = _box(
+        b"mvhd",
+        b"\x00\x00\x00\x00"
+        + struct.pack(">IIII", 0, 0, timescale, duration)
+        + b"\x00" * 80,
+    )
+    tkhd_payload = bytearray(84)
+    tkhd_payload[-8:-4] = struct.pack(">I", width << 16)
+    tkhd_payload[-4:] = struct.pack(">I", height << 16)
+    tkhd = _box(b"tkhd", bytes(tkhd_payload))
+    hdlr = _box(b"hdlr", b"\x00\x00\x00\x00" + b"\x00" * 4 + b"vide" + b"\x00" * 16)
+    mdia = _box(b"mdia", hdlr)
+    trak = _box(b"trak", tkhd + mdia)
+    moov = _box(b"moov", mvhd + trak)
+    payload = ftyp + moov + _box(b"mdat", b"\x00" * 16)
+    return payload
+
+
+def _ebml_element(element_id: bytes, payload: bytes) -> bytes:
+    assert len(payload) < 127
+    return element_id + bytes([0x80 | len(payload)]) + payload
+
+
+def webm_bytes(width: int = 1920, height: int = 1080) -> bytes:
+    ebml_header = _ebml_element(b"\x1a\x45\xdf\xa3", _ebml_element(b"\x42\x82", b"webm"))
+    info = _ebml_element(
+        b"\x15\x49\xa9\x66",
+        _ebml_element(b"\x2a\xd7\xb1", (1_000_000).to_bytes(3, "big"))
+        + _ebml_element(b"\x44\x89", struct.pack(">d", 5000.0)),
+    )
+    video = _ebml_element(
+        b"\xe0",
+        _ebml_element(b"\xb0", width.to_bytes(2, "big"))
+        + _ebml_element(b"\xba", height.to_bytes(2, "big")),
+    )
+    track = _ebml_element(
+        b"\xae", _ebml_element(b"\x83", b"\x01") + video
+    )
+    tracks = _ebml_element(b"\x16\x54\xae\x6b", track)
+    segment = _ebml_element(b"\x18\x53\x80\x67", info + tracks)
+    return ebml_header + segment
+
+
+class _Bucket:
+    def __init__(self):
+        self.objects: dict[str, bytes] = {}
+        self.downloads = 0
+        self.uploads = 0
+
+    def upload(self, path, file, options=None):
+        self.uploads += 1
+        self.objects[path] = bytes(file)
+
+    def remove(self, paths):
+        for path in paths:
+            self.objects.pop(path, None)
+
+    def download(self, path):
+        self.downloads += 1
+        return self.objects[path]
+
+    def list(self, path=None, options=None):
+        prefix = f"{path.rstrip('/')}/" if path else ""
+        entries = []
+        for key in sorted(self.objects):
+            if not key.startswith(prefix):
+                continue
+            name = key[len(prefix):]
+            if "/" in name:
+                continue
+            entries.append({
+                "name": name,
+                "created_at": "2026-01-01T00:00:00Z",
+                "metadata": {"size": len(self.objects[key])},
+            })
+        return entries
+
+
+class _Storage:
+    def __init__(self, bucket):
+        self.bucket = bucket
+
+    def from_(self, _bucket):
+        return self.bucket
+
+
+class _DB:
+    def __init__(self, bucket):
+        self.storage = _Storage(bucket)
+
+
+@pytest.fixture(autouse=True)
+def _fresh(monkeypatch):
+    settings_service._cache = dict(settings_service._DEFAULTS)
+    settings_service._cache["appearance_page_overrides"] = {}
+    settings_service._loaded = True
+    appearance_service.reset_delivery_state()
+    for name in (
+        "PUBLIC_BASE_URL",
+        "RENDER_EXTERNAL_URL",
+        "APPEARANCE_MEDIA_BUCKET",
+        "ARCHIVE_MEDIA_BUCKET",
+        "APPEARANCE_VIDEO_DELIVERY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    row: dict = {}
+
+    def _update(field, value):
+        row[field] = value
+        return True
+
+    monkeypatch.setattr(panel_settings_repository, "update_field", _update)
+    monkeypatch.setattr(
+        panel_settings_repository, "load", lambda: dict(row) if row else None
+    )
+    yield
+    appearance_service.reset_delivery_state()
+
+
+@pytest.fixture
+def store(monkeypatch):
+    from backend.db import client as db_client
+
+    bucket = _Bucket()
+    monkeypatch.setattr(db_client, "get_db", lambda: _DB(bucket))
+    monkeypatch.setenv("APPEARANCE_MEDIA_BUCKET", "appearance-assets")
+    return bucket
+
+
+class _FakeHelper:
+    def __init__(self, *, fail_upload: bool = False):
+        self.fail_upload = fail_upload
+        self.uploaded: list[tuple[str | None, bytes]] = []
+        self.requests: list = []
+        self.fetched: list[tuple[int, list[int]]] = []
+        self.bot_document = SimpleNamespace(
+            id=9001, access_hash=111, file_reference=b"bot-server-ref"
+        )
+        self.relay_document = SimpleNamespace(
+            id=9002, access_hash=333, file_reference=b"bot-relay-ref"
+        )
+
+    async def upload_file(self, file, file_name=None, **kwargs):
+        await asyncio.sleep(0)
+        if self.fail_upload:
+            raise RuntimeError("upload refused")
+        self.uploaded.append((file_name, file.read()))
+        return types.InputFileBig(id=1, parts=1, name=file_name or "x")
+
+    async def __call__(self, request):
+        await asyncio.sleep(0)
+        self.requests.append(request)
+        return SimpleNamespace(document=self.bot_document)
+
+    async def get_messages(self, entity, ids):
+        await asyncio.sleep(0)
+        self.fetched.append((entity, list(ids)))
+        return [SimpleNamespace(
+            id=ids[0],
+            media=SimpleNamespace(document=self.relay_document),
+        )]
+
+
+class _FakeSelf:
+    def __init__(self, *, fail_forward: bool = False, fail_send: bool = False):
+        self.fail_forward = fail_forward
+        self.fail_send = fail_send
+        self.sends: list[tuple[str, bytes, dict]] = []
+        self.forwards: list[tuple[str, int]] = []
+        self.deletes: list[tuple[str, list[int]]] = []
+        self.owner_document = SimpleNamespace(
+            id=8001, access_hash=222, file_reference=b"owner-ref"
+        )
+
+    async def send_file(self, entity, file, **kwargs):
+        await asyncio.sleep(0)
+        if self.fail_send:
+            raise RuntimeError("send refused")
+        self.sends.append((entity, file.read(), kwargs))
+        return SimpleNamespace(
+            id=555,
+            media=SimpleNamespace(document=self.owner_document),
+        )
+
+    async def forward_messages(self, entity, message_ids):
+        await asyncio.sleep(0)
+        if self.fail_forward:
+            raise RuntimeError("forward refused")
+        self.forwards.append((entity, message_ids))
+        return SimpleNamespace(id=777)
+
+    async def delete_messages(self, entity, ids):
+        self.deletes.append((entity, list(ids)))
+
+
+@pytest.fixture
+def clients(monkeypatch):
+    helper = _FakeHelper()
+    self_client = _FakeSelf()
+    monkeypatch.setattr(helper_client_mod, "is_available", lambda: True)
+    monkeypatch.setattr(helper_client_mod, "get_client", lambda: helper)
+    monkeypatch.setattr(inline_engine, "get_self_client", lambda: self_client)
+    monkeypatch.setattr(inline_engine, "get_helper_username", lambda: "TestHelperBot")
+    monkeypatch.setattr(inline_engine, "get_owner_id", lambda: OWNER)
+    return helper, self_client
+
+
+async def _install_video(store, data: bytes | None = None) -> str:
+    data = data or mp4_bytes()
+    ok, notice = await appearance_service.install_video(data)
+    assert ok is True, notice
+    assert settings_service.set_appearance_preview_enabled(True) is True
+    appearance_service.reset_delivery_state()
+    return appearance_service.preview_version()
+
+
+def _data(rows) -> list[str]:
+    out: list[str] = []
+    for row in rows or []:
+        for button in getattr(row, "buttons", row):
+            value = getattr(button, "data", None)
+            out.append(value.decode() if isinstance(value, bytes) else str(value))
+    return out
+
+
+# ── validation: no arbitrary media limits, no byte changes ───────────────────
+
+def test_video_validation_keeps_original_bytes_and_accepts_large_media():
+    data = mp4_bytes(width=7680, height=4320, duration_ms=24 * 60 * 60 * 1000)
+    before = bytes(data)
+
+    mime, width, height, duration_ms = appearance_service.validate_video(
+        data, "video/mp4"
+    )
+
+    assert mime == "video/mp4"
+    assert (width, height) == (7680, 4320)
+    assert duration_ms == 24 * 60 * 60 * 1000
+    assert data == before  # validation is read-only
+    # No resolution/duration/quality rejection: only Telegram's byte ceiling.
+    assert appearance_service.MAX_VIDEO_BYTES == 2 * 1024 * 1024 * 1024
+
+
+def test_webm_validation_reads_container_metadata_without_transcoding():
+    data = webm_bytes(width=1920, height=1080)
+    before = bytes(data)
+
+    mime, width, height, duration_ms = appearance_service.validate_video(
+        data, "video/webm"
+    )
+
+    assert mime == "video/webm"
+    assert (width, height) == (1920, 1080)
+    assert duration_ms == 5000
+    assert data == before
+
+
+def test_video_sniffing_rejects_non_video_and_mismatched_declared_mime():
+    with pytest.raises(appearance_service.VideoRejected):
+        appearance_service.validate_video(b"not a video")
+    with pytest.raises(appearance_service.VideoRejected):
+        appearance_service.validate_video(mp4_bytes(), "video/webm")
+
+
+# ── gallery and UI ──────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_video_upload_is_stored_untouched_and_selected(store):
+    data = mp4_bytes()
+    ok, notice = await appearance_service.install_video(data, "video/mp4")
+
+    assert ok is True, notice
+    assert settings_service.set_appearance_preview_enabled(True) is True
+    version = appearance_service.preview_version()
+    key = settings_service.appearance_preview_image_key()
+    assert key == f"appearance/preview/{version}.mp4"
+    assert store.objects[key] == data  # original bytes kept exactly
+    assert appearance_service.selected_media_kind() == "video"
+    assert appearance_service.preview_active() is True  # no public URL needed
+
+    state = await appearance_service.gallery()
+    assert state["items"][0]["kind"] == "video"
+    assert state["items"][0]["mime"] == "video/mp4"
+    assert state["items"][0]["active"] is True
+
+
+@pytest.mark.asyncio
+async def test_video_gallery_panel_offers_video_upload_and_shows_selection(store):
+    await _install_video(store)
+
+    title, body, buttons = appearance._preview_view(
+        await appearance_service.gallery()
+    )
+    data = _data(buttons)
+
+    assert "Video" in title
+    assert "video preview" in body
+    assert "**Selected:** video 1" in body
+    assert f"input:{appearance._PANEL}:video" in data
+    assert f"input:{appearance._PANEL}:image" in data
+    _home_title, home_body, _ = await appearance._home(None, "")
+    assert "video selected" in home_body
+
+
+# ── delivery method 1: server-cache upload ──────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_server_cache_upload_builds_video_result_and_reuses_cache(
+    store, clients,
+):
+    helper, self_client = clients
+    data = mp4_bytes()
+    version = await _install_video(store, data)
+    key = settings_service.appearance_preview_image_key()
+    assert store.objects[key] == data
+
+    results = [render("LifeOS", "Choose a category:", [("Save", "panel:save")])]
+    first = await appearance_service.apply_to_inline_results("menu", "", results)
+    second = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [("Save", "panel:save")])]
+    )
+
+    result = first[0]
+    assert isinstance(result, types.InputBotInlineResultDocument)
+    assert result.type == "video"
+    assert isinstance(result.document, types.InputDocument)
+    assert result.document.id == 9001
+    assert result.document.access_hash == 111
+    assert result.document.file_reference == b"bot-server-ref"
+    caption = result.send_message.message
+    assert "Choose a category:" in caption
+    assert "LifeOS" in caption
+    assert "https://" not in caption
+    assert result.send_message.reply_markup is not None
+    assert second[0].document.id == 9001
+
+    # One upload and one server-cache download for repeated panel renders.
+    assert len(helper.uploaded) == 1
+    assert helper.uploaded[0][1] == data  # original bytes uploaded untouched
+    assert store.downloads == 1
+    assert appearance_service.cached_video_document(version) == result.document
+
+    # The uploaded media keeps the original resolution/duration attributes.
+    media = helper.requests[0].media
+    video_attr = next(
+        a for a in media.attributes if isinstance(a, types.DocumentAttributeVideo)
+    )
+    assert (video_attr.w, video_attr.h) == (3840, 2160)
+    assert video_attr.duration == 10
+    assert video_attr.supports_streaming is True
+    assert self_client.sends == []  # server-cache method creates no owner message
+
+
+@pytest.mark.asyncio
+async def test_server_cache_upload_is_single_flight(store, clients):
+    helper, _self = clients
+    await _install_video(store)
+
+    documents = await asyncio.gather(
+        appearance_service.ensure_video_document(),
+        appearance_service.ensure_video_document(),
+        appearance_service.ensure_video_document(),
+    )
+
+    assert [d.id for d in documents] == [9001, 9001, 9001]
+    assert len(helper.uploaded) == 1
+
+
+# ── delivery method 2: Telegram file-ID (Saved Messages relay) ──────────────
+
+@pytest.mark.asyncio
+async def test_telegram_file_id_method_uses_bot_scoped_document_and_reuses_it(
+    store, clients, monkeypatch,
+):
+    helper, self_client = clients
+    monkeypatch.setenv(
+        "APPEARANCE_VIDEO_DELIVERY",
+        appearance_service.VIDEO_DELIVERY_TELEGRAM_FILE_ID,
+    )
+    data = mp4_bytes()
+    version = await _install_video(store, data)
+
+    built = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [])]
+    )
+    result = built[0]
+    assert result.type == "video"
+    # The result uses the HELPER BOT's document, never the owner's access hash.
+    assert result.document.id == 9002
+    assert result.document.access_hash == 333
+    assert result.document.file_reference == b"bot-relay-ref"
+    assert helper.uploaded == []  # no Helper Bot upload under this method
+    assert store.downloads == 1
+
+    # Saved Messages received the original bytes, the relay was cleaned up,
+    # and the saved message itself was NOT deleted.
+    assert len(self_client.sends) == 1
+    entity, sent_bytes, kwargs = self_client.sends[0]
+    assert entity == "me"
+    assert sent_bytes == data
+    assert kwargs["mime_type"] == "video/mp4"
+    assert self_client.forwards == [("TestHelperBot", 555)]
+    assert helper.fetched == [(OWNER, [777])]
+    assert ("TestHelperBot", [777]) in self_client.deletes
+    assert ("TestHelperBot", [555]) not in self_client.deletes
+
+    # A second render reuses the cached bot document with no new upload,
+    # forward, or download.
+    again = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [])]
+    )
+    assert again[0].document.id == 9002
+    assert len(self_client.sends) == 1
+    assert len(self_client.forwards) == 1
+    assert store.downloads == 1
+    assert appearance_service.cached_video_document(
+        version, appearance_service.VIDEO_DELIVERY_TELEGRAM_FILE_ID
+    ) == result.document
+
+
+@pytest.mark.asyncio
+async def test_file_id_refresh_reuses_saved_message_without_reuploading(
+    store, clients, monkeypatch,
+):
+    helper, self_client = clients
+    monkeypatch.setenv(
+        "APPEARANCE_VIDEO_DELIVERY",
+        appearance_service.VIDEO_DELIVERY_TELEGRAM_FILE_ID,
+    )
+    await _install_video(store)
+    await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [])]
+    )
+    assert len(self_client.sends) == 1
+
+    # Telegram rejected the bot's cached file reference: drop the document but
+    # keep the Saved Messages reference, then refresh by forwarding again.
+    appearance_service.invalidate_video_delivery()
+    refreshed = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [])]
+    )
+
+    assert refreshed[0].type == "video"
+    assert refreshed[0].document.id == 9002
+    assert len(self_client.sends) == 1  # same bytes were NOT uploaded again
+    assert len(self_client.forwards) == 2
+    assert store.downloads == 1
+
+
+@pytest.mark.asyncio
+async def test_file_id_relay_failure_falls_back_to_server_cache(
+    store, clients, monkeypatch,
+):
+    helper, self_client = clients
+    self_client.fail_forward = True
+    monkeypatch.setenv(
+        "APPEARANCE_VIDEO_DELIVERY",
+        appearance_service.VIDEO_DELIVERY_TELEGRAM_FILE_ID,
+    )
+    await _install_video(store)
+
+    built = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [])]
+    )
+
+    assert built[0].type == "video"
+    assert built[0].document.id == 9001  # helper-bot server-cache document
+    assert len(helper.uploaded) == 1
+    assert len(self_client.sends) == 1  # saved copy remains in Saved Messages
+
+
+# ── failure -> working text panel; stale cache; transitions ─────────────────
+
+@pytest.mark.asyncio
+async def test_all_video_delivery_failure_falls_back_to_working_text_panel(
+    store, monkeypatch,
+):
+    helper = _FakeHelper(fail_upload=True)
+    self_client = _FakeSelf()
+    monkeypatch.setattr(helper_client_mod, "is_available", lambda: True)
+    monkeypatch.setattr(helper_client_mod, "get_client", lambda: helper)
+    monkeypatch.setattr(inline_engine, "get_self_client", lambda: self_client)
+    monkeypatch.setattr(inline_engine, "get_helper_username", lambda: "")
+    await _install_video(store)
+
+    built = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [("Save", "panel:save")])]
+    )
+
+    message = built[0].send_message
+    assert isinstance(message, types.InputBotInlineMessageText)
+    assert "LifeOS" in message.message
+    assert "Choose a category:" in message.message
+    assert "https://" not in message.message
+    assert message.no_webpage is True
+    assert message.reply_markup is not None
+    assert appearance_service.contains_media_result(built) is False
+
+
+@pytest.mark.asyncio
+async def test_a_new_selection_never_serves_stale_video_or_old_document(
+    store, clients,
+):
+    helper, _self = clients
+    first = await _install_video(store, mp4_bytes())
+    await appearance_service.ensure_video_document(first)
+    assert helper.uploaded and appearance_service.cached_video_document(first).id == 9001
+
+    second = await _install_video(store, webm_bytes())
+    assert second != first
+    assert appearance_service.cached_video_document(first) is None
+    built = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [])]
+    )
+    assert built[0].type == "video"
+    # A different container version was uploaded from its own bytes.
+    assert helper.uploaded[-1][0].endswith(".webm")
+    assert len(helper.uploaded) == 2
+
+    # Disabling preview removes media entirely and never leaves a stale video.
+    assert settings_service.set_appearance_preview_enabled(False) is True
+    disabled = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [])]
+    )
+    assert isinstance(disabled[0].send_message, types.InputBotInlineMessageText)
+
+
+@pytest.mark.asyncio
+async def test_video_transition_replaces_panel_and_failed_replace_keeps_it(
+    store, monkeypatch,
+):
+    await _install_video(store)
+    assert await appearance_service.delivery_ready() is True
+    appearance_service.note_delivered(CHAT, MSG, ("text", ""))
+
+    calls: list = []
+
+    class _Lifecycle:
+        def __init__(self, ok: bool):
+            self.ok = ok
+            self.sessions = type(
+                "S", (), {"current_nav": lambda _self, c, m: ("menu", "")}
+            )()
+
+        async def replace_panel(self, *args):
+            calls.append(args)
+            return self.ok
+
+    monkeypatch.setattr(panels, "get_lifecycle", lambda: _Lifecycle(True))
+    assert await panels._replace_for_delivery(
+        "menu", "LifeOS", "Choose a category:", CHAT, MSG, home_view=True
+    ) is True
+    assert calls == [(CHAT, MSG, "menu", "")]
+
+    # The old panel is retained when replacement fails: no delete, no crash.
+    calls.clear()
+    appearance_service.note_delivered(CHAT, MSG, ("text", ""))
+    monkeypatch.setattr(panels, "get_lifecycle", lambda: _Lifecycle(False))
+    assert await panels._replace_for_delivery(
+        "menu", "LifeOS", "Choose a category:", CHAT, MSG, home_view=True
+    ) is False
+    assert calls == [(CHAT, MSG, "menu", "")]
+    assert appearance_service.delivered_state(CHAT, MSG) == ("text", "")
+
+
+@pytest.mark.asyncio
+async def test_video_panel_replacement_records_new_state_and_drops_old_session(
+    monkeypatch,
+):
+    manager = lifecycle_mod.PanelLifecycleManager()
+
+    class _Client:
+        def __init__(self):
+            self.deleted = []
+
+        async def delete_messages(self, chat_id, ids):
+            self.deleted.append((chat_id, list(ids)))
+
+    client = _Client()
+    manager.configure(client, OWNER)
+    manager.sessions.create(CHAT, MSG, panel_type="menu", extra="")
+
+    async def _trigger(self_client, chat_id, query):
+        return True, CHAT, NEW_MSG, ""
+
+    monkeypatch.setattr(inline_engine, "trigger", _trigger)
+    appearance_service.note_built("menu", ("video", "v" * 32))
+    replaced = await manager.replace_panel(CHAT, MSG, "menu", "")
+
+    assert replaced is True
+    assert manager.sessions.get(CHAT, MSG) is None
+    assert manager.sessions.get(CHAT, NEW_MSG) is not None
+    assert appearance_service.delivered_state(CHAT, NEW_MSG) == ("video", "v" * 32)
+    assert client.deleted == [(CHAT, [MSG])]
+
+
+def test_media_rejection_classification_covers_video_and_document_errors():
+    assert inline_engine.is_media_result_rejection(
+        type("DocumentInvalidError", (Exception,), {})("document invalid")
+    )
+    from telethon.errors import RPCError
+
+    class _FakeRpc(RPCError):
+        def __init__(self, message):
+            Exception.__init__(self, message)
+
+    assert inline_engine.is_media_result_rejection(
+        _FakeRpc("VIDEO_CONTENT_INVALID")
+    )
+    assert not inline_engine.is_media_result_rejection(
+        type("FloodWaitError", (Exception,), {})("A wait of 5 seconds is required")
+    )
+
+
+@pytest.mark.asyncio
+async def test_video_select_action_edits_same_panel_without_replacing_message(
+    store, clients, monkeypatch,
+):
+    await _install_video(store)
+    token = appearance_service.preview_version()
+    manager = lifecycle_mod.PanelLifecycleManager()
+    client = SimpleNamespace(deleted=[])
+
+    async def _delete_messages(chat_id, ids):
+        client.deleted.append((chat_id, list(ids)))
+
+    client.delete_messages = _delete_messages
+    manager.configure(client, OWNER)
+
+    edits: list = []
+
+    class _Event:
+        chat_id = CHAT
+        message_id = MSG
+        sender_id = OWNER
+
+        async def answer(self, *args, **kwargs):
+            return True
+
+        async def edit(self, text, **kwargs):
+            edits.append((text, kwargs))
+            return True
+
+    manager.sessions.create(CHAT, MSG, panel_type="appearance", extra="")
+    manager.sessions.push_nav(CHAT, MSG, "appearance_preview", "")
+    monkeypatch.setattr(panels, "get_lifecycle", lambda: manager)
+    appearance.register(SimpleNamespace(on=lambda *a, **k: None), OWNER)
+
+    await panels.dispatch_click(
+        _Event(), f"action:appearance_select:{token}", CHAT, MSG, OWNER
+    )
+
+    assert edits
+    assert "video preview" in edits[-1][0]
+    assert client.deleted == []
+    assert manager.sessions.get(CHAT, MSG) is not None
+    assert manager.sessions.get(CHAT, NEW_MSG) is None

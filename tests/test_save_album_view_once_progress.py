@@ -1470,33 +1470,45 @@ def _policy_at(monkeypatch, effective: int) -> None:
 
 
 @pytest.mark.asyncio
-async def test_album_is_refused_at_sixty_percent_before_any_transfer(monkeypatch):
+async def test_album_deep_save_is_exempt_at_sixty_percent_while_bulk_is_denied(
+    monkeypatch,
+):
+    from backend.services import outbound_bandwidth_service as bw
+
     _policy_at(monkeypatch, 2_400_000_000)
+    # An unrelated bulk upload is still denied by the staged policy.
+    with pytest.raises(bw.OutboundBandwidthPolicyError):
+        await bw.ensure_action_allowed(bw.ACTION_BULK_MEDIA, 1)
+    # Deep Save to the owner's Saved Messages is narrowly exempt.
     first, second, third = _album_members()
     client = FakeClient([first, second, third])
 
     result = await save_service.execute_save(client, OWNER, second, "UTC")
 
-    assert getattr(result, "saved", False) is False
-    assert client.download_calls == []
-    assert client.upload_calls == []
-    assert client.send_calls == []
+    assert getattr(result, "saved", False) is True
+    assert len(client.download_calls) == 3
+    assert len(client.upload_calls) == 3
+    assert len(client.send_calls) == 1
 
 
 @pytest.mark.asyncio
-async def test_single_media_is_refused_at_ninety_percent_before_any_transfer(
+async def test_single_deep_save_is_exempt_at_ninety_percent_while_media_is_denied(
     monkeypatch,
 ):
+    from backend.services import outbound_bandwidth_service as bw
+
     _policy_at(monkeypatch, 3_600_000_000)
+    with pytest.raises(bw.OutboundBandwidthPolicyError):
+        await bw.ensure_action_allowed(bw.ACTION_SINGLE_MEDIA, 1)
     message = photo_message(11, size=1000, grouped_id=None)
     client = FakeClient([message])
 
     result = await save_service.execute_save(client, OWNER, message, "UTC")
 
-    assert getattr(result, "saved", False) is False
-    assert client.download_calls == []
-    assert client.upload_calls == []
-    assert client.send_calls == []
+    assert getattr(result, "saved", False) is True
+    assert len(client.download_calls) == 1
+    # Single-file send_file uploads internally; it is the one transfer RPC.
+    assert len(client.send_calls) == 1
 
 
 @pytest.mark.asyncio

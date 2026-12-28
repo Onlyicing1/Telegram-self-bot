@@ -5584,6 +5584,14 @@ is shown ABOVE that live content rather than replacing it.
   but still stored. No other object is touched.
 - **Clear selection (`clear_selection`)** writes `''` and deletes nothing; every
   stored image remains in the gallery.
+- **Video support (no schema change):** the same key column selects either an
+  image or a video object under `IMAGES_PREFIX`; the shared bounded gallery
+  holds at most 10 images/videos. Videos are stored untouched (no transcode,
+  resize or quality change), bounded only by Telegram's upload ceiling
+  (`MAX_VIDEO_BYTES = 2 GiB`). Delivery is either a direct server-cache upload
+  or a Telegram file-ID/document-reference result saved to the owner's Saved
+  Messages (`APPEARANCE_VIDEO_DELIVERY`); a media failure replaces the panel
+  with a working text panel.
 - **Reset (`reset_header` / `reset_page_text`)** writes `''` or drops the page
   entry; it does not touch the preview image or the gallery.
 
