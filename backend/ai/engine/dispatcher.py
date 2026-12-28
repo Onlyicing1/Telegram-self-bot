@@ -72,6 +72,16 @@ logger = logging.getLogger(__name__)
 
 MAX_TOOL_ROUNDS = 3
 
+#: History-processing tools already perform their own LLM work. Repeating an
+#: identical call after success, or chaining more than this many executions in
+#: one request, only reprocesses the same history and burns provider time.
+MAX_HISTORY_AI_TOOL_CALLS = 2
+_HISTORY_AI_TOOLS = frozenset({"summarize_history", "translate_history"})
+
+
+class _SkipSalvage(Exception):
+    """Internal sentinel: nothing left to salvage at the round limit."""
+
 #: Safe, bounded rejection messages. They name the supported catalog, never the
 #: rejected value or any internal detail.
 LANGUAGE_INVALID_REQUEST = (
@@ -904,6 +914,9 @@ class Dispatcher:
         # Verbatim read result held back for one continuation round so a
         # read-then-act request can finish (see the deferral inside the loop).
         verbatim_read_pending: str | None = None
+        completed_history_text: str | None = None
+        completed_history_keys: set[tuple[str, str]] = set()
+        history_calls_executed = 0
         round_execution_failed = False
         # A tool result that EXECUTED but could not be written to conversation
         # history is its own condition -- never reported as "not executed".
@@ -964,9 +977,50 @@ class Dispatcher:
                     ),
                     level=logging.DEBUG,
                 )
+                # Repeated history-processing calls are refused BEFORE the
+                # executor: a completed summary/translation is delivered
+                # directly instead of reprocessing the same history.
+                filtered_calls: list[dict[str, Any]] = []
+                suppressed_history: list[str] = []
+                for tc in response.tool_calls:
+                    tool_name = str(tc.get("name", "") or "")
+                    if tool_name in _HISTORY_AI_TOOLS:
+                        key = self._history_call_key(tc)
+                        if key in completed_history_keys:
+                            suppressed_history.append("duplicate_completed")
+                            continue
+                        if history_calls_executed >= MAX_HISTORY_AI_TOOL_CALLS:
+                            suppressed_history.append("history_call_cap")
+                            continue
+                    filtered_calls.append(tc)
+                if suppressed_history:
+                    metadata.setdefault("history_tool_calls_suppressed", 0)
+                    metadata["history_tool_calls_suppressed"] += len(suppressed_history)
+                    warnings.append(
+                        "history_tool_call_suppressed: "
+                        + ",".join(sorted(set(suppressed_history)))
+                    )
+                    logger.info(
+                        "AI_HISTORY_TOOL_SUPPRESSED id=%s round=%d reasons=%s",
+                        rid or "-", round_no, sorted(set(suppressed_history)),
+                    )
+                    if not filtered_calls:
+                        if completed_history_text:
+                            response = replace(
+                                response, tool_calls=[], text=completed_history_text,
+                                success=True,
+                            )
+                        else:
+                            response = replace(response, tool_calls=[])
+                        break
+                    response = replace(response, tool_calls=filtered_calls)
                 _stage("TOOL_EXECUTION")
                 per_request_ctx = self._build_tool_context(
                     request, provider=provider_label, model=model_label,
+                )
+                history_calls_executed += sum(
+                    1 for tc in response.tool_calls
+                    if str(tc.get("name", "") or "") in _HISTORY_AI_TOOLS
                 )
                 exec_results = await self._tool_executor.execute_calls(
                     response.tool_calls,
@@ -1009,6 +1063,14 @@ class Dispatcher:
                     if er.tool_name == "web_search" and isinstance(er.data, dict):
                         result_dict["query"] = er.data.get("query", "")
                     all_tool_results.append(result_dict)
+                    if er.tool_name in _HISTORY_AI_TOOLS and not er.needs_confirmation:
+                        if er.success:
+                            if index < len(response.tool_calls):
+                                completed_history_keys.add(
+                                    self._history_call_key(response.tool_calls[index])
+                                )
+                            completed_history_text = er.message or completed_history_text
+
                     if er.needs_confirmation:
                         # Not an execution: the confirmation gate below turns
                         # it into a pending owner approval instead of a
@@ -1203,9 +1265,14 @@ class Dispatcher:
                     # The continuation did not continue the request: the read
                     # tool result IS the answer and reaches the owner exactly
                     # as the tool produced it (anti-paraphrase guarantee).
+                    # A failed continuation must not discard a completed read:
+                    # the tool result is a real success, so delivery succeeds.
                     response = replace(
-                        cont_response, tool_calls=[], text=verbatim_read_pending
+                        cont_response, tool_calls=[], text=verbatim_read_pending,
+                        success=True,
                     )
+                    if not cont_response.success:
+                        metadata["verbatim_read_recovered_from_continuation_failure"] = True
                     logger.debug(
                         "AI_EXEC_TRACE id=%s stage=verbatim_tool_result_delivered",
                         rid or "-",
@@ -1255,8 +1322,49 @@ class Dispatcher:
                     f"after {tool_rounds_executed} round(s) (MAX_TOOL_ROUNDS={MAX_TOOL_ROUNDS})"
                 )
             else:
+                # A pending duplicate/history call at the round limit is never
+                # executed again; deliver the completed history result instead.
+                salvage_allowed: list[dict[str, Any]] = []
+                salvage_suppressed: list[str] = []
+                for tc in salvage_calls:
+                    tool_name = str(tc.get("name", "") or "")
+                    if tool_name in _HISTORY_AI_TOOLS:
+                        key = self._history_call_key(tc)
+                        if key in completed_history_keys:
+                            salvage_suppressed.append("duplicate_completed")
+                            continue
+                        if history_calls_executed >= MAX_HISTORY_AI_TOOL_CALLS:
+                            salvage_suppressed.append("history_call_cap")
+                            continue
+                        history_calls_executed += 1
+                    salvage_allowed.append(tc)
+                if salvage_suppressed:
+                    metadata.setdefault("history_tool_calls_suppressed", 0)
+                    metadata["history_tool_calls_suppressed"] += len(salvage_suppressed)
+                    warnings.append(
+                        "history_tool_call_suppressed_at_limit: "
+                        + ",".join(sorted(set(salvage_suppressed)))
+                    )
+                if not salvage_allowed:
+                    warnings.append(
+                        "tool_round_limit_reached: pending history call(s) "
+                        f"suppressed (MAX_TOOL_ROUNDS={MAX_TOOL_ROUNDS})"
+                    )
+                    if completed_history_text:
+                        response = replace(
+                            response, tool_calls=[], text=completed_history_text,
+                            success=True,
+                        )
+                    else:
+                        response = replace(response, tool_calls=[])
+                    salvage_allowed = []
+                    salvage_calls = []
+                else:
+                    salvage_calls = salvage_allowed
                 salvage_executed = False
                 try:
+                    if not salvage_calls:
+                        raise _SkipSalvage()
                     _stage("TOOL_EXECUTION")
                     logger.info(
                         "AI_TOOL_PENDING_EXEC_START id=%s tools=%s rounds_executed=%d limit=%d",
@@ -1340,6 +1448,8 @@ class Dispatcher:
                         "AI_TOOL_PENDING_EXEC_END id=%s executed=%d rounds_executed=%d limit=%d",
                         rid or "-", len(salvage_results), tool_rounds_executed, MAX_TOOL_ROUNDS,
                     )
+                except _SkipSalvage:
+                    pass
                 except Exception as exc:  # noqa: BLE001
                     warnings.append(f"pending_tool_execution_at_limit: {exc}")
                     if salvage_executed:
@@ -1384,17 +1494,27 @@ class Dispatcher:
         if verbatim_read_pending is not None and not response.text:
             # Every continuation attempt failed or returned no text: the
             # authoritative read result still reaches the owner verbatim.
-            response = replace(response, text=verbatim_read_pending)
+            response = replace(response, text=verbatim_read_pending, success=True)
             verbatim_read_pending = None
 
         # ── Real-result response: never fabricate success ──
         # If tools executed but no final text was produced (the structured
         # path, or a continuation round that returned empty), build the
-        # response from the ACTUAL tool results.
+        # response from the ACTUAL tool results. A completed history result is
+        # preferred over a later failed provider round.
         if all_tool_results and not response.text:
-            summary = self._summarize_tool_results(all_tool_results)
+            history_only = completed_history_text and all(
+                r.get("tool_name") in _HISTORY_AI_TOOLS for r in all_tool_results
+            )
+            summary = (
+                completed_history_text if history_only
+                else self._summarize_tool_results(all_tool_results)
+            )
             if summary:
-                response = replace(response, text=summary)
+                response = replace(
+                    response, text=summary,
+                    success=True if history_only else response.success,
+                )
 
         # ── Stage 5: Conversation Update ──
         try:
@@ -2146,6 +2266,20 @@ class Dispatcher:
             [tc.get("name") for tc in result.tool_calls],
         )
         return replace(response, tool_calls=list(result.tool_calls), text="", metadata=meta)
+
+    @staticmethod
+    def _history_call_key(call: dict[str, Any]) -> tuple[str, str]:
+        """Canonical identity of one history-tool call for deduplication."""
+        name = str(call.get("name", "") or "")
+        arguments = call.get("arguments") or {}
+        try:
+            canonical = json.dumps(
+                arguments, sort_keys=True, separators=(",", ":"),
+                ensure_ascii=False, default=str,
+            )
+        except Exception:  # noqa: BLE001
+            canonical = repr(arguments)
+        return (name, canonical)
 
     @staticmethod
     def _has_redundant_search_call(

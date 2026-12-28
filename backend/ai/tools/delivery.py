@@ -9,6 +9,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from telethon.tl import types as tg_types
 
@@ -270,6 +271,34 @@ def render_answer_chunks(
         apply_presentation_provenance(message, user_message, show_question)
         for message in _format_chunks(user_message, rendered_text, show_question)
     ]
+
+
+def render_answer_message(
+    user_message: str, response_text: str, show_question: bool = False,
+    *, replace: bool = False,
+) -> str:
+    """Render one answer as a single presentation message (no chunking).
+
+    Uses the exact normalization, RTL-aware question/answer connector layout
+    and durable provenance of the normal answer renderer. With ``replace=True``
+    it uses Replace mode's exact quoted-question connector layout (the same
+    layout as ``render_replace_answer_chunks``) without splitting into chunks.
+    The caller owns the Telegram size budget, so this function never splits or
+    truncates.
+    """
+    processed = process_output(response_text)
+    if replace:
+        question = _replace_question_block(user_message)
+        answer = _replace_answer_block(processed.text)
+        if question:
+            full = f"{question}\n{_replace_connector(user_message)}\n{answer}"
+        else:
+            full = answer
+        return apply_ai_provenance_marker(full)
+    presentation = format_presentation(
+        user_message, processed.text, show_question,
+    )
+    return apply_presentation_provenance(presentation, user_message, show_question)
 
 @dataclass(frozen=True)
 class DeliveryResult:
@@ -893,6 +922,8 @@ async def deliver_single_message(
       * the attachment itself cannot be sent \u2192 the existing paginated delivery
         is used as a last resort so extracted content is never silently lost.
     """
+    if isinstance(response_text, str) and not preserve_request:
+        response_text = strip_source_sections(response_text)
     if not isinstance(response_text, str) or not response_text.strip():
         failure_text = format_failure(
             user_message, "Error\nAI returned no response.", show_question
@@ -1007,6 +1038,282 @@ async def deliver_single_message(
     )
 
 
+_SOURCE_LIST_LIMIT = 16
+_SOURCE_LABEL_UNITS = 48
+_SOURCE_SEPARATOR = "─" * 9
+_SOURCE_HEADING = "Sources"
+_SOURCE_LIST_MARKER_RE = re.compile(
+    r"^(?:[-*•●▪◦–—]|\d+[.)]|[۰-۹٠-٩]+[.)])\s*"
+)
+_SOURCE_LINK_RE = re.compile(
+    r"https?://|www\.|\]\(|\[[^\]\n]*\]\(", re.IGNORECASE,
+)
+_SOURCE_URLISH_RE = re.compile(
+    r"https?://|www\.|\]\(|\[[^\]\n]*\]\(|\b[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\b"
+)
+_SOURCE_MORE_RE = re.compile(
+    r"^\s*(?:\+?\d+\s+)?more in Sources\s*$", re.IGNORECASE,
+)
+_SOURCE_LABEL_RE = re.compile(
+    r"^(?:"
+    r"منابع\s+برای\s+جزئیات\s+بیشتر|"
+    r"منبع\s+برای\s+جزئیات\s+بیشتر|"
+    r"منابع[\u200c ]?ها|"
+    r"منبع[\u200c ]?ها|"
+    r"منابع|"
+    r"منبع|"
+    r"references?|"
+    r"sources?"
+    r")(?=$|[\s:：*_~`.!。])",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_inline_source_paragraph(content: str) -> bool:
+    stripped = str(content or "").strip()
+    if not stripped:
+        return False
+    return bool(_SOURCE_LINK_RE.search(stripped))
+
+
+def _source_paragraph_kind(line: str) -> str | None:
+    """Classify a source heading or inline source paragraph line.
+
+    Returns ``"heading"`` for a standalone source label, ``"inline"`` for a
+    label followed by source links on the same line, or ``None``.
+    """
+    raw = str(line or "").strip()
+    if not raw:
+        return None
+    raw = re.sub(r"^(?:>\s*)+", "", raw)
+    raw = re.sub(r"^#{1,6}\s*", "", raw)
+    raw = re.sub(r"^[-*+•●▪◦–—]\s+", "", raw)
+    raw = raw.lstrip("*_~` \t")
+    match = _SOURCE_LABEL_RE.match(raw)
+    if not match:
+        return None
+    rest = raw[match.end():].lstrip()
+    rest = rest.lstrip("*_~`").lstrip()
+    if rest.startswith((":", "：")):
+        rest = rest[1:].lstrip("*_~` \t")
+        if not rest.strip("*_~` \t.!。"):
+            return "heading"
+        if _looks_like_inline_source_paragraph(rest):
+            return "inline"
+        return None
+    if not rest.strip("*_~` \t.!。"):
+        return "heading"
+    return None
+
+
+def _looks_like_source_section_line(line: str) -> bool:
+    stripped = str(line or "").strip()
+    if not stripped:
+        return True
+    if _SOURCE_LIST_MARKER_RE.match(stripped):
+        return True
+    if _SOURCE_URLISH_RE.search(stripped):
+        return True
+    if _SOURCE_MORE_RE.match(stripped):
+        return True
+    # A plain, short title line under a source heading is still a source entry.
+    return len(stripped) <= 200 and not re.search(r"[.!?؟。]$", stripped)
+
+
+def strip_source_sections(text: str) -> str:
+    """Remove trailing model-generated duplicate source blocks from an answer.
+
+    Handles standalone source headings (Sources, منبع, منابع, منابع برای
+    جزئیات بیشتر) and inline source paragraphs such as ``منبع: [title](url)``
+    with valid or malformed Markdown links. Only a trailing region is removed;
+    inline answer URLs, citations and prose elsewhere are preserved.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return text
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    changed = False
+    while True:
+        last = -1
+        for index in range(len(lines) - 1, -1, -1):
+            if lines[index].strip():
+                last = index
+                break
+        if last < 0:
+            break
+        if _SOURCE_MORE_RE.match(lines[last]):
+            lines = lines[:last]
+            while lines and not lines[-1].strip():
+                lines.pop()
+            changed = True
+            continue
+        cut: int | None = None
+        for index in range(last, -1, -1):
+            kind = _source_paragraph_kind(lines[index])
+            if kind is None:
+                continue
+            tail = [
+                line for line in lines[index + 1:last + 1]
+                if line.strip()
+            ]
+            if all(_looks_like_source_section_line(line) for line in tail):
+                cut = index
+                break
+        if cut is None:
+            break
+        lines = lines[:cut]
+        while lines and not lines[-1].strip():
+            lines.pop()
+        changed = True
+    if not changed:
+        return text
+    return "\n".join(lines).rstrip()
+
+
+def _trim_source_label(text: str, max_units: int) -> str:
+    value = str(text or "")
+    if _utf16_units(value) <= max_units:
+        return value
+    out: list[str] = []
+    used = 0
+    for char in value:
+        width = _utf16_units(char)
+        if used + width > max_units:
+            break
+        out.append(char)
+        used += width
+    return "".join(out).rstrip()
+
+
+def _compact_source_links(sources: Any) -> list[dict[str, str]]:
+    """Normalize source records into short clickable labels and URLs."""
+    if not isinstance(sources, (list, tuple)):
+        return []
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        url = str(source.get("url") or "").strip()
+        if not url or url in seen:
+            continue
+        try:
+            parsed = urlsplit(url)
+            if (
+                parsed.scheme.lower() not in ("http", "https")
+                or not parsed.hostname
+                or parsed.username
+                or parsed.password
+            ):
+                continue
+        except Exception:
+            continue
+        title = " ".join(str(source.get("title") or "").split())
+        is_bare_url = "://" in title or title.lower().startswith("www.")
+        if not title or is_bare_url:
+            label = parsed.hostname or "source"
+            if label.lower().startswith("www."):
+                label = label[4:]
+        else:
+            label = title
+        label = "".join(
+            char for char in label if char >= " " and char != "\x7f"
+        ).strip() or (parsed.hostname or "source")
+        if _utf16_units(label) > _SOURCE_LABEL_UNITS:
+            label = _trim_source_label(label, _SOURCE_LABEL_UNITS - 1) + "…"
+        seen.add(url)
+        items.append({"label": label, "url": url})
+        if len(items) >= _SOURCE_LIST_LIMIT:
+            break
+    return items
+
+
+def _source_raw_lines(items: list[dict[str, str]]) -> list[str]:
+    return [_SOURCE_SEPARATOR, _SOURCE_HEADING] + [
+        f"{sym.BULLET} {item['label']}" for item in items
+    ]
+
+
+def _render_source_suffix(
+    items: list[dict[str, str]], *, show_question: bool, rtl: bool,
+) -> str:
+    raw_lines = _source_raw_lines(items)
+    if show_question:
+        # The source block continues the answer block: one continuation line
+        # for the blank separator and one per source line, so RTL isolation
+        # and indentation match the rest of the rendered answer.
+        body = [
+            f"{_ANSWER_INDENT}{_bidi_isolate(line, rtl)}"
+            for line in [""] + raw_lines
+        ]
+        return "\n" + "\n".join(body)
+    return "\n\n" + "\n".join(raw_lines)
+
+
+def _append_source_block(
+    messages: list[str],
+    *,
+    user_message: str,
+    show_question: bool,
+    response_text: str,
+    items: list[dict[str, str]],
+) -> list[str]:
+    if not messages:
+        return messages
+    suffix = _render_source_suffix(
+        items, show_question=show_question, rtl=_is_rtl_text(response_text),
+    )
+    last = messages[-1]
+    footer = ""
+    base_last = last
+    if len(messages) > 1:
+        footer = f"\n\n_({len(messages)}/{len(messages)})_"
+        if last.endswith(footer):
+            base_last = last[:-len(footer)]
+    candidate = base_last + suffix + footer
+    if _utf16_units(
+        apply_presentation_provenance(candidate, user_message, show_question)
+    ) <= SAFE_LIMIT:
+        return messages[:-1] + [candidate]
+    # A near-limit answer keeps its existing chunks and receives the compact
+    # source block as one additional message instead of truncating either.
+    source_raw = "\n".join(_source_raw_lines(items))
+    source_message = apply_presentation_provenance(
+        format_presentation(user_message, source_raw, show_question),
+        user_message,
+        show_question,
+    )
+    if _utf16_units(source_message) > SAFE_LIMIT:
+        source_message = apply_presentation_provenance(
+            source_raw, user_message, show_question,
+        )
+    return messages[:-1] + [last, source_message]
+
+
+def _source_link_entities(
+    final_text: str, items: list[dict[str, str]],
+) -> tuple[Any, ...]:
+    """Build Telegram TextUrl entities for the compact source labels."""
+    entities: list[Any] = []
+    cursor = len(final_text)
+    prefix = f"{sym.BULLET} "
+    for item in reversed(items):
+        target = prefix + item["label"]
+        index = final_text.rfind(target, 0, cursor)
+        if index < 0:
+            continue
+        start = index + len(prefix)
+        entity = tg_types.MessageEntityTextUrl(
+            _utf16_offset(final_text, start),
+            _utf16_units(item["label"]),
+            item["url"],
+        )
+        if _entity_valid(entity, final_text):
+            entities.append(entity)
+        cursor = index
+    entities.reverse()
+    return tuple(entities)
+
+
 async def deliver_response(
     event: Any,
     user_message: str,
@@ -1014,7 +1321,10 @@ async def deliver_response(
     show_question: bool = False,
     *,
     preserve_request: bool = False,
+    sources: Any = (),
 ) -> DeliveryResult:
+    if isinstance(response_text, str) and not preserve_request:
+        response_text = strip_source_sections(response_text)
     if not isinstance(response_text, str) or not response_text.strip():
         # A whitespace-only response is NO response (live evidence: response
         # == " " passed the truthiness check, then normalization raised
@@ -1048,14 +1358,39 @@ async def deliver_response(
             "AI_OUTPUT_NORMALIZATION_FALLBACK error_type=%s nonempty_after_strip=%s",
             type(exc).__name__, bool(response_text and response_text.strip()),
         )
+    source_items = [] if preserve_request else _compact_source_links(sources)
+    raw_messages = _format_chunks(user_message, response_text, show_question)
+    if source_items:
+        raw_messages = _append_source_block(
+            raw_messages,
+            user_message=user_message,
+            show_question=show_question,
+            response_text=response_text,
+            items=source_items,
+        )
     # Provenance is added HERE — after normalization, pagination, and UTF-16
     # splitting — so the marker can never be split across two messages and no
     # status/thinking/failure text can ever carry it. Every delivered chunk of
     # a successful answer is marked exactly once.
     messages = [
         apply_presentation_provenance(message, user_message, show_question)
-        for message in _format_chunks(user_message, response_text, show_question)
+        for message in raw_messages
     ]
+    entities_by_index: dict[int, tuple[Any, ...]] = {}
+    if source_items and messages:
+        entities = _source_link_entities(messages[-1], source_items)
+        if entities:
+            entities_by_index[len(messages) - 1] = entities
+
+    def _transfer_kwargs(index: int) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {}
+        entities = entities_by_index.get(index)
+        if entities:
+            kwargs["formatting_entities"] = list(entities)
+        if source_items:
+            kwargs["link_preview"] = False
+        return kwargs
+
     if preserve_request:
         # Hybrid / Companion: the owner's request message stays untouched and
         # the normal answer is delivered as new reply message(s).
@@ -1063,7 +1398,7 @@ async def deliver_response(
         message_ids: list[int] = []
         for index, message in enumerate(messages):
             try:
-                sent = await event.reply(message)
+                sent = await event.reply(message, **_transfer_kwargs(index))
             except Exception as exc:
                 return DeliveryResult(
                     False, delivered, len(messages),
@@ -1078,18 +1413,18 @@ async def deliver_response(
         )
     delivered = 0
     try:
-        await event.edit(messages[0])
+        await event.edit(messages[0], **_transfer_kwargs(0))
         delivered += 1
     except Exception as exc:
         logger.warning("delivery: first chunk edit failed: %s", exc)
         try:
-            await event.reply(messages[0])
+            await event.reply(messages[0], **_transfer_kwargs(0))
             delivered += 1
         except Exception as exc2:
             return DeliveryResult(False, delivered, len(messages), f"edit failed: {exc}; reply failed: {exc2}")
     for index, message in enumerate(messages[1:], 1):
         try:
-            await event.reply(message)
+            await event.reply(message, **_transfer_kwargs(index))
             delivered += 1
         except Exception as exc:
             return DeliveryResult(False, delivered, len(messages), f"chunk {index + 1}/{len(messages)} reply failed: {exc}")

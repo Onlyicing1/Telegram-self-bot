@@ -197,7 +197,11 @@ class _ScriptedProvider(BaseProvider):
 def _manager(provider: _ScriptedProvider) -> ProviderManager:
     registry = ProviderRegistry()
     registry.register(provider)
-    return ProviderManager(registry)
+    manager = ProviderManager(registry)
+    # Model Testing AVAILABLE evidence is the authoritative eligibility source
+    # for large-context work; these tests provide one proven tested model.
+    manager.set_model_candidates(provider.name, [provider.config.default_model])
+    return manager
 
 
 def _context(manager: ProviderManager, client: Any, *, use_facade: bool = True) -> ToolContext:

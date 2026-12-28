@@ -63,13 +63,10 @@ def _clean_model(value: Any) -> str:
     return model[:MAX_MODEL_CHARS]
 
 
-def build_document(feed: dict[str, list[str]]) -> dict[str, Any]:
-    """The bounded durable shape of one COMPLETE candidate feed.
-
-    Providers with an empty list are kept on purpose: restoring the document
-    clears those providers instead of leaving an older, longer list in memory.
-    """
-    providers: dict[str, list[str]] = {}
+def _clean_feed(feed: Any, *, keep_empty: bool) -> dict[str, list[str]]:
+    cleaned_feed: dict[str, list[str]] = {}
+    if not isinstance(feed, dict):
+        return cleaned_feed
     for index, (name, models) in enumerate(feed.items()):
         if index >= MAX_PROVIDERS:
             break
@@ -81,60 +78,77 @@ def build_document(feed: dict[str, list[str]]) -> dict[str, Any]:
             model = _clean_model(raw)
             if model and model not in cleaned:
                 cleaned.append(model)
-        providers[provider] = cleaned
-    return {
+        if cleaned or keep_empty:
+            cleaned_feed[provider] = cleaned
+    return cleaned_feed
+
+
+def build_document(
+    feed: dict[str, list[str]],
+    *,
+    tested_available: dict[str, list[str]] | None = None,
+) -> dict[str, Any]:
+    """The bounded durable shape of one COMPLETE candidate feed.
+
+    Providers with an empty list are kept on purpose: restoring the document
+    clears those providers instead of leaving an older, longer list in memory.
+    """
+    document: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "published_at": _now().isoformat(),
-        "providers": providers,
+        "providers": _clean_feed(feed, keep_empty=True),
     }
+    if tested_available is not None:
+        document["tested_available"] = _clean_feed(tested_available, keep_empty=False)
+    return document
 
 
-def _parse_document(raw: str) -> tuple[dict[str, list[str]], str]:
+def _parse_document_full(
+    raw: str,
+) -> tuple[dict[str, list[str]], dict[str, list[str]], str]:
     try:
         document = json.loads(raw)
     except (TypeError, ValueError):
-        return {}, "malformed"
+        return {}, {}, "malformed"
     if not isinstance(document, dict):
-        return {}, "malformed"
+        return {}, {}, "malformed"
     if document.get("schema_version") != SCHEMA_VERSION:
-        return {}, "unsupported_version"
+        return {}, {}, "unsupported_version"
     published = document.get("published_at")
     if not isinstance(published, str) or not published.strip():
-        return {}, "malformed"
+        return {}, {}, "malformed"
     try:
         stamp = datetime.fromisoformat(published)
     except (TypeError, ValueError):
-        return {}, "malformed"
+        return {}, {}, "malformed"
     if stamp.tzinfo is None:
         stamp = stamp.replace(tzinfo=timezone.utc)
     age = (_now() - stamp).total_seconds()
     if age < -_FUTURE_SKEW_S:
-        return {}, "malformed"
+        return {}, {}, "malformed"
     if age > MAX_AGE_S:
-        return {}, "stale"
+        return {}, {}, "stale"
 
     providers = document.get("providers")
     if not isinstance(providers, dict):
-        return {}, "malformed"
-    pool: dict[str, list[str]] = {}
-    for index, (name, models) in enumerate(providers.items()):
-        if index >= MAX_PROVIDERS:
-            break
-        provider = str(name or "").strip()
-        if not provider or provider == "dummy" or not isinstance(models, list):
-            continue
-        cleaned: list[str] = []
-        for raw_model in models[:MAX_MODELS_PER_PROVIDER]:
-            model = _clean_model(raw_model)
-            if model and model not in cleaned:
-                cleaned.append(model)
-        pool[provider] = cleaned
+        return {}, {}, "malformed"
+    pool = _clean_feed(providers, keep_empty=True)
     if not pool:
-        return {}, "empty"
-    return pool, ""
+        return {}, {}, "empty"
+    tested = _clean_feed(document.get("tested_available"), keep_empty=False)
+    return pool, tested, ""
 
 
-async def publish(feed: dict[str, list[str]]) -> bool:
+def _parse_document(raw: str) -> tuple[dict[str, list[str]], str]:
+    pool, _tested, reason = _parse_document_full(raw)
+    return pool, reason
+
+
+async def publish(
+    feed: dict[str, list[str]],
+    *,
+    tested_available: dict[str, list[str]] | None = None,
+) -> bool:
     """Persist one complete feed. True only when the durable write landed.
 
     A failure never changes in-memory routing (the caller already armed the
@@ -144,7 +158,7 @@ async def publish(feed: dict[str, list[str]]) -> bool:
     try:
         from backend.db import client as db_client
 
-        document = build_document(feed)
+        document = build_document(feed, tested_available=tested_available)
         payload = json.dumps(document, separators=(",", ":"), sort_keys=True)
         saved = await db_client.settings_document_write(POOL_KEY, payload)
     except Exception as exc:  # noqa: BLE001 — persistence never breaks a run
@@ -158,20 +172,26 @@ async def publish(feed: dict[str, list[str]]) -> bool:
     return bool(saved)
 
 
-async def load() -> tuple[dict[str, list[str]], str]:
-    """Read the durable pool: ``(pool, reason)`` with ``reason == ""`` on success."""
+async def load_with_tested() -> tuple[dict[str, list[str]], dict[str, list[str]], str]:
+    """Read the durable pool and Model Testing evidence."""
     try:
         from backend.db import client as db_client
 
         raw, readable = await db_client.settings_document_state(POOL_KEY)
     except Exception as exc:  # noqa: BLE001 — an unreadable store is not "empty"
         logger.warning("CANDIDATE_POOL_READ_FAILED error=%s", type(exc).__name__)
-        return {}, "unavailable"
+        return {}, {}, "unavailable"
     if not readable:
-        return {}, "unavailable"
+        return {}, {}, "unavailable"
     if not raw:
-        return {}, "missing"
-    return _parse_document(raw)
+        return {}, {}, "missing"
+    return _parse_document_full(raw)
+
+
+async def load() -> tuple[dict[str, list[str]], str]:
+    """Read the durable pool: ``(pool, reason)`` with ``reason == ""`` on success."""
+    pool, _tested, reason = await load_with_tested()
+    return pool, reason
 
 
 async def restore(manager: Any) -> dict[str, Any]:
@@ -183,7 +203,7 @@ async def restore(manager: Any) -> dict[str, Any]:
     reference. The returned status is what the supervisor logs, so an absent,
     stale or unreadable document is explicit — never a silent empty pool.
     """
-    pool, reason = await load()
+    pool, tested, reason = await load_with_tested()
     if not pool:
         logger.info("CANDIDATE_POOL_RESTORE status=%s", reason or "empty")
         return {"status": reason or "empty", "providers": 0, "models": 0}
@@ -200,6 +220,9 @@ async def restore(manager: Any) -> dict[str, Any]:
         manager.set_model_candidates(name, list(model_ids))
         applied += 1
         models += len(model_ids)
+    tested_setter = getattr(manager, "replace_tested_models", None)
+    if callable(tested_setter):
+        tested_setter({name: ids for name, ids in (tested or pool).items() if name in registered})
     status = "restored" if applied else "no_registered_provider"
     logger.info(
         "CANDIDATE_POOL_RESTORE status=%s providers=%d models=%d",

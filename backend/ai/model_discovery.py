@@ -45,6 +45,8 @@ import logging
 import os
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -61,6 +63,8 @@ _MAX_DISCOVERY_PAGES = 10
 _model_cache: dict[str, dict[str, Any]] = {}  # provider_name -> {"models": [...], "timestamp": float}
 _locks: dict[str, asyncio.Lock] = {}
 _last_source: dict[str, str] = {}  # provider_name -> "api" | "fallback"
+_last_http_status: dict[str, int] = {}  # provider_name -> last non-200 /models status
+_last_retry_after: dict[str, float] = {}  # provider_name -> provider Retry-After seconds
 
 # Structured outcome of the most recent discovery. ``source`` alone cannot
 # distinguish a live catalog from a curated one (both can be non-empty), an
@@ -304,6 +308,34 @@ def get_last_fetch_source(provider_name: str) -> str:
     return _last_source.get(provider_name, "")
 
 
+def _parse_retry_after(value: Any) -> float | None:
+    """Provider Retry-After header in seconds (delta or HTTP date)."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        seconds = (when.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+    return max(0.0, float(seconds))
+
+
+def get_last_fetch_error(provider_name: str) -> dict[str, Any]:
+    """HTTP status + Retry-After of the last failed discovery, when known."""
+    return {
+        "http_status": _last_http_status.get(provider_name),
+        "retry_after": _last_retry_after.get(provider_name),
+    }
+
+
 def get_last_fetch_status(provider_name: str) -> str:
     """Return the structured outcome of the most recent fetch.
 
@@ -327,6 +359,8 @@ def reset_fetch_source(provider_name: str) -> None:
     """
     _last_source.pop(provider_name, None)
     _last_status.pop(provider_name, None)
+    _last_http_status.pop(provider_name, None)
+    _last_retry_after.pop(provider_name, None)
 
 
 def _config_fingerprint(api_key: str, base_url: str) -> str:
@@ -371,6 +405,8 @@ async def fetch_models(
         if _cache_hit():
             return _remember_cached(provider_name)
 
+        _last_http_status.pop(provider_name, None)
+        _last_retry_after.pop(provider_name, None)
         if provider_name == "gemini":
             models, status = await _fetch_gemini_models(api_key, base_url)
         else:
@@ -442,6 +478,10 @@ async def _fetch_openai_compat_models(
         ) as client:
             resp = await client.get(url, headers=headers)
             if resp.status_code != 200:
+                _last_http_status[provider_name] = resp.status_code
+                retry_after = _parse_retry_after(resp.headers.get("retry-after"))
+                if retry_after is not None:
+                    _last_retry_after[provider_name] = retry_after
                 logger.warning("Model discovery: %s returned %d", provider_name, resp.status_code)
                 return [], _DISCOVERY_ERROR
 
@@ -534,6 +574,10 @@ async def _fetch_gemini_models(api_key: str, base_url: str) -> tuple[list[ModelI
                     params["pageToken"] = page_token
                 resp = await client.get(url, params=params, headers=headers)
                 if resp.status_code != 200:
+                    _last_http_status["gemini"] = resp.status_code
+                    retry_after = _parse_retry_after(resp.headers.get("retry-after"))
+                    if retry_after is not None:
+                        _last_retry_after["gemini"] = retry_after
                     logger.warning(
                         "Model discovery: gemini returned %d on page %d of %d",
                         resp.status_code, pages_read + 1, _MAX_DISCOVERY_PAGES,
@@ -605,10 +649,14 @@ def clear_cache(provider_name: str | None = None) -> None:
         _model_cache.clear()
         _last_source.clear()
         _last_status.clear()
+        _last_http_status.clear()
+        _last_retry_after.clear()
     else:
         _model_cache.pop(provider_name, None)
         _last_source.pop(provider_name, None)
         _last_status.pop(provider_name, None)
+        _last_http_status.pop(provider_name, None)
+        _last_retry_after.pop(provider_name, None)
 
 
 def get_api_key_for_provider(provider_name: str) -> str:

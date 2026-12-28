@@ -55,6 +55,13 @@ MAX_META_KEYS = 32
 #: A metadata string longer than this (or containing whitespace) is dropped: it
 #: could carry content instead of a machine token.
 MAX_META_VALUE_CHARS = 48
+#: Machine-shaped keys that legitimately need a longer single token (e.g. a
+#: bounded list of assigned provider/model pairs). Still no whitespace.
+LONG_TOKEN_KEYS = frozenset({
+    "model_assignment", "reassignment_reasons", "provider_limits",
+    "retry_reasons",
+})
+LONG_TOKEN_CHARS = 256
 
 #: Outcomes an instrumentation caller may report.
 OUTCOME_OK = "ok"
@@ -94,6 +101,44 @@ ALLOWED_META_KEYS = frozenset({
     "db_failures",
     "skipped_stages",
     "dropped_stages",
+    "activation_reason",
+    "estimated_input_tokens",
+    "chunk_count",
+    "concurrency",
+    "chunk_budget",
+    "failures",
+    "synthesis_ms",
+    "total_latency_ms",
+    "delivery_outcome",
+    "delivery_confirmed",
+    "provider_success",
+    "model_assignment",
+    "model_count",
+    "chunk_index",
+    "hierarchical",
+    "levels",
+    "chunks_completed",
+    "chunks_failed",
+    "chunks_retried",
+    "chunks_total",
+    "chunks_pending",
+    "chunks_in_flight",
+    "chunks_split",
+    "total_attempts",
+    "reassignment_reasons",
+    "retry_reasons",
+    "provider_limits",
+    "synthesis_status",
+    "synthesis_error",
+    "partial_summary",
+    "estimated_output_tokens",
+    "cooldown_s",
+    "remaining_s",
+    "reduction_depth",
+    "group_count",
+    "group_size",
+    "target_budget",
+    "split_depth",
 })
 
 _current: contextvars.ContextVar["LatencyTrace | None"] = contextvars.ContextVar(
@@ -128,7 +173,11 @@ def _safe_meta(meta: Mapping[str, Any] | None) -> dict[str, Any]:
             clean[key] = value
         elif isinstance(value, str):
             token = value.strip()
-            if token and len(token) <= MAX_META_VALUE_CHARS and not any(
+            max_chars = (
+                LONG_TOKEN_CHARS if key in LONG_TOKEN_KEYS
+                else MAX_META_VALUE_CHARS
+            )
+            if token and len(token) <= max_chars and not any(
                 char.isspace() or not char.isprintable() for char in token
             ):
                 clean[key] = token

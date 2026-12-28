@@ -1,22 +1,23 @@
-"""Per-chat AI interaction mode settings.
+"""Automatic per-chat AI delivery mode resolution.
 
-Global default plus independent per-chat overrides. Persisted as ONE bounded
-JSON document in the existing durable ``bot_settings`` key/value store via
-``backend.db.client.settings_document_state`` / ``settings_document_write``.
-No new table, column or migration is introduced.
+Only two delivery modes exist:
 
-Modes:
-  ``edit``    — Edit / Standard: the existing edit-in-place response behavior.
-  ``replace`` — Replace / Helper Panel: the request is registered, the original
-                message is removed only after the Helper Bot has a message,
-                and the answer is shown through the Helper Bot.
-  ``hybrid``  — Hybrid / Companion Panel: the original message and normal
-                response are preserved; the Helper Bot adds companion controls
-                and source buttons.
+  ``edit``    — Default/Edit: the existing standard edit-in-place delivery.
+  ``replace`` — Replace: the existing Helper Bot inline query/menu flow.
 
-A per-chat override can be cleared (``inherit``) so the chat uses the global
-default. The number of configured chats is not capped by an arbitrary fixed
-limit; only each chat's title is bounded.
+The effective mode for a chat is selected automatically from that chat's real
+Telegram auto-delete timer:
+
+  * any active timer (any positive period, no threshold) → ``edit``
+  * disabled timer (no value / zero) → ``replace``
+  * unknown state or detection failure → ``edit`` (safe fallback)
+
+Resolutions are cached per chat in this process (bounded) and the underlying
+Telegram timer lookup has its own bounded TTL cache. No database migration is
+introduced. The legacy ``ai_chat_interaction_mode:v1`` document is only read
+for backward compatibility: obsolete mode values (for example ``hybrid``) are
+ignored safely, existing user data is preserved untouched, and no write is
+made to it.
 """
 from __future__ import annotations
 
@@ -36,30 +37,34 @@ SCHEMA_VERSION = 1
 
 MODE_EDIT = "edit"
 MODE_REPLACE = "replace"
-MODE_HYBRID = "hybrid"
-MODE_INHERIT = "inherit"
-
-MODES: tuple[str, ...] = (MODE_EDIT, MODE_REPLACE, MODE_HYBRID)
+MODES: tuple[str, ...] = (MODE_EDIT, MODE_REPLACE)
+#: Old saved values that are no longer executable modes. They are tolerated on
+#: read and resolve to the safe fallback instead of crashing or being selected.
+OBSOLETE_MODES: frozenset[str] = frozenset({"hybrid"})
 
 SHORT_LABELS: dict[str, str] = {
-    MODE_EDIT: "Edit",
+    MODE_EDIT: "Default/Edit",
     MODE_REPLACE: "Replace",
-    MODE_HYBRID: "Hybrid",
 }
 
 LONG_LABELS: dict[str, str] = {
-    MODE_EDIT: "Edit / Standard",
+    MODE_EDIT: "Default/Edit",
     MODE_REPLACE: "Replace / Helper Panel",
-    MODE_HYBRID: "Hybrid / Companion Panel",
 }
+
+TIMER_ACTIVE = "active"
+TIMER_DISABLED = "disabled"
+TIMER_UNKNOWN = "unknown"
 
 DEFAULTS: dict[str, Any] = {"default": MODE_EDIT}
 MAX_TITLE_CHARS = 160
+MAX_RESOLUTIONS = 512
 
 _lock = asyncio.Lock()
 _loaded = False
 _readable = False
 _cache: dict[str, Any] = {"default": MODE_EDIT, "chats": {}}
+_resolutions: dict[str, dict[str, Any]] = {}
 
 
 def _now() -> str:
@@ -68,19 +73,18 @@ def _now() -> str:
 
 def mode_label(mode: Any, *, long: bool = False) -> str:
     key = str(mode or "").strip().lower()
-    if key == MODE_INHERIT:
-        return "Inherit / Default"
     table = LONG_LABELS if long else SHORT_LABELS
-    return table.get(key, "Edit / Standard" if long else "Edit")
+    return table.get(key, "Default/Edit")
 
 
-def normalize_mode(value: Any, *, allow_inherit: bool = False) -> str:
+def normalize_mode(value: Any) -> str:
+    """Return an executable mode, or ``""`` for unknown/obsolete values."""
     key = str(value or "").strip().lower()
-    if allow_inherit and key in (MODE_INHERIT, "default"):
-        return MODE_INHERIT
-    if key in MODES:
-        return key
-    return ""
+    return key if key in MODES else ""
+
+
+def is_obsolete_mode(value: Any) -> bool:
+    return str(value or "").strip().lower() in OBSOLETE_MODES
 
 
 def _valid_chat_id(value: Any) -> bool:
@@ -104,7 +108,12 @@ def _empty_cache() -> dict[str, Any]:
 
 
 def _parse(document: str | None) -> dict[str, Any]:
-    """Validate one stored document; anything invalid falls back safely."""
+    """Read one legacy document safely; obsolete/invalid entries are ignored.
+
+    ``edit``/``replace`` remain parseable for compatibility, but the effective
+    mode never reads this snapshot for selection — the chat timer is
+    authoritative.
+    """
     if not isinstance(document, str) or not document.strip():
         return _empty_cache()
     try:
@@ -113,9 +122,7 @@ def _parse(document: str | None) -> dict[str, Any]:
         return _empty_cache()
     if not isinstance(payload, dict) or payload.get("schema_version") != SCHEMA_VERSION:
         return _empty_cache()
-    default = normalize_mode(payload.get("default"))
-    if default not in MODES:
-        default = MODE_EDIT
+    default = normalize_mode(payload.get("default")) or MODE_EDIT
     chats: dict[str, dict[str, Any]] = {}
     raw_chats = payload.get("chats")
     if isinstance(raw_chats, dict):
@@ -139,34 +146,24 @@ def _parse(document: str | None) -> dict[str, Any]:
     return {"default": default, "chats": chats}
 
 
-def _render_document(cache: dict[str, Any]) -> str:
-    document = {
-        "schema_version": SCHEMA_VERSION,
-        "default": cache["default"],
-        "chats": cache["chats"],
-        "updated_at": _now(),
-    }
-    return json.dumps(document, separators=(",", ":"), sort_keys=True)
-
-
 async def _load_locked() -> None:
     global _loaded, _readable, _cache
     try:
         raw, readable = await db_client.settings_document_state(DOCUMENT_KEY)
     except Exception as exc:  # noqa: BLE001 — unreadable stays fail-safe
-        logger.warning("[AI_CHAT_MODE] read failed: %s", type(exc).__name__)
+        logger.warning("[AI_CHAT_MODE] legacy document read failed: %s", type(exc).__name__)
         raw, readable = None, False
     _cache = _parse(raw) if readable else _empty_cache()
     _readable = bool(readable)
     _loaded = True
     logger.info(
-        "AI_CHAT_MODE loaded readable=%s default=%s chats=%d",
+        "AI_CHAT_MODE legacy document loaded readable=%s legacy_default=%s legacy_chats=%d",
         _readable, _cache["default"], len(_cache["chats"]),
     )
 
 
 async def load() -> dict[str, Any]:
-    """Force one durable read and return the current snapshot."""
+    """Read the legacy mode document safely (no writes, no selection effect)."""
     async with _lock:
         await _load_locked()
         return deepcopy(_cache)
@@ -195,153 +192,114 @@ def reset_for_tests() -> None:
     _loaded = False
     _readable = False
     _cache = _empty_cache()
+    _resolutions.clear()
 
 
-def resolve_cached(chat_id: Any) -> dict[str, Any]:
-    """Resolve the effective mode from the current in-memory snapshot."""
-    default = _cache.get("default", MODE_EDIT)
-    if default not in MODES:
-        default = MODE_EDIT
-    override = _cache.get("chats", {}).get(str(int(chat_id))) if _valid_chat_id(chat_id) else None
-    override_mode = override.get("mode") if isinstance(override, dict) else ""
-    if override_mode in MODES:
-        return {
-            "mode": override_mode,
-            "source": "chat",
-            "default": default,
-            "override": override_mode,
-        }
+def mode_for_timer(timer_state: Any) -> str:
+    """Map the three timer states to a delivery mode.
+
+    Any active timer means Default/Edit regardless of duration. A disabled
+    timer means Replace. Unknown (or any unexpected value) safely means
+    Default/Edit.
+    """
+    state = str(timer_state or "").strip().lower()
+    if state == TIMER_DISABLED:
+        return MODE_REPLACE
+    if state == TIMER_ACTIVE:
+        return MODE_EDIT
+    return MODE_EDIT
+
+
+def timer_state_label(timer_state: Any, timer_period: Any = None) -> str:
+    state = str(timer_state or "").strip().lower()
+    if state == TIMER_ACTIVE:
+        if isinstance(timer_period, int) and not isinstance(timer_period, bool) and timer_period > 0:
+            return f"Active ({timer_period}s)"
+        return "Active"
+    if state == TIMER_DISABLED:
+        return "Disabled"
+    return "Unknown"
+
+
+def _snapshot(mode: str, state: str, period: int | None) -> dict[str, Any]:
     return {
-        "mode": default,
-        "source": "default",
-        "default": default,
+        "mode": mode,
+        "source": "auto_timer" if state in (TIMER_ACTIVE, TIMER_DISABLED) else "auto_fallback",
+        "timer_state": state,
+        "timer_period": period,
+        "default": MODE_EDIT,
         "override": "",
     }
 
 
-async def resolve_mode(chat_id: Any) -> dict[str, Any]:
-    """The effective mode snapshot for one request.
+def _remember_resolution(chat_id: Any, snapshot: dict[str, Any]) -> None:
+    if not _valid_chat_id(chat_id):
+        return
+    key = str(int(chat_id))
+    _resolutions.pop(key, None)
+    _resolutions[key] = deepcopy(snapshot)
+    while len(_resolutions) > MAX_RESOLUTIONS:
+        _resolutions.pop(next(iter(_resolutions)))
 
-    Never raises. A store failure resolves to the compiled default (edit).
+
+async def resolve_mode(
+    chat_id: Any,
+    *,
+    client: Any = None,
+    timer_state: Any = None,
+    timer_period: Any = None,
+    peer: Any = None,
+) -> dict[str, Any]:
+    """Resolve the effective mode for one chat from its auto-delete timer.
+
+    Never raises. A missing client or any detection failure resolves to
+    UNKNOWN and therefore to the safe Default/Edit fallback.
     """
-    try:
-        await ensure_loaded()
-    except Exception as exc:  # noqa: BLE001 — a mode read never breaks a request
-        logger.warning("[AI_CHAT_MODE] ensure_loaded failed: %s", type(exc).__name__)
-    return resolve_cached(chat_id)
-
-
-async def set_default(mode: Any) -> tuple[bool, str]:
-    """Set the global default interaction mode."""
-    global _loaded, _readable, _cache
-    normalized = normalize_mode(mode)
-    if normalized not in MODES:
-        return False, "Choose Edit, Replace or Hybrid."
-    async with _lock:
-        if not _loaded:
-            await _load_locked()
-        if not _readable:
-            return False, "The stored interaction modes could not be read; nothing changed."
-        updated = deepcopy(_cache)
-        if updated.get("default") == normalized:
-            return True, "Saved."
-        updated["default"] = normalized
-        written = await db_client.settings_document_write(
-            DOCUMENT_KEY, _render_document(updated)
-        )
-        if not written:
-            return False, "The settings store refused the write; nothing changed."
-        _cache = updated
-        _loaded = True
-    logger.info("AI_CHAT_MODE default=%s", normalized)
-    return True, "Saved."
-
-
-async def set_chat_mode(
-    chat_id: Any, mode: Any, *, title: str = ""
-) -> tuple[bool, str]:
-    """Set or clear (``inherit``) one chat's override."""
-    global _loaded, _readable, _cache
-    if not _valid_chat_id(chat_id):
-        return False, "Unknown chat."
-    normalized = normalize_mode(mode, allow_inherit=True)
-    if not normalized:
-        return False, "Choose Edit, Replace, Hybrid or Inherit."
-    chat_key = str(int(chat_id))
-    async with _lock:
-        if not _loaded:
-            await _load_locked()
-        if not _readable:
-            return False, "The stored interaction modes could not be read; nothing changed."
-        updated = deepcopy(_cache)
-        chats = updated.setdefault("chats", {})
-        if normalized == MODE_INHERIT:
-            if chat_key not in chats:
-                return True, "This chat already uses the default."
-            chats.pop(chat_key, None)
-            written = await db_client.settings_document_write(
-                DOCUMENT_KEY, _render_document(updated)
-            )
-            if not written:
-                return False, "The settings store refused the write; nothing changed."
-            _cache = updated
-            _loaded = True
-            logger.info("AI_CHAT_MODE chat=%s override=inherit", chat_key)
-            return True, "This chat now uses the default."
-        cleaned_title = _clean_title(title)
-        existing = chats.get(chat_key) if isinstance(chats.get(chat_key), dict) else {}
-        if existing.get("mode") == normalized and (
-            not cleaned_title or cleaned_title == existing.get("title", "")
+    state = TIMER_UNKNOWN
+    period: int | None = None
+    if timer_state is not None:
+        raw_state = str(timer_state or "").strip().lower()
+        if raw_state in (TIMER_ACTIVE, TIMER_DISABLED, TIMER_UNKNOWN):
+            state = raw_state
+        if (
+            isinstance(timer_period, int)
+            and not isinstance(timer_period, bool)
+            and timer_period >= 0
         ):
-            return True, "Saved."
-        chats[chat_key] = {
-            "mode": normalized,
-            "title": cleaned_title or existing.get("title", ""),
-            "updated_at": _now(),
-        }
-        written = await db_client.settings_document_write(
-            DOCUMENT_KEY, _render_document(updated)
-        )
-        if not written:
-            return False, "The settings store refused the write; nothing changed."
-        _cache = updated
-        _loaded = True
-    logger.info("AI_CHAT_MODE chat=%s override=%s", chat_key, normalized)
-    return True, "Saved."
-
-
-async def clear_chat_mode(chat_id: Any) -> tuple[bool, str]:
-    return await set_chat_mode(chat_id, MODE_INHERIT)
-
-
-def list_configured_chats() -> list[dict[str, Any]]:
-    """Every chat that currently has an override (no fixed count limit)."""
-    entries: list[dict[str, Any]] = []
-    for raw_chat_id, entry in _cache.get("chats", {}).items():
-        if not isinstance(entry, dict):
-            continue
-        mode = entry.get("mode")
-        if mode not in MODES:
-            continue
+            period = timer_period
+    else:
         try:
-            chat_id = int(raw_chat_id)
-        except (TypeError, ValueError):
-            continue
-        entries.append({
-            "chat_id": chat_id,
-            "mode": mode,
-            "mode_label": mode_label(mode),
-            "title": str(entry.get("title") or ""),
-            "updated_at": str(entry.get("updated_at") or ""),
-        })
-    entries.sort(key=lambda item: (item["title"].casefold(), item["chat_id"]))
-    return entries
+            from backend.telegram_api import auto_delete
+
+            active_client = client
+            if active_client is None:
+                try:
+                    from backend.helper import inline_engine
+                    active_client = inline_engine.get_self_client()
+                except Exception:
+                    active_client = None
+            info = await auto_delete.get_chat_auto_delete(
+                active_client, chat_id, peer=peer,
+            )
+            state = info.state
+            period = info.period
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — detection never breaks AI
+            logger.warning(
+                "[AI_CHAT_MODE] timer resolution failed: %s", type(exc).__name__,
+            )
+            state, period = TIMER_UNKNOWN, None
+    mode = mode_for_timer(state)
+    snapshot = _snapshot(mode, state, period)
+    _remember_resolution(chat_id, snapshot)
+    return snapshot
 
 
-def chat_title(chat_id: Any) -> str:
-    if not _valid_chat_id(chat_id):
-        return ""
-    entry = _cache.get("chats", {}).get(str(int(chat_id)))
-    if isinstance(entry, dict):
-        return str(entry.get("title") or "")
-    return ""
+def resolve_cached(chat_id: Any) -> dict[str, Any]:
+    """Return the last resolution for this chat, else the safe fallback."""
+    if _valid_chat_id(chat_id):
+        snapshot = _resolutions.get(str(int(chat_id)))
+        if isinstance(snapshot, dict):
+            return deepcopy(snapshot)
+    return _snapshot(MODE_EDIT, TIMER_UNKNOWN, None)
