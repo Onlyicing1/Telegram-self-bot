@@ -210,24 +210,6 @@ class RuntimeSupervisor:
         except Exception:  # noqa: BLE001 — fail closed, never block startup
             pass
 
-        # Appearance video references: one bounded durable read at boot so the
-        # inline-query response path never reads the database or Telegram.
-        try:
-            from backend.services import appearance_service
-
-            await asyncio.wait_for(
-                appearance_service.load_video_refs(),
-                timeout=CANDIDATE_RESTORE_TIMEOUT_S,
-            )
-        except asyncio.TimeoutError:
-            logger.warning("Appearance video reference restore at boot: status=timeout")
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 — restore is never fatal
-            logger.warning(
-                "Appearance video reference restore failed: %s", type(exc).__name__
-            )
-
         await self._provision_media_engines()
 
         self._transition(RuntimeState.CONNECTING)

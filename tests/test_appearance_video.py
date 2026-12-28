@@ -968,6 +968,170 @@ async def test_close_and_edits_use_helper_inline_identity_only(_fresh, monkeypat
     assert self_client.edit_calls == []
 
 
+@pytest.mark.asyncio
+async def test_repeated_panel_opens_same_video_reuse_stable_url_without_extra_prepare(
+    _fresh, monkeypatch,
+):
+    key = await _select_video(_fresh)
+    token = appearance_service.token_from_key(key)
+    expected_video = f"{PUBLIC_BASE}/appearance/video/{token}/file.mp4"
+    expected_thumb = f"{PUBLIC_BASE}/appearance/video/{token}/thumb.jpg"
+    helper, bridge, self_client = _wire(monkeypatch)
+
+    assert await send_inline_panel(self_client, CHAT, "menu") is True
+    assert bridge.answered[0].content.url == expected_video
+    assert bridge.answered[0].thumb.url == expected_thumb
+    clicks = len(bridge.clicks)
+    uploads = _fresh.bucket.uploads
+    downloads = _fresh.bucket.downloads
+
+    for page in ("menu", "profile", "settings", "menu"):
+        assert await send_inline_panel(self_client, CHAT, page) is True
+    assert len(bridge.clicks) == clicks
+    assert _fresh.bucket.uploads == uploads
+    assert _fresh.bucket.downloads == downloads
+    assert helper.edits
+
+    lifecycle = lifecycle_mod.get_lifecycle()
+    await lifecycle.close_panel(CHAT, PANEL_MSG)
+    assert await send_inline_panel(self_client, CHAT, "menu") is True
+    assert len(bridge.clicks) == clicks + 1
+    assert bridge.answered[-1].content.url == expected_video
+    assert bridge.answered[-1].thumb.url == expected_thumb
+    assert _fresh.bucket.uploads == uploads
+    assert _fresh.bucket.downloads == downloads
+    assert helper.uploaded == []
+
+
+@pytest.mark.asyncio
+async def test_video_http_conditional_validators_and_304_without_body(_fresh):
+    key = await _select_video(_fresh)
+    data = _fresh.bucket.objects[key]
+    video_path, thumb_path = _urls(key)
+    appearance_service.forget_video_cache()
+    downloads = _fresh.bucket.downloads
+
+    first = await _http("GET", video_path)
+    assert first.status_code == 200 and first.content == data
+    etag = first.headers["etag"]
+    last_modified = first.headers["last-modified"]
+    assert etag.startswith('"') and etag.endswith('"')
+    assert last_modified.endswith("GMT")
+    assert first.headers["cache-control"] == "public, max-age=31536000, immutable"
+    assert first.headers["accept-ranges"] == "bytes"
+    assert _fresh.bucket.downloads == downloads + 1
+
+    _fresh.billing["reserve_calls"].clear()
+    matching = await _http("GET", video_path, {"If-None-Match": etag})
+    assert matching.status_code == 304
+    assert matching.content == b""
+    assert matching.headers["etag"] == etag
+    assert matching.headers["last-modified"] == last_modified
+    assert "immutable" in matching.headers["cache-control"]
+    assert _fresh.billing["reserve_calls"] == []
+
+    weak = await _http("GET", video_path, {"If-None-Match": "W/" + etag})
+    assert weak.status_code == 304 and weak.content == b""
+    listed = await _http(
+        "GET", video_path, {"If-None-Match": f'"other", {etag}'},
+    )
+    assert listed.status_code == 304 and listed.content == b""
+    wildcard = await _http("HEAD", video_path, {"If-None-Match": "*"})
+    assert wildcard.status_code == 304 and wildcard.content == b""
+
+    ims_match = await _http(
+        "GET", video_path, {"If-Modified-Since": last_modified},
+    )
+    assert ims_match.status_code == 304 and ims_match.content == b""
+    ims_old = await _http(
+        "GET", video_path,
+        {"If-Modified-Since": "Wed, 31 Dec 2025 00:00:00 GMT"},
+    )
+    assert ims_old.status_code == 200 and ims_old.content == data
+    precedence = await _http("GET", video_path, {
+        "If-None-Match": '"miss"',
+        "If-Modified-Since": last_modified,
+    })
+    assert precedence.status_code == 200 and precedence.content == data
+
+    head_miss = await _http("HEAD", video_path, {"If-None-Match": '"miss"'})
+    assert head_miss.status_code == 200 and head_miss.content == b""
+    assert head_miss.headers["content-length"] == str(len(data))
+    assert head_miss.headers["etag"] == etag
+
+    conditional_range = await _http("GET", video_path, {
+        "Range": "bytes=5-14", "If-None-Match": etag,
+    })
+    assert conditional_range.status_code == 304
+    assert conditional_range.content == b""
+    partial = await _http("GET", video_path, {
+        "Range": "bytes=5-14", "If-None-Match": '"miss"',
+    })
+    assert partial.status_code == 206
+    assert partial.content == data[5:15]
+    assert partial.headers["content-range"] == f"bytes 5-14/{len(data)}"
+    assert partial.headers["content-length"] == "10"
+    assert partial.headers["etag"] == etag
+    assert partial.headers["last-modified"] == last_modified
+
+    invalid = await _http("GET", video_path, {
+        "Range": "bytes=999999-", "If-None-Match": '"miss"',
+    })
+    assert invalid.status_code == 416
+    assert invalid.content != data
+    assert invalid.headers["etag"] == etag
+    assert invalid.headers["content-range"] == f"bytes */{len(data)}"
+
+    thumb = await _http("GET", thumb_path)
+    assert thumb.status_code == 200
+    thumb_etag = thumb.headers["etag"]
+    assert thumb_etag != etag
+    thumb_304 = await _http("GET", thumb_path, {"If-None-Match": thumb_etag})
+    assert thumb_304.status_code == 304 and thumb_304.content == b""
+    assert _fresh.bucket.downloads == downloads + 1
+
+
+@pytest.mark.asyncio
+async def test_appearance_http_diagnostics_are_bounded_aggregates(_fresh):
+    key = await _select_video(_fresh)
+    video_path, _ = _urls(key)
+    token = appearance_service.token_from_key(key)
+    appearance_service.reset_appearance_http_diagnostics()
+
+    first = await _http("GET", video_path)
+    etag = first.headers["etag"]
+    await _http("GET", video_path, {"Range": "bytes=0-9"})
+    await _http("GET", video_path, {"If-None-Match": etag})
+    await _http("HEAD", video_path)
+
+    stats = appearance_service.appearance_http_stats()
+    by_key = {
+        (item["route"], item["method"], item["status"], item["response_kind"], item["cache_outcome"]): item
+        for item in stats
+    }
+    full = by_key[("video", "GET", 200, "full", "200")]
+    assert full["request_count"] == 1
+    assert full["response_bytes"] == len(_fresh.bucket.objects[key])
+    partial = by_key[("video", "GET", 206, "partial", "206")]
+    assert partial["request_count"] == 1 and partial["response_bytes"] == 10
+    cached = by_key[("video", "GET", 304, "none", "304")]
+    assert cached["request_count"] == 1 and cached["response_bytes"] == 0
+    head = by_key[("video", "HEAD", 200, "none", "200")]
+    assert head["request_count"] == 1 and head["response_bytes"] == 0
+    assert token not in repr(stats)
+    assert "appearance/video" not in repr(stats)
+
+
+def test_supervisor_does_not_call_removed_video_ref_restore():
+    from pathlib import Path
+
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "backend" / "runtime" / "supervisor.py"
+    ).read_text(encoding="utf-8")
+    assert "load_video_refs" not in source
+
+
 # ── 4. UI / gallery and source-wide safety ──────────────────────────────────
 
 @pytest.mark.asyncio

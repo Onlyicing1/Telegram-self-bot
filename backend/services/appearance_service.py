@@ -1103,6 +1103,7 @@ def reset_delivery_state() -> None:
     _SELECTION_GENERATION += 1
     forget_video_cache()
     forget_image_cache()
+    reset_appearance_http_diagnostics()
 
 
 def preview_meta(version: str) -> dict[str, str] | None:
@@ -2364,7 +2365,13 @@ async def install_video(data: bytes, declared_mime: str = "") -> tuple[bool, str
             duration=float(duration_ms or 0) / 1000.0,
         )
         thumb = await asyncio.to_thread(_make_video_thumbnail, info)
-        _remember_video(token_from_key(key), data, info, thumb, key=key)
+        created_at = next(
+            (str(item.get("created_at") or "") for item in stored if item.get("key") == key),
+            "",
+        )
+        _remember_video(
+            token_from_key(key), data, info, thumb, key=key, created_at=created_at,
+        )
 
     if width and height:
         details = f"{width}x{height}, {duration_ms / 1000:.1f}s"
@@ -2526,6 +2533,7 @@ def _make_video_thumbnail(info: VideoInfo) -> bytes:
 
 def _remember_video(
     version: str, data: bytes, info: VideoInfo, thumb: bytes, *, key: str = "",
+    created_at: str = "",
 ) -> None:
     for old in [name for name in _VIDEO_CACHE if name != version]:
         forget_video_cache(old)
@@ -2537,6 +2545,7 @@ def _remember_video(
         "data": data,
         "info": info,
         "thumb": thumb,
+        "created_at": str(created_at or ""),
         "used": time.monotonic(),
     }
 
@@ -2574,14 +2583,17 @@ async def _ensure_video_cache(version: str, key: str) -> dict[str, Any]:
 
         # Refuse an oversized stored object from Storage metadata BEFORE pulling
         # its bytes into RAM.
+        created_at = ""
         try:
             listed = await asyncio.to_thread(_list_sync)
             for item in listed:
-                if item.get("key") == key and int(item.get("size") or 0) > MAX_VIDEO_BYTES:
-                    raise VideoDeliveryError(
-                        f"the selected video is larger than the {MAX_VIDEO_MB} MB inline limit",
-                        413,
-                    )
+                if item.get("key") == key:
+                    created_at = str(item.get("created_at") or "")
+                    if int(item.get("size") or 0) > MAX_VIDEO_BYTES:
+                        raise VideoDeliveryError(
+                            f"the selected video is larger than the {MAX_VIDEO_MB} MB inline limit",
+                            413,
+                        )
         except VideoDeliveryError:
             raise
         except asyncio.CancelledError:
@@ -2618,7 +2630,9 @@ async def _ensure_video_cache(version: str, key: str) -> dict[str, Any]:
             duration=float(duration_ms or 0) / 1000.0,
         )
         thumb = await asyncio.to_thread(_make_video_thumbnail, info)
-        _remember_video(version, bytes(data), info, thumb, key=key)
+        _remember_video(
+            version, bytes(data), info, thumb, key=key, created_at=created_at,
+        )
         entry = _VIDEO_CACHE.get(version)
         if entry is None:
             raise VideoDeliveryError("the selected video exceeds the RAM cache budget", 413)
@@ -2707,6 +2721,91 @@ def note_failure(reason: str, selection_key: str = "") -> None:
     version = token_from_key(selection_key) if selection_key else preview_version()
     if version:
         _set_video_error(version, reason)
+
+
+# ── Bounded per-route HTTP diagnostics ──────────────────────────────────────
+# Aggregate only: fixed route/method/status/kind keys, no URL, query, token or
+# client data. One summary flush per 5-minute window with activity, driven by
+# the requests themselves (no timer, task or scheduler).
+
+_HTTP_STATS_INTERVAL_S = 300.0
+_HTTP_STATS_MAX_KEYS = 64
+_HTTP_STATS: dict[tuple[str, str, int, str, str], dict[str, int]] = {}
+_HTTP_STATS_FLUSHED_AT: float = time.monotonic()
+
+
+def reset_appearance_http_diagnostics() -> None:
+    global _HTTP_STATS_FLUSHED_AT
+    _HTTP_STATS.clear()
+    _HTTP_STATS_FLUSHED_AT = time.monotonic()
+
+
+def appearance_http_stats() -> list[dict[str, Any]]:
+    """Current window's bounded aggregate counters (for tests/diagnostics)."""
+    return [
+        {
+            "route": key[0],
+            "method": key[1],
+            "status": key[2],
+            "response_kind": key[3],
+            "cache_outcome": key[4],
+            "response_bytes": bucket.get("bytes", 0),
+            "request_count": bucket.get("count", 0),
+        }
+        for key, bucket in sorted(_HTTP_STATS.items())
+    ]
+
+
+def _flush_appearance_http_stats(now: float) -> None:
+    global _HTTP_STATS_FLUSHED_AT
+    elapsed = max(1, int(now - _HTTP_STATS_FLUSHED_AT))
+    _HTTP_STATS_FLUSHED_AT = now
+    if not _HTTP_STATS:
+        return
+    for key, bucket in sorted(_HTTP_STATS.items()):
+        route, method, status_code, response_kind, cache_outcome = key
+        logger.info(
+            "[APPEARANCE_HTTP] window_seconds=%d route=%s method=%s status=%d "
+            "response_bytes=%d response_kind=%s cache_outcome=%s request_count=%d",
+            elapsed, route, method, status_code,
+            bucket.get("bytes", 0), response_kind, cache_outcome,
+            bucket.get("count", 0),
+        )
+    _HTTP_STATS.clear()
+
+
+def record_appearance_http(
+    route: str, method: str, status_code: int, sent_bytes: int, *,
+    partial: bool = False,
+) -> None:
+    """Record one Appearance media HTTP response in bounded aggregates."""
+    try:
+        clean_route = route if route in ("video", "thumb") else "other"
+        clean_method = str(method or "").upper()
+        if clean_method not in ("GET", "HEAD"):
+            clean_method = "OTHER"
+        code = int(status_code or 0)
+        if partial:
+            kind = "partial"
+        elif clean_method == "GET" and sent_bytes > 0:
+            kind = "full"
+        else:
+            kind = "none"
+        outcome = str(code) if code in (200, 206, 304) else "error"
+        key = (clean_route, clean_method, code, kind, outcome)
+        bucket = _HTTP_STATS.get(key)
+        if bucket is None:
+            if len(_HTTP_STATS) >= _HTTP_STATS_MAX_KEYS:
+                return
+            bucket = {"bytes": 0, "count": 0}
+            _HTTP_STATS[key] = bucket
+        bucket["bytes"] += max(0, int(sent_bytes or 0))
+        bucket["count"] += 1
+        now = time.monotonic()
+        if now - _HTTP_STATS_FLUSHED_AT >= _HTTP_STATS_INTERVAL_S:
+            _flush_appearance_http_stats(now)
+    except Exception:  # noqa: BLE001 — diagnostics never affect delivery
+        pass
 
 
 def parse_byte_range(header: str | None, size: int) -> tuple[int, int] | None:
