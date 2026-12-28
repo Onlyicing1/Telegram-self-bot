@@ -192,6 +192,44 @@ class VideoRejected(Exception):
     """Uploaded media is not a supported, bounded video container."""
 
 
+def _upload_failure_notice(exc: Exception) -> str:
+    """Return a bounded, actionable message for a refused preview upload."""
+    from backend.services import outbound_bandwidth_service as governor
+
+    if isinstance(exc, governor.OutboundBandwidthHardLimitError):
+        reason_code = getattr(exc, "reason_code", "")
+        if reason_code in (
+            governor.REFUSAL_MEASUREMENT_UNAVAILABLE,
+            governor.REFUSAL_MEASUREMENT_UNTRUSTED,
+            governor.REFUSAL_MEASUREMENT_PARTIAL,
+        ):
+            return (
+                f"{sym.STATE_FAILED} Outbound bandwidth usage cannot be verified "
+                "right now, so nothing was uploaded or changed. Try again later."
+            )
+        return (
+            f"{sym.STATE_FAILED} The monthly outbound bandwidth limit is reached, "
+            "so nothing was uploaded or changed. Try again after the monthly reset."
+        )
+    if isinstance(exc, governor.OutboundBandwidthExceededError):
+        period = "daily" if getattr(exc, "period", "") == "daily" else "monthly"
+        return (
+            f"{sym.STATE_FAILED} The {period} outbound bandwidth limit is reached, "
+            "so nothing was uploaded or changed. Try again later."
+        )
+    if isinstance(exc, governor.OutboundBandwidthUnavailableError):
+        return (
+            f"{sym.STATE_FAILED} Outbound bandwidth accounting is unavailable, "
+            "so nothing was uploaded or changed. Try again later."
+        )
+    if isinstance(exc, governor.OutboundBandwidthPolicyError):
+        return (
+            f"{sym.STATE_FAILED} Outbound bandwidth protection refused the upload, "
+            "so nothing was uploaded or changed. Try again later."
+        )
+    return f"{sym.STATE_FAILED} The upload failed, so nothing was changed."
+
+
 # ── Page identity ────────────────────────────────────────────────────────────
 
 def is_eligible(page_id: str) -> bool:
@@ -1469,15 +1507,14 @@ async def install_image(data: bytes, declared_mime: str = "") -> tuple[bool, str
         try:
             from backend.services import outbound_bandwidth_service as _bw
 
-            await _bw.ensure_action_allowed(_bw.ACTION_STORAGE_UPLOAD, len(data))
-            await asyncio.to_thread(_upload_sync, key, data, mime)
+            with _bw.appearance_preview_scope():
+                await _bw.ensure_action_allowed(_bw.ACTION_STORAGE_UPLOAD, len(data))
+                await asyncio.to_thread(_upload_sync, key, data, mime)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 — an upload failure is reported
             logger.warning("appearance: preview upload failed: %s", exc)
-            return False, (
-                f"{sym.STATE_FAILED} The upload failed, so nothing was changed."
-            )
+            return False, _upload_failure_notice(exc)
 
         try:
             stored = await asyncio.to_thread(_list_sync)
@@ -2059,15 +2096,14 @@ async def install_video(data: bytes, declared_mime: str = "") -> tuple[bool, str
         try:
             from backend.services import outbound_bandwidth_service as _bw
 
-            await _bw.ensure_action_allowed(_bw.ACTION_STORAGE_UPLOAD, len(data))
-            await asyncio.to_thread(_upload_sync, key, data, mime)
+            with _bw.appearance_preview_scope():
+                await _bw.ensure_action_allowed(_bw.ACTION_STORAGE_UPLOAD, len(data))
+                await asyncio.to_thread(_upload_sync, key, data, mime)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 — an upload failure is reported
             logger.warning("appearance: video upload failed: %s", type(exc).__name__)
-            return False, (
-                f"{sym.STATE_FAILED} The upload failed, so nothing was changed."
-            )
+            return False, _upload_failure_notice(exc)
 
         try:
             stored = await asyncio.to_thread(_list_sync)
@@ -2310,9 +2346,10 @@ async def _reserve_and_admit_video_upload(version: str, data: bytes):
     """Account the original video upload before Telegram receives any bytes."""
     from backend.services import outbound_bandwidth_service as governor
 
-    await governor.ensure_action_allowed(
-        governor.effective_media_action(governor.ACTION_SINGLE_MEDIA), len(data)
-    )
+    with governor.appearance_preview_scope():
+        await governor.ensure_action_allowed(
+            governor.effective_media_action(governor.ACTION_SINGLE_MEDIA), len(data)
+        )
     admission = None
     try:
         from backend.services import egress_emergency
@@ -2329,7 +2366,8 @@ async def _reserve_and_admit_video_upload(version: str, data: bytes):
         )
         return None
     try:
-        await governor.reserve_outbound_bytes("telegram_media", len(data))
+        with governor.appearance_preview_scope():
+            await governor.reserve_outbound_bytes("telegram_media", len(data))
     except BaseException:
         if admission is not None:
             admission.release()

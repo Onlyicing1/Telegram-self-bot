@@ -1,3 +1,46 @@
+# Implementation Report — Appearance Preview Staged-Bandwidth Fix (2026-12-28)
+
+**Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)
+
+**Baseline:** `origin/main` `67cb9ae988130d02891694692284ef5941b1810c` (forward commit, no history rewrite)
+
+**Status:** Implemented and verified with local tests. Live Telegram/Render/Supabase verification was not performed.
+
+## 1. Proven root cause
+
+The production log `appearance: video upload failed: OutboundBandwidthPolicyError` came from the gallery upload catch in `backend/services/appearance_service.py::install_video`.
+
+The upload path was:
+
+1. The owner's `Upload another video` flow entered the existing Helper Bot pending-input handler `backend/bot/handlers/appearance.py::_video_input`.
+2. `_video_input` called `appearance_service.install_video(data, declared_mime)` after the bounded download.
+3. `install_video` called `outbound_bandwidth_service.ensure_action_allowed(ACTION_STORAGE_UPLOAD, len(data))`, then `_upload_sync` would call `reserve_outbound_bytes_sync("storage_upload", len(data))` before Supabase Storage received bytes.
+4. `classify_outbound_action("storage_upload")` returns `ACTION_STORAGE_UPLOAD`, whose `_ACTION_MIN_TIER` entry is `POLICY_NONESSENTIAL_UPLOAD_PCT` (80).
+5. In the production snapshot `OUTBOUND_POLICY_SNAPSHOT tier=90 effective=3634990957 ... trusted=true partial=false`, `_assert_policy_allows` evaluated `tier >= minimum` (`90 >= 80`) and raised `OutboundBandwidthPolicyError` for action `storage_upload`. The Storage upload never ran, so no video bytes reached Telegram; this matches `telegram_media_payload_out=0`.
+
+The same staged policy also denied the later Telegram video-delivery upload: `telegram_media` classifies as `ACTION_SINGLE_MEDIA` with minimum tier `POLICY_STRICT_TEXT_ONLY_PCT` (90).
+
+## 2. Fix and why its scope is narrow
+
+- `backend/services/outbound_bandwidth_service.py` adds `ACTION_APPEARANCE_PREVIEW` and `appearance_preview_scope()`, reusing the same scoped-policy pattern as `deep_save_saved_messages_scope()` (one shared context-scope mechanism, no parallel policy authority).
+- Inside that scope only `storage_upload` / `ACTION_STORAGE_UPLOAD` and `telegram_media` / `ACTION_SINGLE_MEDIA` remap to `ACTION_APPEARANCE_PREVIEW` and skip the staged percentage tiers. Outside the scope every class keeps its normal policy. Automatic-media scope still takes precedence. Unrelated provider, reupload, file upload, forward, bulk, album and automatic categories stay denied even inside the scope. `ACTION_APPEARANCE_PREVIEW` itself is resolved only inside the scope.
+- `_assert_policy_allows` runs the independent 4 GB hard-limit and trusted-measurement checks before the staged-tier bypass. Reservations still record the real bytes under `storage_upload` / `telegram_media`; daily limits, accounting write/confirmation, large-transfer slots and fail-closed behavior are unchanged.
+- `backend/services/appearance_service.py` wraps `install_image`/`install_video` gallery Storage uploads and `_reserve_and_admit_video_upload` (used by both `server_cache` and `telegram_file_id` delivery) in `appearance_preview_scope()`. A bounded notice helper reports hard-limit, daily-limit, unverifiable-measurement, accounting-unavailable and policy refusals accurately without mutating the gallery or selection. The fallback to a working text panel on video-delivery failure is preserved.
+- No schema/SQL change, no Render configuration/environment change, no new client/listener/scheduler/loop/executor, no global limit change.
+
+## 3. Test results (actual)
+
+- `tests/test_appearance_video.py` expanded with the 90% tier image/video upload, both video delivery methods, fallback, narrow-scope, retained hard/daily limit, untrusted/partial measurement, accounting failure and large-transfer concurrency tests.
+- Focused suites (`tests/test_appearance_video.py`, all Appearance suites, `tests/test_deep_save_bandwidth_exception.py`, outbound bandwidth policy/governor/governance/concurrency, egress emergency, bandwidth panel and Save album progress): **461 passed** (exit 0).
+- Broader related regression suite (30 files: Appearance/panel/inline/helper, bandwidth/egress, Save engine/albums/v2/metadata/progress/status): **1025 passed** (exit 0).
+- `compileall -q backend tests` and `git diff --check`: passed (exit 0).
+
+## 4. Remaining limitations
+
+- No live Telegram, Render or Supabase verification was performed: after deploy, retry `Upload another video` while the service is near the 90% tier and confirm the Storage upload, Helper Bot upload request, both delivery methods, rendering and actionable error messages; confirm the Render egress report and real production bandwidth accounting.
+
+---
+
 # Implementation Report — Appearance Preview Restore + Video, Deep Save Bandwidth Exception (2026-12-28)
 
 **Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)

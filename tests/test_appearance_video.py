@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import struct
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -22,6 +23,7 @@ from backend.helper import symbols as sym
 from backend.helper.panel_render import render
 from backend.services import (
     appearance_service,
+    outbound_bandwidth_service as bw,
     panel_settings_repository,
     settings_service,
 )
@@ -32,14 +34,77 @@ NEW_MSG = 701
 OWNER = 4242
 
 
+UTC = timezone.utc
+NOW = datetime.now(UTC)
+DAY = NOW.strftime("%Y-%m-%d")
+MONTH = NOW.strftime("%Y-%m")
+
+
 def _box(tag: bytes, payload: bytes) -> bytes:
     return struct.pack(">I", len(payload) + 8) + tag + payload
+
+
+def png_bytes(width: int = 2, height: int = 2) -> bytes:
+    import zlib
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data))
+            + tag
+            + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    raw = b"".join(b"\x00" + b"\x11\x22\x33" * width for _ in range(height))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(raw))
+        + _chunk(b"IEND", b"")
+    )
+
+
+def _policy_snapshot(
+    effective: int,
+    *,
+    trusted: bool = True,
+    measurement_status: str | None = None,
+    render_partial: bool = False,
+) -> dict:
+    current = datetime.now(UTC).isoformat()
+    return {
+        "trusted": trusted,
+        "state": "available" if trusted else "unavailable",
+        "detail": "" if trusted else "policy observation is unavailable.",
+        "tier": bw._policy_tier(effective),
+        "effective_monthly_bytes": int(effective),
+        "render_monthly_bytes": int(effective),
+        "governor_monthly_bytes": 0,
+        "policy_floor_bytes": 0,
+        "monthly_limit_bytes": bw.MONTHLY_TARGET_BYTES,
+        "monthly_period": datetime.now(UTC).strftime("%Y-%m"),
+        "latest_data_at": current,
+        "checked_at": current,
+        "render_available": trusted,
+        "render_partial": render_partial,
+        "measurement_status": measurement_status
+        or ("trusted" if trusted else "unavailable"),
+        "measurement_detail": "" if trusted else "policy observation is unavailable.",
+    }
+
+
+def _install_policy(monkeypatch, effective: int, **kwargs) -> None:
+    monkeypatch.setattr(
+        bw, "_policy_snapshot", _policy_snapshot(effective, **kwargs)
+    )
 
 
 def mp4_bytes(
     width: int = 3840,
     height: int = 2160,
     duration_ms: int = 10_000,
+    pad: int = 16,
 ) -> bytes:
     """A small structurally valid MP4 header with real metadata boxes."""
     ftyp = _box(b"ftyp", b"isom" + struct.pack(">I", 1) + b"isommp42")
@@ -59,7 +124,7 @@ def mp4_bytes(
     mdia = _box(b"mdia", hdlr)
     trak = _box(b"trak", tkhd + mdia)
     moov = _box(b"moov", mvhd + trak)
-    payload = ftyp + moov + _box(b"mdat", b"\x00" * 16)
+    payload = ftyp + moov + _box(b"mdat", b"\x00" * pad)
     return payload
 
 
@@ -702,3 +767,295 @@ async def test_video_select_action_edits_same_panel_without_replacing_message(
     assert client.deleted == []
     assert manager.sessions.get(CHAT, MSG) is not None
     assert manager.sessions.get(CHAT, NEW_MSG) is None
+
+
+# ── Appearance staged-bandwidth exception (90% tier) ────────────────────────
+
+@pytest.fixture
+def policy_store(_outbound_bandwidth_test_accounting):
+    return _outbound_bandwidth_test_accounting
+
+
+@pytest.mark.asyncio
+async def test_appearance_image_upload_works_at_90_percent_tier(
+    store, monkeypatch, policy_store,
+):
+    _install_policy(monkeypatch, 3_600_000_000)
+    data = png_bytes()
+
+    ok, notice = await appearance_service.install_image(data, "image/png")
+
+    assert ok is True, notice
+    key = settings_service.appearance_preview_image_key()
+    assert store.objects[key] == data
+    assert policy_store["state"]["monthly"]["bytes"] == len(data)
+    assert bw.classify_outbound_action("storage_upload") == bw.ACTION_STORAGE_UPLOAD
+    assert bw.classify_outbound_action("telegram_media") == bw.ACTION_SINGLE_MEDIA
+
+
+@pytest.mark.asyncio
+async def test_appearance_video_upload_works_at_90_percent_tier(
+    store, monkeypatch, policy_store,
+):
+    _install_policy(monkeypatch, 3_600_000_000)
+    data = mp4_bytes()
+
+    ok, notice = await appearance_service.install_video(data, "video/mp4")
+
+    assert ok is True, notice
+    key = settings_service.appearance_preview_image_key()
+    assert store.objects[key] == data
+    assert policy_store["state"]["monthly"]["bytes"] == len(data)
+    assert appearance_service.selected_media_kind() == "video"
+
+
+@pytest.mark.asyncio
+async def test_server_cache_video_delivery_works_at_90_percent_tier(
+    store, clients, monkeypatch, policy_store,
+):
+    helper, self_client = clients
+    _install_policy(monkeypatch, 3_600_000_000)
+    data = mp4_bytes()
+    await _install_video(store, data)
+
+    built = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [])]
+    )
+
+    assert built[0].type == "video"
+    assert built[0].document.id == 9001
+    assert helper.uploaded and helper.uploaded[0][1] == data
+    assert self_client.sends == []
+    assert policy_store["state"]["monthly"]["bytes"] == 2 * len(data)
+
+
+@pytest.mark.asyncio
+async def test_file_id_video_delivery_works_at_90_percent_tier(
+    store, clients, monkeypatch, policy_store,
+):
+    helper, self_client = clients
+    monkeypatch.setenv(
+        "APPEARANCE_VIDEO_DELIVERY",
+        appearance_service.VIDEO_DELIVERY_TELEGRAM_FILE_ID,
+    )
+    _install_policy(monkeypatch, 3_600_000_000)
+    data = mp4_bytes()
+    await _install_video(store, data)
+
+    built = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [])]
+    )
+
+    assert built[0].type == "video"
+    assert built[0].document.id == 9002
+    assert len(self_client.sends) == 1
+    assert helper.uploaded == []
+    assert policy_store["state"]["monthly"]["bytes"] == 2 * len(data)
+
+
+@pytest.mark.asyncio
+async def test_file_id_fallback_to_server_cache_still_works_at_90_percent_tier(
+    store, clients, monkeypatch, policy_store,
+):
+    helper, self_client = clients
+    self_client.fail_forward = True
+    monkeypatch.setenv(
+        "APPEARANCE_VIDEO_DELIVERY",
+        appearance_service.VIDEO_DELIVERY_TELEGRAM_FILE_ID,
+    )
+    _install_policy(monkeypatch, 3_600_000_000)
+    data = mp4_bytes()
+    await _install_video(store, data)
+
+    built = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [])]
+    )
+
+    assert built[0].type == "video"
+    assert built[0].document.id == 9001
+    assert len(helper.uploaded) == 1
+    assert len(self_client.sends) == 1
+    assert policy_store["state"]["monthly"]["bytes"] == 3 * len(data)
+
+
+# ── narrow scope and retained policy controls ───────────────────────────────
+
+@pytest.mark.asyncio
+async def test_appearance_scope_exempts_only_its_two_upload_classes(
+    monkeypatch, policy_store,
+):
+    _install_policy(monkeypatch, 3_600_000_000)
+
+    # Outside the explicit scope both classes stay denied at tier 90.
+    for action in (bw.ACTION_STORAGE_UPLOAD, bw.ACTION_SINGLE_MEDIA):
+        with pytest.raises(bw.OutboundBandwidthPolicyError):
+            await bw.ensure_action_allowed(action, 100)
+    for category in ("storage_upload", "telegram_media"):
+        with pytest.raises(bw.OutboundBandwidthPolicyError):
+            await bw.reserve_outbound_bytes(category, 100)
+        assert bw.classify_outbound_action(category) in (
+            bw.ACTION_STORAGE_UPLOAD,
+            bw.ACTION_SINGLE_MEDIA,
+        )
+    with pytest.raises(bw.OutboundBandwidthPolicyError):
+        await bw.ensure_action_allowed(bw.ACTION_APPEARANCE_PREVIEW, 100)
+    assert policy_store["state"] == {}
+
+    with bw.appearance_preview_scope():
+        assert await bw.ensure_action_allowed(bw.ACTION_STORAGE_UPLOAD, 100)
+        assert await bw.ensure_action_allowed(bw.ACTION_SINGLE_MEDIA, 100)
+        assert await bw.ensure_action_allowed(bw.ACTION_APPEARANCE_PREVIEW, 100)
+        assert await bw.reserve_outbound_bytes("storage_upload", 100)
+        assert await bw.reserve_outbound_bytes("telegram_media", 100)
+    assert policy_store["state"]["monthly"]["bytes"] == 200
+
+
+@pytest.mark.asyncio
+async def test_appearance_scope_does_not_exempt_unrelated_actions(
+    monkeypatch,
+):
+    _install_policy(monkeypatch, 3_600_000_000)
+
+    with bw.appearance_preview_scope():
+        for action in (
+            bw.ACTION_AUTOMATIC_MEDIA,
+            bw.ACTION_BULK_MEDIA,
+            bw.ACTION_PROVIDER_MEDIA,
+            bw.ACTION_FILE_UPLOAD,
+            bw.ACTION_REUPLOAD,
+            bw.ACTION_MEDIA_FORWARD,
+            bw.ACTION_UNKNOWN,
+        ):
+            with pytest.raises(bw.OutboundBandwidthPolicyError):
+                await bw.ensure_action_allowed(action, 100)
+        for category in (
+            "provider_media",
+            "stt_upload",
+            "rename_reupload",
+            "file_upload",
+            "media_forward",
+            "bulk_media",
+            "album_media",
+            "automatic_media",
+        ):
+            with pytest.raises(bw.OutboundBandwidthPolicyError):
+                await bw.reserve_outbound_bytes(category, 100)
+
+
+@pytest.mark.asyncio
+async def test_automatic_media_still_overrides_appearance_scope(monkeypatch):
+    _install_policy(monkeypatch, 3_600_000_000)
+
+    with bw.appearance_preview_scope():
+        with bw.automatic_media_scope():
+            for action in (bw.ACTION_STORAGE_UPLOAD, bw.ACTION_SINGLE_MEDIA):
+                with pytest.raises(bw.OutboundBandwidthPolicyError):
+                    await bw.ensure_action_allowed(action, 100)
+            with pytest.raises(bw.OutboundBandwidthPolicyError):
+                await bw.reserve_outbound_bytes("storage_upload", 100)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["image", "video"])
+async def test_appearance_upload_still_blocked_by_4gb_monthly_hard_limit(
+    store, monkeypatch, policy_store, kind,
+):
+    _install_policy(monkeypatch, 4_000_000_000)
+
+    if kind == "image":
+        ok, notice = await appearance_service.install_image(png_bytes())
+    else:
+        ok, notice = await appearance_service.install_video(mp4_bytes())
+
+    assert ok is False
+    assert "monthly outbound bandwidth limit" in notice.lower()
+    assert "nothing was uploaded or changed" in notice.lower()
+    assert store.objects == {}
+    assert settings_service.appearance_preview_image_key() == ""
+    assert policy_store["state"] == {}
+
+
+@pytest.mark.asyncio
+async def test_appearance_upload_still_blocked_by_daily_limit(
+    store, monkeypatch, policy_store,
+):
+    _install_policy(monkeypatch, 3_600_000_000)
+    policy_store["state"] = bw._build_state(
+        DAY, bw.DAILY_LIMIT_BYTES, MONTH, 0
+    )
+
+    ok, notice = await appearance_service.install_video(mp4_bytes())
+
+    assert ok is False
+    assert "daily outbound bandwidth limit" in notice.lower()
+    assert "nothing was uploaded or changed" in notice.lower()
+    assert store.objects == {}
+    assert settings_service.appearance_preview_image_key() == ""
+    assert policy_store["state"]["monthly"]["bytes"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"trusted": False, "measurement_status": "unavailable"},
+        {"trusted": False, "measurement_status": "untrusted"},
+        {"trusted": True, "measurement_status": "partial", "render_partial": True},
+    ],
+)
+async def test_appearance_upload_fails_closed_on_untrusted_or_partial_measurement(
+    store, monkeypatch, policy_store, overrides,
+):
+    _install_policy(monkeypatch, 3_600_000_000, **overrides)
+
+    ok, notice = await appearance_service.install_video(mp4_bytes())
+
+    assert ok is False
+    assert "cannot be verified" in notice.lower()
+    assert "nothing was uploaded or changed" in notice.lower()
+    assert store.objects == {}
+    assert settings_service.appearance_preview_image_key() == ""
+    assert policy_store["state"] == {}
+
+
+@pytest.mark.asyncio
+async def test_appearance_upload_fails_closed_when_accounting_write_fails(
+    store, monkeypatch, policy_store,
+):
+    _install_policy(monkeypatch, 3_600_000_000)
+    monkeypatch.setattr(bw.repo, "update_field", lambda field, value: False)
+
+    ok, notice = await appearance_service.install_video(mp4_bytes())
+
+    assert ok is False
+    assert "accounting is unavailable" in notice.lower()
+    assert "nothing was uploaded or changed" in notice.lower()
+    assert store.objects == {}
+    assert settings_service.appearance_preview_image_key() == ""
+
+
+@pytest.mark.asyncio
+async def test_appearance_upload_keeps_large_transfer_concurrency_limit(
+    store, clients, monkeypatch, policy_store,
+):
+    helper, self_client = clients
+    _install_policy(monkeypatch, 3_600_000_000)
+    data = mp4_bytes(pad=9 * 1024 * 1024)
+    await _install_video(store, data)
+    token = bw.acquire_large_transfer_slot("telegram_media", len(data))
+    assert token is not None
+    try:
+        with pytest.raises(bw.OutboundTransferBusyError):
+            with bw.appearance_preview_scope():
+                with bw.large_transfer_slot("telegram_media", len(data)):
+                    pass
+        built = await appearance_service.apply_to_inline_results(
+            "menu", "", [render("LifeOS", "Choose a category:", [])]
+        )
+    finally:
+        bw.release_large_transfer_slot(token)
+    assert isinstance(built[0].send_message, types.InputBotInlineMessageText)
+    assert helper.uploaded == []
+    assert self_client.sends == []
+    assert bw.large_transfers_in_flight() == 0
+    assert policy_store["state"]["monthly"]["bytes"] == len(data)

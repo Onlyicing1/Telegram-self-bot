@@ -5591,7 +5591,10 @@ is shown ABOVE that live content rather than replacing it.
   (`MAX_VIDEO_BYTES = 2 GiB`). Delivery is either a direct server-cache upload
   or a Telegram file-ID/document-reference result saved to the owner's Saved
   Messages (`APPEARANCE_VIDEO_DELIVERY`); a media failure replaces the panel
-  with a working text panel.
+  with a working text panel. Owner-initiated preview uploads use the narrow
+  `appearance_preview_scope` exception for staged percentage tiers only; the
+  hard limit, daily limit, concurrency, fail-closed accounting and ledger stay
+  enforced.
 - **Reset (`reset_header` / `reset_page_text`)** writes `''` or drops the page
   entry; it does not touch the preview image or the gallery.
 

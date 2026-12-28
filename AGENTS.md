@@ -274,8 +274,13 @@ layer — an execution interface, never just a text response.
   selected media REPLACES the panel message through
   `PanelLifecycleManager.replace_panel` (create first, delete the old message
   after), and any media-delivery failure falls back to a working text panel.
-  The Helper Bot is the only editor of this panel. See §31.3 part 15 of
-  `DATABASE_ARCHITECTURE.md` and `IMPLEMENTATION_REPORT.md`.
+  Owner-initiated preview uploads use a narrow staged-bandwidth exception
+  (`appearance_preview_scope`) covering only the gallery Storage write and the
+  single-video Telegram upload; unrelated upload classes stay restricted, and
+  the 4 GB hard limit, daily limit, large-transfer concurrency, fail-closed
+  accounting and ledger recording remain enforced. The Helper Bot is the only
+  editor of this panel. See §31.3 part 15 of `DATABASE_ARCHITECTURE.md` and
+  `IMPLEMENTATION_REPORT.md`.
 
 Actions (`action:*`), panels (`panel:*`), and inputs (`input:*`) are registered
 through `backend/helper` registries and dispatched by `panels._callback_router`.

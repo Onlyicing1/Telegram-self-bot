@@ -110,7 +110,9 @@ Intended behavior (all on the EXISTING governor and lifecycle):
   user-initiated Deep Save → Saved Messages exception bypasses only the staged
   percentage tiers (single saves and albums), while the 4 GB hard limit, daily
   limit, large-transfer slot, fail-closed accounting and ledger recording remain
-  enforced;
+  enforced; a similarly narrow scoped exception keeps owner-initiated Appearance
+  preview image/video uploads usable at the 90% tier, with the same retained
+  limits and no exemption for unrelated upload classes;
 - text and owner control paths remain exempt and prioritized;
 - a large governed upload (≥ 8 MiB) now holds a process-wide slot for its whole
   duration, so two large uploads cannot run concurrently; the second is refused
@@ -1190,10 +1192,21 @@ and album), with the independent 4 GB monthly hard limit, daily limit,
 large-transfer concurrency, fail-closed accounting and ledger attribution
 preserved.
 
+Appearance preview uploads (gallery Storage write and the single-video Telegram
+upload for both delivery methods) now have a narrow scoped staged-bandwidth
+exception through `appearance_preview_scope()`, following the same pattern as
+Deep Save. It bypasses only the staged percentage tiers inside the explicit
+Appearance upload scope; unrelated Telegram media, provider, storage, reupload,
+file, forward, bulk and automatic uploads stay restricted, and the 4 GB monthly
+hard limit, daily limit, large-transfer concurrency, trusted-measurement checks,
+fail-closed accounting and ledger recording remain enforced. Refusals return a
+bounded actionable message and do not mutate the gallery or selection.
+
 Still required (Stage 2): live Telegram verification of image/video preview
 rendering, video playback, file-reference retention/expiry and keyboard
-preservation on current clients; optional strict-write hardening for the
-remaining panel settings.
+preservation on current clients; live verification of an Appearance upload at
+the 90% tier and real Render egress accounting; optional strict-write hardening
+for the remaining panel settings.
 
 Explicitly out of scope: a generated default image, web-dashboard upload,
 multiple selected images, per-page preview images, scheduled rotation, or any
