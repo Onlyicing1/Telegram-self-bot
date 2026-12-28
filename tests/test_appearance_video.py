@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from telethon.tl import types
+from telethon.tl import functions, types
 
 from backend.bot.handlers import appearance
 from backend.helper import client as helper_client_mod
@@ -212,7 +212,6 @@ def _fresh(monkeypatch):
         "RENDER_EXTERNAL_URL",
         "APPEARANCE_MEDIA_BUCKET",
         "ARCHIVE_MEDIA_BUCKET",
-        "APPEARANCE_VIDEO_DELIVERY",
     ):
         monkeypatch.delenv(name, raising=False)
     row: dict = {}
@@ -245,11 +244,9 @@ class _FakeHelper:
         self.uploaded: list[tuple[str | None, bytes]] = []
         self.requests: list = []
         self.fetched: list[tuple[int, list[int]]] = []
+        self.doc_counter = 9000
         self.bot_document = SimpleNamespace(
             id=9001, access_hash=111, file_reference=b"bot-server-ref"
-        )
-        self.relay_document = SimpleNamespace(
-            id=9002, access_hash=333, file_reference=b"bot-relay-ref"
         )
 
     async def upload_file(self, file, file_name=None, **kwargs):
@@ -257,49 +254,39 @@ class _FakeHelper:
         if self.fail_upload:
             raise RuntimeError("upload refused")
         self.uploaded.append((file_name, file.read()))
-        return types.InputFileBig(id=1, parts=1, name=file_name or "x")
+        return types.InputFileBig(id=len(self.uploaded), parts=1, name=file_name or "x")
 
     async def __call__(self, request):
         await asyncio.sleep(0)
+        if self.fail_upload:
+            raise RuntimeError("upload refused")
         self.requests.append(request)
-        return SimpleNamespace(document=self.bot_document)
-
-    async def get_messages(self, entity, ids):
-        await asyncio.sleep(0)
-        self.fetched.append((entity, list(ids)))
-        return [SimpleNamespace(
-            id=ids[0],
-            media=SimpleNamespace(document=self.relay_document),
-        )]
+        self.doc_counter += 1
+        document = SimpleNamespace(
+            id=self.doc_counter,
+            access_hash=100 + self.doc_counter,
+            file_reference=f"helper-doc-{self.doc_counter}".encode(),
+            dc_id=2,
+        )
+        self.bot_document = document
+        return SimpleNamespace(document=document)
 
 
 class _FakeSelf:
-    def __init__(self, *, fail_forward: bool = False, fail_send: bool = False):
-        self.fail_forward = fail_forward
-        self.fail_send = fail_send
-        self.sends: list[tuple[str, bytes, dict]] = []
-        self.forwards: list[tuple[str, int]] = []
+    """Owner client: records any forbidden media send/forward for assertions."""
+
+    def __init__(self):
+        self.sends: list[tuple] = []
+        self.forwards: list[tuple] = []
         self.deletes: list[tuple[str, list[int]]] = []
-        self.owner_document = SimpleNamespace(
-            id=8001, access_hash=222, file_reference=b"owner-ref"
-        )
 
     async def send_file(self, entity, file, **kwargs):
-        await asyncio.sleep(0)
-        if self.fail_send:
-            raise RuntimeError("send refused")
-        self.sends.append((entity, file.read(), kwargs))
-        return SimpleNamespace(
-            id=555,
-            media=SimpleNamespace(document=self.owner_document),
-        )
+        self.sends.append((entity, file, kwargs))
+        raise AssertionError("Appearance must not send media to any chat")
 
     async def forward_messages(self, entity, message_ids):
-        await asyncio.sleep(0)
-        if self.fail_forward:
-            raise RuntimeError("forward refused")
         self.forwards.append((entity, message_ids))
-        return SimpleNamespace(id=777)
+        raise AssertionError("Appearance must not forward or relay media")
 
     async def delete_messages(self, entity, ids):
         self.deletes.append((entity, list(ids)))
@@ -436,8 +423,8 @@ async def test_server_cache_upload_builds_video_result_and_reuses_cache(
     assert result.type == "video"
     assert isinstance(result.document, types.InputDocument)
     assert result.document.id == 9001
-    assert result.document.access_hash == 111
-    assert result.document.file_reference == b"bot-server-ref"
+    assert result.document.access_hash == 9101
+    assert result.document.file_reference == b"helper-doc-9001"
     caption = result.send_message.message
     assert "Choose a category:" in caption
     assert "LifeOS" in caption
@@ -445,18 +432,23 @@ async def test_server_cache_upload_builds_video_result_and_reuses_cache(
     assert result.send_message.reply_markup is not None
     assert second[0].document.id == 9001
 
-    # One Helper upload and one Saved Messages save at selection; repeated
-    # panel renders reuse the reference with no download or upload.
+    # One direct Helper Bot upload at selection; repeated panel renders reuse
+    # the prepared reference with no upload, download, chat send or Saved
+    # Messages copy.
     assert len(helper.uploaded) == 1
     assert helper.uploaded[0][1] == data  # original bytes uploaded untouched
     assert store.downloads == 0  # the just-uploaded bytes were used, not re-downloaded
     assert appearance_service.cached_video_document(version) == result.document
-    assert len(self_client.sends) == 1
-    assert self_client.sends[0][0] == "me"
-    assert self_client.sends[0][1] == data
+    assert self_client.sends == []
+    assert self_client.forwards == []
 
-    # The uploaded media keeps the original resolution/duration attributes.
-    media = helper.requests[0].media
+    # The Telegram request is the documented direct bot upload: InputPeerEmpty
+    # for bots, uploaded video document, and no chat message is created.
+    request = helper.requests[0]
+    assert isinstance(request, functions.messages.UploadMediaRequest)
+    assert isinstance(request.peer, types.InputPeerEmpty)
+    assert isinstance(request.media, types.InputMediaUploadedDocument)
+    media = request.media
     video_attr = next(
         a for a in media.attributes if isinstance(a, types.DocumentAttributeVideo)
     )
@@ -480,76 +472,43 @@ async def test_server_cache_upload_is_single_flight(store, clients):
     assert len(helper.uploaded) == 1
 
 
-# ── delivery method 2: Telegram file-ID (Saved Messages relay) ──────────────
+# ── reference reuse, rejection refresh and bounded error ─────────────────────
 
 @pytest.mark.asyncio
-async def test_telegram_file_id_method_uses_bot_scoped_document_and_reuses_it(
-    store, clients, monkeypatch,
+async def test_repeated_render_reuses_helper_document_without_saved_messages(
+    store, clients,
 ):
     helper, self_client = clients
-    monkeypatch.setenv(
-        "APPEARANCE_VIDEO_DELIVERY",
-        appearance_service.VIDEO_DELIVERY_TELEGRAM_FILE_ID,
-    )
-    data = mp4_bytes()
-    version = await _install_video(store, data)
-
-    built = await appearance_service.apply_to_inline_results(
+    await _install_video(store)
+    first = await appearance_service.apply_to_inline_results(
         "menu", "", [render("LifeOS", "Choose a category:", [])]
     )
-    result = built[0]
-    assert result.type == "video"
-    # The result uses the HELPER BOT's document, never the owner's access hash.
-    assert result.document.id == 9002
-    assert result.document.access_hash == 333
-    assert result.document.file_reference == b"bot-relay-ref"
-    assert helper.uploaded == []  # no Helper Bot upload under this method
-    assert store.downloads == 0
-
-    # Saved Messages received the original bytes, the relay was cleaned up,
-    # and the saved message itself was NOT deleted.
-    assert len(self_client.sends) == 1
-    entity, sent_bytes, kwargs = self_client.sends[0]
-    assert entity == "me"
-    assert sent_bytes == data
-    assert kwargs["mime_type"] == "video/mp4"
-    assert self_client.forwards == [("TestHelperBot", 555)]
-    assert helper.fetched == [(OWNER, [777])]
-    assert ("TestHelperBot", [777]) in self_client.deletes
-    assert ("TestHelperBot", [555]) not in self_client.deletes
-
-    # A second render reuses the cached bot document with no new upload,
-    # forward, or download.
     again = await appearance_service.apply_to_inline_results(
         "menu", "", [render("LifeOS", "Choose a category:", [])]
     )
-    assert again[0].document.id == 9002
-    assert len(self_client.sends) == 1
-    assert len(self_client.forwards) == 1
+    assert first[0].type == "video" and again[0].type == "video"
+    assert first[0].document.id == 9001
+    assert again[0].document.id == 9001
+    assert len(helper.uploaded) == 1
     assert store.downloads == 0
-    assert appearance_service.cached_video_document(
-        version, appearance_service.VIDEO_DELIVERY_TELEGRAM_FILE_ID
-    ) == result.document
+    assert self_client.sends == []
+    assert self_client.forwards == []
 
 
 @pytest.mark.asyncio
-async def test_file_id_refresh_reuses_saved_message_without_reuploading(
-    store, clients, monkeypatch,
+async def test_rejected_reference_refreshes_via_direct_upload_without_chat_message(
+    store, clients,
 ):
     helper, self_client = clients
-    monkeypatch.setenv(
-        "APPEARANCE_VIDEO_DELIVERY",
-        appearance_service.VIDEO_DELIVERY_TELEGRAM_FILE_ID,
-    )
     await _install_video(store)
-    await appearance_service.apply_to_inline_results(
+    first = await appearance_service.apply_to_inline_results(
         "menu", "", [render("LifeOS", "Choose a category:", [])]
     )
-    assert len(self_client.sends) == 1
+    assert first[0].document.id == 9001
 
-    # Telegram rejected the bot's cached file reference: drop the document but
-    # keep the Saved Messages reference. The inline-query path must NOT refresh
-    # media; it answers the working text panel.
+    # Telegram rejected the cached reference: the inline path does NOT upload
+    # and does NOT silently present a plain text panel; it says the video is
+    # not attached.
     appearance_service.invalidate_video_delivery()
     fallback = await appearance_service.apply_to_inline_results(
         "menu", "", [render("LifeOS", "Choose a category:", [])]
@@ -557,40 +516,56 @@ async def test_file_id_refresh_reuses_saved_message_without_reuploading(
     assert fallback[0].type != "video"
     assert isinstance(fallback[0].send_message, types.InputBotInlineMessageText)
     assert appearance_service.contains_media_result(fallback) is False
+    assert "Video preview is not attached" in fallback[0].send_message.message
+    assert len(helper.uploaded) == 1  # inline path performed no upload
 
-    # Bounded preparation outside the inline-query window refreshes by
-    # forwarding the SAME saved message again, without re-uploading bytes.
+    # Refresh outside the inline window re-uploads directly to the Helper Bot;
+    # no chat message, Saved Messages copy, forward or relay is created.
     assert await appearance_service.prepare_video_delivery() is True
     refreshed = await appearance_service.apply_to_inline_results(
         "menu", "", [render("LifeOS", "Choose a category:", [])]
     )
     assert refreshed[0].type == "video"
     assert refreshed[0].document.id == 9002
-    assert len(self_client.sends) == 1  # same bytes were NOT uploaded again
-    assert len(self_client.forwards) == 2
-    assert store.downloads == 0
+    assert len(helper.uploaded) == 2
+    assert self_client.sends == []
+    assert self_client.forwards == []
+    assert self_client.deletes == []
 
 
 @pytest.mark.asyncio
-async def test_file_id_relay_failure_falls_back_to_server_cache(
-    store, clients, monkeypatch,
+async def test_direct_upload_failure_gives_bounded_error_and_recovers(
+    store, clients,
 ):
     helper, self_client = clients
-    self_client.fail_forward = True
-    monkeypatch.setenv(
-        "APPEARANCE_VIDEO_DELIVERY",
-        appearance_service.VIDEO_DELIVERY_TELEGRAM_FILE_ID,
-    )
-    await _install_video(store)
+    helper.fail_upload = True
+    ok, notice = await appearance_service.install_video(mp4_bytes())
+    assert ok is True
+    assert "Video preview is not attached" in notice
+    assert settings_service.set_appearance_preview_enabled(True) is True
 
     built = await appearance_service.apply_to_inline_results(
         "menu", "", [render("LifeOS", "Choose a category:", [])]
     )
+    message = built[0].send_message
+    assert isinstance(message, types.InputBotInlineMessageText)
+    assert "Video preview is not attached" in message.message
+    assert message.reply_markup is not None
+    assert appearance_service.contains_media_result(built) is False
+    assert helper.uploaded == []
+    assert self_client.sends == []
+    assert self_client.forwards == []
 
-    assert built[0].type == "video"
-    assert built[0].document.id == 9001  # helper-bot server-cache document
+    helper.fail_upload = False
+    assert await appearance_service.prepare_video_delivery() is True
+    recovered = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [])]
+    )
+    assert recovered[0].type == "video"
+    assert recovered[0].document.id == 9001
     assert len(helper.uploaded) == 1
-    assert len(self_client.sends) == 1  # saved copy remains in Saved Messages
+    assert self_client.sends == []
+    assert self_client.forwards == []
 
 
 # ── failure -> working text panel; stale cache; transitions ─────────────────
@@ -615,10 +590,13 @@ async def test_all_video_delivery_failure_falls_back_to_working_text_panel(
     assert isinstance(message, types.InputBotInlineMessageText)
     assert "LifeOS" in message.message
     assert "Choose a category:" in message.message
+    assert "Video preview is not attached" in message.message
     assert "https://" not in message.message
     assert message.no_webpage is True
     assert message.reply_markup is not None
     assert appearance_service.contains_media_result(built) is False
+    assert self_client.sends == []
+    assert self_client.forwards == []
 
 
 @pytest.mark.asyncio
@@ -837,58 +815,33 @@ async def test_server_cache_video_delivery_works_at_90_percent_tier(
     assert built[0].type == "video"
     assert built[0].document.id == 9001
     assert helper.uploaded and helper.uploaded[0][1] == data
-    assert len(self_client.sends) == 1  # Saved Messages copy made at selection
-    assert self_client.sends[0][0] == "me"
-    # Storage upload + Saved Messages save + Helper upload.
-    assert policy_store["state"]["monthly"]["bytes"] == 3 * len(data)
+    assert self_client.sends == []
+    assert self_client.forwards == []
+    # Storage upload + one direct Helper Bot upload; no Saved Messages copy.
+    assert policy_store["state"]["monthly"]["bytes"] == 2 * len(data)
 
 
 @pytest.mark.asyncio
-async def test_file_id_video_delivery_works_at_90_percent_tier(
+async def test_direct_video_refresh_works_at_90_percent_tier(
     store, clients, monkeypatch, policy_store,
 ):
     helper, self_client = clients
-    monkeypatch.setenv(
-        "APPEARANCE_VIDEO_DELIVERY",
-        appearance_service.VIDEO_DELIVERY_TELEGRAM_FILE_ID,
-    )
     _install_policy(monkeypatch, 3_600_000_000)
     data = mp4_bytes()
     await _install_video(store, data)
 
+    appearance_service.invalidate_video_delivery()
+    assert await appearance_service.prepare_video_delivery() is True
     built = await appearance_service.apply_to_inline_results(
         "menu", "", [render("LifeOS", "Choose a category:", [])]
     )
 
     assert built[0].type == "video"
     assert built[0].document.id == 9002
-    assert len(self_client.sends) == 1
-    assert helper.uploaded == []
-    assert policy_store["state"]["monthly"]["bytes"] == 2 * len(data)
-
-
-@pytest.mark.asyncio
-async def test_file_id_fallback_to_server_cache_still_works_at_90_percent_tier(
-    store, clients, monkeypatch, policy_store,
-):
-    helper, self_client = clients
-    self_client.fail_forward = True
-    monkeypatch.setenv(
-        "APPEARANCE_VIDEO_DELIVERY",
-        appearance_service.VIDEO_DELIVERY_TELEGRAM_FILE_ID,
-    )
-    _install_policy(monkeypatch, 3_600_000_000)
-    data = mp4_bytes()
-    await _install_video(store, data)
-
-    built = await appearance_service.apply_to_inline_results(
-        "menu", "", [render("LifeOS", "Choose a category:", [])]
-    )
-
-    assert built[0].type == "video"
-    assert built[0].document.id == 9001
-    assert len(helper.uploaded) == 1
-    assert len(self_client.sends) == 1
+    assert len(helper.uploaded) == 2
+    assert self_client.sends == []
+    assert self_client.forwards == []
+    # Initial Storage upload + initial direct upload + refreshed direct upload.
     assert policy_store["state"]["monthly"]["bytes"] == 3 * len(data)
 
 
@@ -1069,11 +1022,13 @@ async def test_appearance_upload_keeps_large_transfer_concurrency_limit(
             "menu", "", [render("LifeOS", "Choose a category:", [])]
         )
         assert isinstance(built[0].send_message, types.InputBotInlineMessageText)
+        assert "Video preview is not attached" in built[0].send_message.message
         assert appearance_service.contains_media_result(built) is False
     finally:
         bw.release_large_transfer_slot(token)
     assert helper.uploaded == []
     assert self_client.sends == []
+    assert self_client.forwards == []
     assert bw.large_transfers_in_flight() == 0
     assert policy_store["state"]["monthly"]["bytes"] == len(data)
 

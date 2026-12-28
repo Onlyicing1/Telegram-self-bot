@@ -600,15 +600,20 @@ def register_inline_handler(helper_client, owner_id: int) -> None:
                 media_is_video = any(
                     getattr(r, "type", "") == "video" for r in built
                 )
-                try:
-                    from backend.services import appearance_service
-
-                    if media_is_video:
-                        appearance_service.invalidate_video_delivery()
-                        appearance_service.note_built(panel_id, ("text", ""))
-                except Exception:  # noqa: BLE001 — fallback must still answer
-                    pass
                 fallback = text_fallback_results(text_results)
+                appearance_module = None
+                if media_is_video:
+                    try:
+                        from backend.services import appearance_service as appearance_module
+
+                        appearance_module.invalidate_video_delivery()
+                        appearance_module.note_built(panel_id, ("text", ""))
+                        composed = await appearance_module.apply_to_inline_results(
+                            panel_id, extra, text_results
+                        )
+                        fallback = text_fallback_results(_sanitize_results(composed))
+                    except Exception:  # noqa: BLE001 — fallback must still answer
+                        fallback = text_fallback_results(text_results)
                 await event.answer(fallback)
                 record_inline_answer(
                     panel_id,
@@ -619,21 +624,13 @@ def register_inline_handler(helper_client, owner_id: int) -> None:
                         "the panel was delivered as text"
                     ),
                 )
-                try:
-                    from backend.services import appearance_service
-
-                    if media_is_video:
-                        appearance_service.schedule_video_repair()
-                except Exception:  # noqa: BLE001 — repair is best effort
-                    pass
+                if media_is_video and appearance_module is not None:
+                    try:
+                        appearance_module.schedule_video_repair()
+                    except Exception:  # noqa: BLE001 — refresh is best effort
+                        pass
             else:
                 record_inline_answer(panel_id, built, ok=True)
-                try:
-                    from backend.services import appearance_service
-
-                    appearance_service.schedule_video_repair()
-                except Exception:  # noqa: BLE001 — repair is best effort
-                    pass
         except Exception as exc:
             logger.exception("Inline router error for panel '%s'", panel_id)
             record_inline_answer(

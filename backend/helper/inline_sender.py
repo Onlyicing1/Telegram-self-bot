@@ -71,29 +71,17 @@ async def send_inline_panel(self_client, chat_id: int, query: str) -> bool:
         if settings_service.is_reuse_existing_panel():
             reused = await lifecycle.try_reuse_panel(chat_id, panel_id, extra)
             if reused:
-                _schedule_video_repair()
                 return True
 
         success, msg_chat_id, msg_id = await lifecycle.create_panel(
             chat_id, panel_id, extra
         )
 
-    _schedule_video_repair()
     logger.info(
         "[PANEL] send_inline_panel query='%s' chat=%s msg=%s success=%s",
         query, msg_chat_id, msg_id, success,
     )
     return success
-
-
-def _schedule_video_repair() -> None:
-    """Recover a missing video reference outside the inline-query window."""
-    try:
-        from backend.services import appearance_service
-
-        appearance_service.schedule_video_repair()
-    except Exception:  # noqa: BLE001 — panel creation already succeeded
-        pass
 
 
 def register_input_listener(self_client, owner_id: int) -> None:

@@ -11,9 +11,8 @@ Three independent areas, all stored on the EXISTING singleton settings row
   ``MAX_GALLERY_IMAGES`` original images and videos in one private Supabase
   Storage bucket, and the durable key of the ONE selected item. Images are
   delivered as inline photo results; videos are delivered as inline video
-  document results through one of two Telegram delivery methods (server-cache
-  upload through the Helper Bot, or the document identifier obtained from a
-  Saved Messages copy).
+  document results using a Helper-Bot-owned document obtained through a direct
+  ``messages.uploadMedia`` upload (no chat message is created anywhere).
 
 Composition happens at the panel render boundary: ``panels._handle_panel``
 for callback navigation and ``inline_engine._inline_router`` for the initial
@@ -160,8 +159,6 @@ MAX_VIDEO_MB = 2048
 MAX_VIDEO_BYTES = 2 * 1024 * 1024 * 1024
 VIDEO_CACHE_BUDGET_BYTES = 128 * 1024 * 1024
 MAX_VIDEO_DOCUMENTS = 8
-VIDEO_DELIVERY_SERVER_CACHE = "server_cache"
-VIDEO_DELIVERY_TELEGRAM_FILE_ID = "telegram_file_id"
 _VIDEO_UPLOAD_TIMEOUT_S = 1800.0
 
 #: Telegram's media-caption ceiling. A composed panel above it is delivered as
@@ -430,18 +427,51 @@ def _distinct_fragments(fragments: list[str]) -> list[str]:
     return distinct
 
 
-def with_preview(panel_id: str, extra: str, title: str, body: str) -> tuple[str, str]:
-    """Compose the view's TEXT only; the image travels as the message's media.
+def video_attachment_notice(version: str | None = None) -> str:
+    """Bounded, user-facing error when video preview is enabled but not attached.
 
-    This function used to append the versioned ``/appearance/preview/<version>``
-    URL to the body. Telegram then rendered its own web-page preview card of
-    that page (the Render hostname and the Guide site's title/description)
-    instead of the owner's image — the reported defect. No URL is composed
-    here any more: the selected image is sent as the inline result's PHOTO and
-    this text becomes its caption, so a panel is either genuine media with a
-    caption or genuine text, never a link.
+    Returned only for the selected video when no usable Helper-owned document
+    is cached. It never contains exception text, ids or credentials.
     """
-    return compose_text(panel_id, extra, title, body)
+    target = version or preview_version()
+    key = settings_service.appearance_preview_image_key()
+    if (
+        not target
+        or not key
+        or selected_media_kind() != "video"
+        or _visible_video_document(target, key) is not None
+    ):
+        return ""
+    reason = _VIDEO_ERRORS.get(target) or (
+        "the Helper Bot has no prepared video upload yet."
+    )
+    return (
+        f"{sym.STATE_WARNING} Video preview is not attached: {reason} "
+        "Open Appearance → Preview Image & Video and select the video again to retry."
+    )
+
+
+def with_preview(panel_id: str, extra: str, title: str, body: str) -> tuple[str, str]:
+    """Compose the view's TEXT only; the image/video travels as panel media.
+
+    No URL is ever composed into the text: an image is the inline result's
+    PHOTO, and a video is its Helper-owned document. A video that is enabled
+    but not attached is never presented as a silent text-only success — the
+    view carries one clear, bounded error line instead.
+    """
+    composed_title, composed_body = compose_text(panel_id, extra, title, body)
+    if (
+        is_eligible(panel_id)
+        and not extra
+        and preview_active()
+        and selected_media_kind() == "video"
+    ):
+        notice = video_attachment_notice()
+        if notice:
+            composed_body = (
+                f"{composed_body}\n\n{notice}" if composed_body else notice
+            )
+    return composed_title, composed_body
 
 
 async def apply_to_inline_results(panel_id: str, extra: str, results: list) -> list:
@@ -453,15 +483,15 @@ async def apply_to_inline_results(panel_id: str, extra: str, results: list) -> l
     composition is used for the first render and every later callback edit.
 
     When a preview is genuinely deliverable, the result is REBUILT as a photo
-    result whose ``send_message`` is a media message: Telegram fetches the
-    selected image itself and shows it as the message's photo with this text as
-    its caption. The image URL is an API parameter, never message text, so no
-    link and no web-page card can appear.
+    or video media result whose ``send_message`` carries the panel's keyboard:
+    the media and the interactive panel are the SAME message. The inline-query
+    path only reads the already-prepared memory reference; it never uploads or
+    downloads media here.
 
-    Anything that makes media impossible (preview off, no selected image, the
-    selected object unreadable, or a caption above Telegram's limit) falls back
-    to the plain TEXT result with web-page previews suppressed — never to a URL
-    in the message.
+    Anything that makes media impossible (preview off, no selected media, an
+    unreadable object, or a caption above Telegram's limit) falls back to the
+    plain TEXT result with web-page previews suppressed. For an enabled video
+    whose direct attachment failed, the text carries a bounded error notice.
     """
     if not is_eligible(panel_id) or extra or not results:
         return results
@@ -471,18 +501,13 @@ async def apply_to_inline_results(panel_id: str, extra: str, results: list) -> l
     preview_on = preview_active()
     image_ready: bool | None = None
     video_document = None
-    video_missing = False
     if preview_on and version and kind == "video":
         key = settings_service.appearance_preview_image_key()
-        # MEMORY ONLY. Preparation/downloads/uploads/relays belong to
-        # selection and to the bounded background repair, never to the inline
-        # query response window.
         video_document = _visible_video_document(version, key)
-        video_missing = video_document is None
         if video_document is None:
             logger.info(
                 "[APPEARANCE] video result unavailable for panel='%s' "
-                "version=%s — answering with text fallback",
+                "version=%s — answering with bounded error text",
                 panel_id, version,
             )
     built_state: tuple[str, str] = ("text", "")
@@ -521,11 +546,6 @@ async def apply_to_inline_results(panel_id: str, extra: str, results: list) -> l
                 )
                 built_state = ("video", version)
                 continue
-        if video_missing:
-            composed = (
-                f"{composed}\n\n"
-                "_Preview video is not ready yet; showing the text panel._"
-            )
         message.message = composed
         if hasattr(message, "no_webpage"):
             message.no_webpage = True
@@ -679,25 +699,6 @@ def selected_media_kind() -> str:
     return media_kind_for_key(settings_service.appearance_preview_image_key())
 
 
-def video_delivery_preference() -> str:
-    """The preferred video delivery method (override via environment)."""
-    value = (os.getenv("APPEARANCE_VIDEO_DELIVERY") or "").strip().lower()
-    if value == VIDEO_DELIVERY_TELEGRAM_FILE_ID:
-        return VIDEO_DELIVERY_TELEGRAM_FILE_ID
-    return VIDEO_DELIVERY_SERVER_CACHE
-
-
-def video_delivery_order() -> tuple[str, ...]:
-    """Both independent methods in preference order, with fallback."""
-    preferred = video_delivery_preference()
-    other = (
-        VIDEO_DELIVERY_SERVER_CACHE
-        if preferred == VIDEO_DELIVERY_TELEGRAM_FILE_ID
-        else VIDEO_DELIVERY_TELEGRAM_FILE_ID
-    )
-    return (preferred, other)
-
-
 def preview_active() -> bool:
     """True only when a genuine preview can be rendered right now.
 
@@ -727,6 +728,9 @@ def preview_status() -> dict[str, Any]:
         "public_base": bool(public_base_url()),
         "storage": storage_available(),
         "mode": kind if preview_active() and kind else "text",
+        "video_error": (
+            video_attachment_notice() if enabled and kind == "video" else ""
+        ),
         "max_images": MAX_GALLERY_IMAGES,
     }
 
@@ -927,6 +931,7 @@ def reset_delivery_state() -> None:
     _READY_VALUE = False
     _READY_ERROR = False
     _VIDEO_FAILED.clear()
+    _VIDEO_ERRORS.clear()
     _video_repair_task = None
     appearance_media_refs.reset_state()
     forget_image_cache()
@@ -1441,10 +1446,7 @@ async def select_image(token: str) -> tuple[bool, str]:
         notice = f"{sym.OP_SAVE} That image is already the preview."
         if selected_media_kind() == "video":
             if not await prepare_video_delivery():
-                notice += (
-                    f" {sym.STATE_WARNING} Telegram video delivery is not ready; "
-                    "panels stay text-only until it can be prepared."
-                )
+                notice += " " + video_attachment_notice()
         return True, notice
     if not settings_service.set_appearance_preview_image_key(entry["key"]):
         return False, (
@@ -1456,10 +1458,7 @@ async def select_image(token: str) -> tuple[bool, str]:
     notice = f"{sym.OP_SAVE} Preview image selected. Existing images were kept."
     if selected_media_kind() == "video":
         if not await prepare_video_delivery():
-            notice += (
-                f" {sym.STATE_WARNING} Telegram video delivery is not ready; "
-                "panels stay text-only until it can be prepared."
-            )
+            notice += " " + video_attachment_notice()
     return True, notice
 
 
@@ -2197,40 +2196,32 @@ async def install_video(data: bytes, declared_mime: str = "") -> tuple[bool, str
     )
     if selected_media_kind() == "video":
         if not await prepare_video_delivery():
-            notice += (
-                f" {sym.STATE_WARNING} Telegram video delivery is not ready; "
-                "panels stay text-only until it can be prepared."
-            )
+            notice += " " + video_attachment_notice()
     return True, notice
 
 
-# ── Video delivery methods ───────────────────────────────────────────────────
+# ── Video delivery (direct Helper Bot upload) ────────────────────────────────
 #
-# Two independent delivery paths produce a bot-scoped InputDocument for the
-# inline result. A Telegram document access hash and file reference are scoped
-# to the account that received them, so the owner client's document and the
-# helper bot's document are NEVER treated as interchangeable:
+# A Telegram document access hash and file reference are scoped to the client
+# that obtained them. The Helper Bot is therefore the only client that uploads
+# and uses the preview video: it sends the original bytes directly through
+# messages.uploadMedia(peer=InputPeerEmpty(), ...) — the peer Telegram documents
+# for bots — which returns a bot-owned Document WITHOUT creating any message in
+# any chat. That document (id/access_hash/file_reference) becomes the inline
+# result's InputDocument.
 #
-# 1. server_cache — the Helper Bot uploads the original bytes from the
-#    server-side cache through messages.uploadMedia and the returned bot
-#    Document becomes the InputDocument. No owner message is created.
-#
-# 2. telegram_file_id — the owner client saves the original bytes to Saved
-#    Messages ("me"), then forwards that saved message to the Helper Bot and
-#    the Helper Bot fetches its own Document from that forward. The bot's
-#    Document (id/access_hash/file_reference) is the inline result's document;
-#    the saved message stays in the owner's Saved Messages. Subsequent renders
-#    reuse the cached bot Document, and a stale document can be refreshed by
-#    forwarding the SAME saved message again without re-uploading the bytes.
+# Preparation is single-flight and runs at selection/enable time or in the
+# bounded background refresh after Telegram rejects a stale reference. Menu and
+# the inline-query handler only read the in-memory/persisted reference, so a
+# slow upload never sits inside Telegram's short inline window.
 
 _VIDEO_BYTES: dict[str, bytes] = {}
-_VIDEO_DOCUMENTS: dict[tuple[str, str], dict[str, Any]] = {}
+_VIDEO_DOCUMENTS: dict[str, dict[str, Any]] = {}
 _VIDEO_LOCKS: dict[str, asyncio.Lock] = {}
-_SAVED_VIDEO_MESSAGES: dict[str, dict[str, Any]] = {}
 _VIDEO_FAILED: set[str] = set()
+_VIDEO_ERRORS: dict[str, str] = {}
 _video_repair_task: asyncio.Task | None = None
-_VIDEO_SELECTION_TIMEOUT_S = _VIDEO_UPLOAD_TIMEOUT_S
-_VIDEO_REPAIR_TIMEOUT_S = 180.0
+_VIDEO_REFRESH_TIMEOUT_S = _VIDEO_UPLOAD_TIMEOUT_S + 60.0
 
 
 def _video_lock(version: str) -> asyncio.Lock:
@@ -2241,20 +2232,33 @@ def _video_lock(version: str) -> asyncio.Lock:
     return lock
 
 
+def _set_video_error(version: str, reason: str) -> None:
+    if not version:
+        return
+    _VIDEO_ERRORS.clear()
+    _VIDEO_ERRORS[version] = str(reason or "")[:160]
+
+
+def _clear_video_error(version: str = "") -> None:
+    if version:
+        _VIDEO_ERRORS.pop(version, None)
+    else:
+        _VIDEO_ERRORS.clear()
+
+
 def _forget_video_state(version: str = "") -> None:
     if version:
         _VIDEO_BYTES.pop(version, None)
         _VIDEO_LOCKS.pop(version, None)
         _VIDEO_FAILED.discard(version)
-        for key in [key for key in _VIDEO_DOCUMENTS if key[0] == version]:
-            _VIDEO_DOCUMENTS.pop(key, None)
-        _SAVED_VIDEO_MESSAGES.pop(version, None)
+        _VIDEO_ERRORS.pop(version, None)
+        _VIDEO_DOCUMENTS.pop(version, None)
         return
     _VIDEO_BYTES.clear()
     _VIDEO_DOCUMENTS.clear()
     _VIDEO_LOCKS.clear()
-    _SAVED_VIDEO_MESSAGES.clear()
     _VIDEO_FAILED.clear()
+    _VIDEO_ERRORS.clear()
 
 
 def cached_video_bytes() -> int:
@@ -2272,56 +2276,47 @@ def _visible_video_document(version: str, key: str):
         or version in _VIDEO_FAILED
     ):
         return None
-    for candidate in video_delivery_order():
-        entry = _VIDEO_DOCUMENTS.get((version, candidate))
-        if entry and entry.get("document") is not None:
-            return entry["document"]
-    return appearance_media_refs.helper_document_for(version, key)
+    entry = _VIDEO_DOCUMENTS.get(version)
+    if entry and entry.get("document") is not None:
+        return entry["document"]
+    return appearance_media_refs.document_for(version, key)
 
 
-def cached_video_document(
-    version: str | None = None, method: str | None = None,
-):
-    """The cached or persisted bot-scoped InputDocument, if any."""
+def cached_video_document(version: str | None = None):
+    """The cached or persisted Helper-owned InputDocument, if any."""
     version = version or preview_version()
     if not version:
         return None
-    methods = (method,) if method else video_delivery_order()
-    for candidate in methods:
-        entry = _VIDEO_DOCUMENTS.get((version, candidate))
-        if entry and entry.get("document") is not None:
-            return entry["document"]
+    entry = _VIDEO_DOCUMENTS.get(version)
+    if entry and entry.get("document") is not None:
+        return entry["document"]
     key = settings_service.appearance_preview_image_key()
-    if version == preview_version() and key:
-        persisted = appearance_media_refs.helper_document_for(version, key)
-        if persisted is not None and version not in _VIDEO_FAILED:
-            return persisted
+    if version == preview_version() and key and version not in _VIDEO_FAILED:
+        return appearance_media_refs.document_for(version, key)
     return None
 
 
-def forget_video_document(version: str = "", method: str = "") -> None:
-    """Invalidate cached bot-scoped identifiers (stale/refused media)."""
-    if version and method:
-        _VIDEO_DOCUMENTS.pop((version, method), None)
+def forget_video_document(version: str = "") -> None:
+    """Invalidate the cached Helper-owned identifier (stale/refused media)."""
+    if version:
+        _VIDEO_DOCUMENTS.pop(version, None)
         return
-    for key in list(_VIDEO_DOCUMENTS):
-        if (not version or key[0] == version) and (not method or key[1] == method):
-            _VIDEO_DOCUMENTS.pop(key, None)
+    _VIDEO_DOCUMENTS.clear()
 
 
 def invalidate_video_delivery(version: str = "") -> None:
-    """Drop refused Helper references; keep the Saved Messages copy for repair."""
+    """Drop a refused Helper reference; a direct re-upload can refresh it."""
     target = version or preview_version()
     if target:
         _VIDEO_FAILED.add(target)
+        _set_video_error(target, "Telegram refused the prepared video reference.")
     forget_video_document(target)
     try:
         state = appearance_media_refs.current()
-        if state:
-            if not version or state.get("version") == version:
-                appearance_media_refs.forget_helper_now(
-                    str(state.get("version", "")), str(state.get("key", "")),
-                )
+        if state and (not version or state.get("version") == version):
+            appearance_media_refs.clear_now(
+                str(state.get("version", "")), str(state.get("key", "")),
+            )
     except Exception:  # noqa: BLE001 — memory invalidation still applied
         pass
     if target:
@@ -2329,13 +2324,14 @@ def invalidate_video_delivery(version: str = "") -> None:
     else:
         _VIDEO_LOCKS.clear()
     logger.info(
-        "[APPEARANCE] video delivery invalidated version=%s (Saved Messages copy kept)",
+        "[APPEARANCE] video delivery invalidated version=%s "
+        "(direct upload refresh required)",
         target or "current",
     )
 
 
 async def load_video_refs(*, force: bool = False) -> bool:
-    """Load the durable video references once at startup (memory-only after)."""
+    """Load the durable Helper reference once at startup (memory-only after)."""
     state = await appearance_media_refs.load(force=force)
     if not state:
         return False
@@ -2343,29 +2339,19 @@ async def load_video_refs(*, force: bool = False) -> bool:
     key = str(state.get("key", "") or "")
     if not version or key != settings_service.appearance_preview_image_key():
         return False
-    saved = state.get("saved")
-    if isinstance(saved, dict) and saved.get("msg_id"):
-        _SAVED_VIDEO_MESSAGES[version] = {
-            "message_id": int(saved["msg_id"]),
-            "chat_id": int(saved.get("chat_id", 0) or 0),
-        }
-    helper = state.get("helper")
-    document = appearance_media_refs.helper_document_for(version, key)
-    if document is not None:
-        method = str((helper or {}).get("method", "") or video_delivery_preference())
-        entry = {
-            "method": method,
-            "version": version,
-            "document": document,
-            "saved_message_id": int((saved or {}).get("msg_id", 0) or 0),
-            "persisted": True,
-        }
-        _remember_video_document(version, method, entry)
-        _VIDEO_FAILED.discard(version)
-        logger.info(
-            "[APPEARANCE] video reference loaded version=%s method=%s id=%s",
-            version, method, int(getattr(document, "id", 0) or 0),
-        )
+    document = appearance_media_refs.document_for(version, key)
+    if document is None:
+        return False
+    _remember_video_document(
+        version,
+        {"version": version, "document": document, "persisted": True},
+    )
+    _VIDEO_FAILED.discard(version)
+    _clear_video_error(version)
+    logger.info(
+        "[APPEARANCE] video reference loaded version=%s id=%s",
+        version, int(getattr(document, "id", 0) or 0),
+    )
     return True
 
 
@@ -2384,7 +2370,11 @@ def needs_video_repair() -> bool:
 
 
 def schedule_video_repair() -> bool:
-    """Schedule ONE bounded preparation task outside the inline-query path."""
+    """Schedule ONE bounded direct-upload refresh after a rejected reference.
+
+    Never called from a normal Menu open: Menu only reads the prepared
+    reference. This runs only when Telegram refused/expired a reference.
+    """
     global _video_repair_task
     if not needs_video_repair():
         return False
@@ -2394,11 +2384,11 @@ def schedule_video_repair() -> bool:
 
     try:
         _video_repair_task = guarded_create_task(
-            _repair_video_reference(), name="appearance-video-repair",
+            _repair_video_reference(), name="appearance-video-refresh",
         )
     except RuntimeError:  # no running loop (isolated sync test)
         return False
-    logger.info("[APPEARANCE] video repair scheduled version=%s", preview_version())
+    logger.info("[APPEARANCE] video refresh scheduled version=%s", preview_version())
     return True
 
 
@@ -2407,28 +2397,28 @@ async def _repair_video_reference() -> None:
     try:
         ok = await asyncio.wait_for(
             _ensure_video_document_impl(version, repair=True),
-            timeout=_VIDEO_REPAIR_TIMEOUT_S,
+            timeout=_VIDEO_REFRESH_TIMEOUT_S,
         )
         logger.info(
-            "[APPEARANCE] video repair stage=complete version=%s ok=%s",
+            "[APPEARANCE] video refresh stage=complete version=%s ok=%s",
             version, bool(ok),
         )
     except asyncio.CancelledError:
         raise
     except asyncio.TimeoutError:
         logger.warning(
-            "[APPEARANCE] video repair stage=timeout version=%s timeout=%.0fs",
-            version, _VIDEO_REPAIR_TIMEOUT_S,
+            "[APPEARANCE] video refresh stage=timeout version=%s timeout=%.0fs",
+            version, _VIDEO_REFRESH_TIMEOUT_S,
         )
-    except Exception as exc:  # noqa: BLE001 — repair never crashes the runtime
+    except Exception as exc:  # noqa: BLE001 — refresh never crashes the runtime
         logger.warning(
-            "[APPEARANCE] video repair stage=error version=%s kind=%s",
+            "[APPEARANCE] video refresh stage=error version=%s kind=%s",
             version, type(exc).__name__,
         )
 
 
-def _remember_video_document(version: str, method: str, entry: dict[str, Any]) -> None:
-    _VIDEO_DOCUMENTS[(version, method)] = entry
+def _remember_video_document(version: str, entry: dict[str, Any]) -> None:
+    _VIDEO_DOCUMENTS[version] = entry
     while len(_VIDEO_DOCUMENTS) > MAX_VIDEO_DOCUMENTS:
         _VIDEO_DOCUMENTS.pop(next(iter(_VIDEO_DOCUMENTS)))
 
@@ -2523,29 +2513,16 @@ def _document_from_media(container):
     )
 
 
-def _helper_and_self_clients():
-    from backend.helper import client as helper_client_mod
-    from backend.helper import inline_engine
+def _helper_client():
+    """Return the connected Helper Bot client, or ``None``."""
+    try:
+        from backend.helper import client as helper_client_mod
 
-    helper = None
-    try:
         if helper_client_mod.is_available():
-            helper = helper_client_mod.get_client()
-    except Exception:  # noqa: BLE001 — no helper means text fallback
-        helper = None
-    self_client = None
-    try:
-        self_client = inline_engine.get_self_client()
-    except Exception:  # noqa: BLE001
-        self_client = None
-    username = ""
-    try:
-        username = (inline_engine.get_helper_username() or "").strip().lstrip("@")
-        if not username:
-            username = (helper_client_mod.get_bot_username() or "").strip().lstrip("@")
-    except Exception:  # noqa: BLE001
-        username = ""
-    return helper, self_client, username
+            return helper_client_mod.get_client()
+    except Exception:  # noqa: BLE001 — no helper means bounded error text
+        return None
+    return None
 
 
 async def _reserve_and_admit_video_upload(version: str, data: bytes):
@@ -2581,15 +2558,21 @@ async def _reserve_and_admit_video_upload(version: str, data: bytes):
     return admission
 
 
-async def _prepare_video_server_cache(
-    version: str, data: bytes, meta: tuple[str, int, int, int],
-    helper, self_client, username: str,
+async def _upload_video_direct(
+    version: str, data: bytes, meta: tuple[str, int, int, int], helper,
 ) -> dict[str, Any] | None:
-    """Method 1: upload from the server-side cache through the Helper Bot."""
+    """Upload the video once to Telegram for the Helper Bot; no chat message.
+
+    Per Telegram's own ``messages.uploadMedia`` contract, a bot passes
+    ``InputPeerEmpty()``; the returned ``MessageMediaDocument`` carries the
+    bot-owned Document (id/access_hash/file_reference) used by the inline
+    result. No message is sent to Saved Messages, the owner, or any chat.
+    """
     if helper is None:
         return None
     from telethon.tl import functions, types
     from backend.runtime.operation_watchdog import guarded_await
+    from backend.services import outbound_bandwidth_service as governor
 
     mime, width, height, duration_ms = meta
     filename = f"LifeOS-preview-{version}.{_video_mime_ext(mime)}"
@@ -2597,8 +2580,6 @@ async def _prepare_video_server_cache(
     admission = await _reserve_and_admit_video_upload(version, data)
     if admission is None:
         return None
-    from backend.services import outbound_bandwidth_service as governor
-
     try:
         with governor.large_transfer_slot("telegram_media", len(data)):
             buffer = io.BytesIO(data)
@@ -2628,252 +2609,28 @@ async def _prepare_video_server_cache(
         document = _document_from_media(uploaded)
         if document is None:
             return None
-        return {
-            "method": VIDEO_DELIVERY_SERVER_CACHE,
-            "version": version,
-            "document": document,
-        }
+        return {"version": version, "document": document}
     except asyncio.CancelledError:
         raise
-    except Exception as exc:  # noqa: BLE001 — fall back to the other method/text
+    except Exception as exc:  # noqa: BLE001 — direct upload failure is reported
         logger.warning(
-            "appearance: server-cache video delivery failed version=%s kind=%s",
+            "appearance: direct video upload failed version=%s kind=%s",
             version, type(exc).__name__,
         )
         return None
     finally:
         admission.release()
-
-
-async def _await_relay_document(
-    saved_message_id: int, username: str, helper, self_client, owner_id: int,
-):
-    """Forward a Saved Messages video to the Helper Bot and read its document."""
-    from backend.runtime.operation_watchdog import guarded_await
-
-    if not username or helper is None or self_client is None or not saved_message_id:
-        return None
-    relay_id = 0
-    try:
-        forwarded = await guarded_await(
-            self_client.forward_messages(username, saved_message_id),
-            name="appearance:video_relay",
-            timeout=_VIDEO_UPLOAD_TIMEOUT_S,
-        )
-        if isinstance(forwarded, (list, tuple)):
-            forwarded = forwarded[0] if forwarded else None
-        relay_id = int(getattr(forwarded, "id", 0) or 0)
-        if not relay_id:
-            return None
-        fetched = await guarded_await(
-            helper.get_messages(owner_id, ids=[relay_id]),
-            name="appearance:video_bot_fetch",
-            timeout=_VIDEO_UPLOAD_TIMEOUT_S,
-        )
-        if isinstance(fetched, (list, tuple)):
-            fetched = fetched[0] if fetched else None
-        if fetched is None:
-            return None
-        return _document_from_media(fetched)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:  # noqa: BLE001 — fall back without leaking content
-        logger.warning(
-            "appearance: file-id relay failed kind=%s", type(exc).__name__,
-        )
-        return None
-    finally:
-        if relay_id and username and self_client is not None:
-            try:
-                await self_client.delete_messages(username, [relay_id])
-            except Exception:  # noqa: BLE001 — best-effort cleanup only
-                pass
-
-
-def _current_owner_id() -> int:
-    try:
-        from backend.helper import inline_engine
-
-        return int(inline_engine.get_owner_id() or 0)
-    except Exception:  # noqa: BLE001
-        return 0
-
-
-async def _download_saved_video(saved: dict[str, Any], self_client):
-    """Read the Saved Messages copy without uploading a second copy."""
-    if not isinstance(saved, dict) or self_client is None:
-        return None
-    chat_id = int(saved.get("chat_id", 0) or 0)
-    msg_id = int(saved.get("msg_id", 0) or 0)
-    if not chat_id or not msg_id or not hasattr(self_client, "get_messages"):
-        return None
-    if not hasattr(self_client, "iter_download"):
-        return None
-    from backend.runtime.operation_watchdog import guarded_await
-
-    try:
-        try:
-            fetched = await guarded_await(
-                self_client.get_messages(chat_id, ids=[msg_id]),
-                name="appearance:saved_video_fetch",
-                timeout=_VIDEO_UPLOAD_TIMEOUT_S,
-            )
-        except TypeError:
-            fetched = await guarded_await(
-                self_client.get_messages(chat_id, [msg_id]),
-                name="appearance:saved_video_fetch",
-                timeout=_VIDEO_UPLOAD_TIMEOUT_S,
-            )
-        if isinstance(fetched, (list, tuple)):
-            fetched = fetched[0] if fetched else None
-        if fetched is None:
-            return None
-        media = getattr(fetched, "media", None) or fetched
-        try:
-            iterator = self_client.iter_download(media, chunk_size=256 * 1024)
-        except TypeError:
-            iterator = self_client.iter_download(media)
-        buffer = bytearray()
-        async for chunk in iterator:
-            if not chunk:
-                continue
-            buffer.extend(chunk)
-            if len(buffer) > MAX_VIDEO_BYTES:
-                logger.warning(
-                    "[APPEARANCE] video prep stage=saved_download version=%s reason=too_large",
-                    preview_version(),
-                )
-                return None
-        return bytes(buffer) if buffer else None
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:  # noqa: BLE001 — fall back to the source bytes
-        logger.warning(
-            "[APPEARANCE] video prep stage=saved_download failed kind=%s",
-            type(exc).__name__,
-        )
-        return None
-
-
-async def _save_video_to_saved_messages(
-    version: str, key: str, data: bytes,
-    meta: tuple[str, int, int, int], self_client,
-) -> dict[str, Any] | None:
-    """Save the selection to Saved Messages ONCE and persist the reference."""
-    if self_client is None:
-        return None
-    from backend.runtime.operation_watchdog import guarded_await
-
-    owner_id = _current_owner_id()
-    mime, width, height, duration_ms = meta
-    filename = f"LifeOS-preview-{version}.{_video_mime_ext(mime)}"
-    attrs = _video_document_attributes(mime, width, height, duration_ms, filename)
-    admission = await _reserve_and_admit_video_upload(version, data)
-    if admission is None:
-        logger.warning(
-            "[APPEARANCE] video prep stage=saved_messages version=%s reason=admission",
-            version,
-        )
-        return None
-    from backend.services import outbound_bandwidth_service as governor
-
-    try:
-        with governor.large_transfer_slot("telegram_media", len(data)):
-            buffer = io.BytesIO(data)
-            try:
-                buffer.name = filename
-            except Exception:  # noqa: BLE001
-                pass
-            saved = await guarded_await(
-                self_client.send_file(
-                    "me",
-                    buffer,
-                    mime_type=mime,
-                    attributes=attrs,
-                    force_document=False,
-                    supports_streaming=True,
-                ),
-                name="appearance:video_saved_messages",
-                timeout=_VIDEO_UPLOAD_TIMEOUT_S,
-            )
-        saved_id = int(getattr(saved, "id", 0) or 0)
-        owner_document = _document_from_media(saved)
-        chat_id = int(getattr(saved, "chat_id", 0) or owner_id or 0)
-        ref = appearance_media_refs.ref_from_object(owner_document)
-        if not saved_id or chat_id <= 0 or ref is None:
-            logger.warning(
-                "[APPEARANCE] video prep stage=saved_messages version=%s "
-                "reason=missing_reference",
-                version,
-            )
-            return None
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:  # noqa: BLE001 — selection reports fallback
-        logger.warning(
-            "[APPEARANCE] video prep stage=saved_messages version=%s kind=%s",
-            version, type(exc).__name__,
-        )
-        return None
-    finally:
-        admission.release()
-
-    persisted = await appearance_media_refs.store_saved(
-        version, key, chat_id=chat_id, msg_id=saved_id, ref=ref,
-    )
-    if not persisted:
-        logger.warning(
-            "[APPEARANCE] video prep stage=persist_saved version=%s result=failed",
-            version,
-        )
-    _SAVED_VIDEO_MESSAGES[version] = {
-        "message_id": saved_id, "chat_id": chat_id,
-    }
-    while len(_SAVED_VIDEO_MESSAGES) > MAX_VIDEO_DOCUMENTS * 2:
-        _SAVED_VIDEO_MESSAGES.pop(next(iter(_SAVED_VIDEO_MESSAGES)))
-    logger.info(
-        "[APPEARANCE] video prep stage=saved_messages version=%s msg_id=%s",
-        version, saved_id,
-    )
-    return {"chat_id": chat_id, "msg_id": saved_id, "ref": ref}
-
-
-async def _prepare_video_telegram_file_id(
-    version: str, data: bytes, meta: tuple[str, int, int, int],
-    helper, self_client, username: str,
-) -> dict[str, Any] | None:
-    """Refresh the Helper reference by relaying the EXISTING saved copy."""
-    if helper is None or self_client is None:
-        return None
-    key = settings_service.appearance_preview_image_key()
-    saved = appearance_media_refs.saved_for(version, key)
-    if not saved:
-        existing = _SAVED_VIDEO_MESSAGES.get(version)
-        if existing and existing.get("message_id"):
-            saved = {
-                "chat_id": int(existing.get("chat_id", 0) or _current_owner_id()),
-                "msg_id": int(existing["message_id"]),
-            }
-    if not saved or not saved.get("msg_id") or not username:
-        return None
-    saved_id = int(saved["msg_id"])
-    document = await _await_relay_document(
-        saved_id, username, helper, self_client, _current_owner_id(),
-    )
-    if document is None:
-        return None
-    return {
-        "method": VIDEO_DELIVERY_TELEGRAM_FILE_ID,
-        "version": version,
-        "document": document,
-        "saved_message_id": saved_id,
-    }
 
 
 async def _ensure_video_document_impl(
     version: str | None = None, *, repair: bool = False,
 ):
-    """Prepare O(1) references once; never called from the inline-query path."""
+    """Prepare the Helper-owned document once; never called by inline query.
+
+    Direct ``messages.uploadMedia`` only: no chat message is created, no Saved
+    Messages entry is written, nothing is forwarded or relayed, and the owner
+    client's document reference is never reused.
+    """
     version = version or preview_version()
     key = settings_service.appearance_preview_image_key()
     if (
@@ -2883,12 +2640,9 @@ async def _ensure_video_document_impl(
         or selected_media_kind() != "video"
     ):
         return None
-    if repair and not preview_active():
-        return None
-    if not repair:
-        existing = _visible_video_document(version, key)
-        if existing is not None:
-            return existing
+    existing = _visible_video_document(version, key)
+    if existing is not None:
+        return existing
 
     async with _video_lock(version):
         key = settings_service.appearance_preview_image_key()
@@ -2898,148 +2652,69 @@ async def _ensure_video_document_impl(
             or selected_media_kind() != "video"
         ):
             return None
-        if repair and not preview_active():
-            return None
-        if not repair:
-            existing = _visible_video_document(version, key)
-            if existing is not None:
-                return existing
+        existing = _visible_video_document(version, key)
+        if existing is not None:
+            return existing
 
-        helper, self_client, username = _helper_and_self_clients()
-        saved = appearance_media_refs.saved_for(version, key)
-        if not saved:
-            memory_saved = _SAVED_VIDEO_MESSAGES.get(version)
-            if memory_saved and memory_saved.get("message_id"):
-                saved = {
-                    "chat_id": int(
-                        memory_saved.get("chat_id", 0) or _current_owner_id()
-                    ),
-                    "msg_id": int(memory_saved["message_id"]),
-                }
-
-        data: bytes | None = None
-        meta: tuple[str, int, int, int] | None = None
-        if not saved:
-            data = await _selected_video_bytes(version)
-            if not data:
-                logger.warning(
-                    "[APPEARANCE] video prep stage=source version=%s "
-                    "reason=bytes_unavailable",
-                    version,
-                )
-                return None
-            meta = sniff_video(data)
-            if meta is None:
-                logger.warning(
-                    "[APPEARANCE] video prep stage=source version=%s "
-                    "reason=unreadable",
-                    version,
-                )
-                return None
-            saved = await _save_video_to_saved_messages(
-                version, key, data, meta, self_client,
-            )
-            if saved is None:
-                return None
-
-        if helper is None or self_client is None:
+        data = await _selected_video_bytes(version)
+        if not data:
+            _set_video_error(version, "the stored video could not be read from storage.")
             logger.warning(
-                "[APPEARANCE] video prep stage=helper_reference version=%s "
-                "reason=clients_unavailable",
+                "[APPEARANCE] video prep stage=source version=%s "
+                "reason=bytes_unavailable",
                 version,
             )
             return None
-
-        saved_id = int(saved.get("msg_id", 0) or 0)
-        entry: dict[str, Any] | None = None
-
-        # Repair prefers the existing Saved Messages copy: no new Saved
-        # Messages upload, no Supabase/Render download.
-        if repair and saved_id and username:
-            document = await _await_relay_document(
-                saved_id, username, helper, self_client, _current_owner_id(),
-            )
-            if document is not None:
-                entry = {
-                    "method": VIDEO_DELIVERY_TELEGRAM_FILE_ID,
-                    "version": version,
-                    "document": document,
-                    "saved_message_id": saved_id,
-                }
-
-        for method in (() if entry is not None else video_delivery_order()):
-            try:
-                if method == VIDEO_DELIVERY_TELEGRAM_FILE_ID:
-                    candidate = await _prepare_video_telegram_file_id(
-                        version, data or b"", meta or ("", 0, 0, 0),
-                        helper, self_client, username,
-                    )
-                else:
-                    if data is None and saved_id:
-                        data = await _download_saved_video(saved, self_client)
-                        if data:
-                            meta = sniff_video(data)
-                            if meta is not None:
-                                _remember_video(version, data)
-                            else:
-                                data = None
-                                meta = None
-                    if data is None:
-                        data = await _selected_video_bytes(version)
-                        if data:
-                            meta = sniff_video(data)
-                    if data is None or meta is None:
-                        candidate = None
-                    else:
-                        candidate = await _prepare_video_server_cache(
-                            version, data, meta, helper, self_client, username,
-                        )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 — try the next method
-                logger.warning(
-                    "[APPEARANCE] video prep stage=helper_reference "
-                    "version=%s method=%s kind=%s",
-                    version, method, type(exc).__name__,
-                )
-                candidate = None
-            if candidate and candidate.get("document") is not None:
-                entry = candidate
-                break
-
-        if entry is None or entry.get("document") is None:
+        meta = sniff_video(data)
+        if meta is None:
+            _set_video_error(version, "the stored video file could not be read.")
             logger.warning(
-                "[APPEARANCE] video prep stage=helper_reference version=%s "
+                "[APPEARANCE] video prep stage=source version=%s "
+                "reason=unreadable",
+                version,
+            )
+            return None
+        helper = _helper_client()
+        if helper is None:
+            _set_video_error(version, "the Helper Bot is not connected.")
+            logger.warning(
+                "[APPEARANCE] video prep stage=upload version=%s "
+                "reason=helper_unavailable",
+                version,
+            )
+            return None
+        entry = await _upload_video_direct(version, data, meta, helper)
+        if entry is None or entry.get("document") is None:
+            _set_video_error(version, "Telegram refused the direct video upload.")
+            logger.warning(
+                "[APPEARANCE] video prep stage=upload version=%s "
                 "result=failed",
                 version,
             )
             return None
+
         document = entry["document"]
-        method_used = str(
-            entry.get("method", "") or video_delivery_order()[0]
-        )
-        _remember_video_document(version, method_used, entry)
+        _remember_video_document(version, entry)
         ref = appearance_media_refs.ref_from_object(document)
         if ref is not None:
-            persisted = await appearance_media_refs.store_helper(
-                version, key, ref=ref, method=method_used,
-            )
+            persisted = await appearance_media_refs.store(version, key, ref=ref)
             if not persisted:
                 logger.warning(
-                    "[APPEARANCE] video prep stage=persist_helper "
-                    "version=%s result=failed",
+                    "[APPEARANCE] video prep stage=persist version=%s "
+                    "result=failed",
                     version,
                 )
         _VIDEO_FAILED.discard(version)
+        _clear_video_error(version)
         logger.info(
-            "[APPEARANCE] video prep stage=complete version=%s method=%s id=%s",
-            version, method_used, int(getattr(document, "id", 0) or 0),
+            "[APPEARANCE] video prep stage=complete version=%s id=%s",
+            version, int(getattr(document, "id", 0) or 0),
         )
         return document
 
 
 async def ensure_video_document(version: str | None = None):
-    """Prepare and return the durable Helper reference (selection/repair only).
+    """Prepare and return the durable Helper reference (selection/refresh only).
 
     Single-flight per selected version. Never called from the inline-query
     response path, which reads only the in-memory/persisted reference.
@@ -3054,6 +2729,10 @@ async def prepare_video_delivery(version: str | None = None) -> bool:
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001
+        _set_video_error(
+            version or preview_version(),
+            "the direct video preparation failed.",
+        )
         logger.warning(
             "[APPEARANCE] video prep stage=prepare_unexpected version=%s",
             version or preview_version(),
@@ -3077,12 +2756,3 @@ def _video_inline_result(result, caption: str, document):
             reply_markup=markup,
         ),
     )
-
-
-async def _as_video_result(result, caption: str, version: str, panel_id: str):
-    """Cache-only video result composition (never prepares media)."""
-    key = settings_service.appearance_preview_image_key()
-    document = _visible_video_document(version, key)
-    if document is None:
-        return None
-    return _video_inline_result(result, caption, document)

@@ -274,6 +274,8 @@ def _preview_view(
             f"{sym.STATE_WARNING} Preview is ON without a selected image or video, so the "
             "panels stay text-only."
         )
+    if state.get("video_error"):
+        warnings.append(str(state["video_error"]))
     if (
         state["stored"]
         and state.get("kind") == "image"
@@ -371,10 +373,7 @@ async def _toggle_preview(event, extra: str, chat_id: int) -> tuple[str, str, li
         )
         if appearance_service.selected_media_kind() == "video":
             if not await appearance_service.prepare_video_delivery():
-                notice += (
-                    f" {sym.STATE_WARNING} Telegram video delivery is not ready; "
-                    "panels stay text-only until it can be prepared."
-                )
+                notice += " " + appearance_service.video_attachment_notice()
         return await _preview_after(notice=notice)
     return await _preview_after(
         notice=f"{sym.OP_STOP} Preview disabled; every stored image, video and "
@@ -384,12 +383,6 @@ async def _toggle_preview(event, extra: str, chat_id: int) -> tuple[str, str, li
 
 async def _select_image(event, extra: str, chat_id: int) -> tuple[str, str, list] | None:
     _ok, notice = await appearance_service.select_image((extra or "").strip())
-    if _ok and appearance_service.selected_media_kind() == "video":
-        if not await appearance_service.prepare_video_delivery():
-            notice += (
-                f" {sym.STATE_WARNING} Telegram video delivery is not ready; "
-                "panels stay text-only until it can be prepared."
-            )
     return await _preview_after(notice=notice)
 
 
@@ -618,12 +611,6 @@ async def _video_input(
         _ok, notice = await appearance_service.install_video(
             data, _declared_mime(event)
         )
-        if _ok and appearance_service.selected_media_kind() == "video":
-            if not await appearance_service.prepare_video_delivery():
-                notice += (
-                    f" {sym.STATE_WARNING} Telegram video delivery is not ready; "
-                    "panels stay text-only until it can be prepared."
-                )
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 — a bad upload is reported, never fatal
@@ -697,7 +684,7 @@ def register(client, owner_id: int) -> None:
     })
     register_input(_PANEL, "video", {
         "handler": _video_input,
-        # Selection may download once and upload twice (Saved Messages + Helper).
+        # Selection may download once and upload to Storage and the Helper Bot.
         "timeout": appearance_service._VIDEO_UPLOAD_TIMEOUT_S + 120.0,
         "prompt": (
             f"{sym.MEDIA_VIDEO} **Preview video**\n\nSend an MP4, MOV, WebM or "

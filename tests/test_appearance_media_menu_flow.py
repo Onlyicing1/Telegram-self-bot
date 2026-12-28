@@ -1,9 +1,11 @@
-"""End-to-end regression coverage for Appearance video + Menu panels.
+"""End-to-end regression coverage for Appearance video panels and Menu flow.
 
 The Telegram and Supabase boundaries are fakes; selection uses the real
 appearance input handler and service, references are persisted through the
 real document store boundary, and Menu uses the real handler, inline engine,
-lifecycle manager, inline sender and callback router.
+lifecycle manager, inline sender and callback router. The fake Telegram
+clients record every outgoing request and raise if a forbidden Saved Messages
+send, forward or relay is ever attempted.
 """
 from __future__ import annotations
 
@@ -14,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 from telethon import events
-from telethon.tl import types
+from telethon.tl import functions, types
 
 import backend.helper  # noqa: F401 — avoids the diagnostics import cycle
 from backend.bot.handlers import appearance, misc
@@ -60,6 +62,27 @@ def mp4_bytes(pad: int = 16) -> bytes:
     hdlr = _box(b"hdlr", b"\x00" * 8 + b"vide" + b"\x00" * 16)
     moov = _box(b"moov", mvhd + _box(b"trak", tkhd + _box(b"mdia", hdlr)))
     return ftyp + moov + _box(b"mdat", b"\x00" * pad)
+
+
+def png_bytes(width: int = 2, height: int = 2) -> bytes:
+    import zlib
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data))
+            + tag
+            + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    raw = b"".join(b"\x00" + b"\x11\x22\x33" * width for _ in range(height))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(raw))
+        + _chunk(b"IEND", b"")
+    )
 
 
 class _DocStore:
@@ -150,16 +173,6 @@ class _Media:
         self.photo = None
 
 
-class _SavedMessage:
-    def __init__(self, msg_id: int, chat_id: int, data: bytes, ref: _Ref) -> None:
-        self.id = msg_id
-        self.chat_id = chat_id
-        self.media = _Media(data, ref)
-        self.document = ref
-        self.photo = None
-        self.text = ""
-
-
 class _PanelMessage:
     def __init__(self, msg_id: int, chat_id: int, *, media=None, buttons=None) -> None:
         self.id = msg_id
@@ -173,7 +186,8 @@ class _PanelMessage:
 
 
 class _InlineEvent:
-    def __init__(self, query: str, sender_id: int, chat_id: int) -> None:
+    def __init__(self, client, query: str, sender_id: int, chat_id: int) -> None:
+        self.client = client
         self.text = query
         self.query = query
         self.sender_id = sender_id
@@ -182,8 +196,17 @@ class _InlineEvent:
         self.answer_count = 0
 
     async def answer(self, results, *args, **kwargs):
+        payload = list(results or [])
+        if (
+            self.client.video_answer_failures > 0
+            and any(getattr(r, "type", "") == "video" for r in payload)
+        ):
+            self.client.video_answer_failures -= 1
+            raise type("DocumentInvalidError", (Exception,), {})(
+                "VIDEO_CONTENT_INVALID"
+            )
         self.answer_count += 1
-        self.answered = list(results or [])
+        self.answered = payload
         return True
 
 
@@ -192,9 +215,12 @@ class _InlineResult:
         self._client = client
         self._result = result
         self._chat_id = chat_id
+        self.id = getattr(result, "id", "")
         self.type = getattr(result, "type", "")
         self.document = getattr(result, "document", None)
         self.photo = getattr(result, "photo", None)
+        self.content = getattr(result, "content", None)
+        self.thumb = getattr(result, "thumb", None)
         self.send_message = getattr(result, "send_message", None)
 
     async def click(self, chat_id: int):
@@ -206,8 +232,11 @@ class _InlineResult:
         media = None
         if self.type == "video" and self.document is not None:
             media = SimpleNamespace(document=self.document, photo=None)
-        elif self.type == "photo" and self.photo is not None:
-            media = SimpleNamespace(document=None, photo=self.photo)
+        elif self.type == "photo":
+            media = SimpleNamespace(
+                document=None,
+                photo=SimpleNamespace(content=self.content, thumb=self.thumb),
+            )
         message = _PanelMessage(
             self._client.next_msg_id,
             chat_id,
@@ -252,28 +281,25 @@ class _MediaEvent:
 
 
 class _SelfClient:
+    """Owner client. Forbidden media sends/forwards/relays raise immediately."""
+
     def __init__(self, owner_id: int, timeline: list) -> None:
         self.owner_id = owner_id
         self.timeline = timeline
         self.handlers: list = []
         self.next_msg_id = 100
-        self.ref_counter = 1000
-        self.sent_files: list[dict] = []
-        self.send_message_calls: list = []
-        self.forward_calls: list[tuple] = []
         self.deleted: list[tuple] = []
         self.edit_calls: list[dict] = []
         self.inline_calls: list[dict] = []
         self.click_calls: list[tuple[int, str]] = []
         self.created_messages: list[_PanelMessage] = []
-        self.saved_messages: dict[tuple[int, int], _SavedMessage] = {}
+        self.forbidden_calls: list[tuple] = []
         self.inline_query_handler = None
         self.inline_error: Exception | None = None
         self.inline_delay = 0.0
         self.click_failures = 0
-        self.fail_forward = False
-        self.fail_send = False
-        self.relay_id = 5000
+        self.video_answer_failures = 0
+        self.last_inline_event: _InlineEvent | None = None
 
     def on(self, _builder):
         def _decorator(fn):
@@ -283,39 +309,20 @@ class _SelfClient:
         return _decorator
 
     async def send_file(self, entity, file, **kwargs):
-        if self.fail_send:
-            raise RuntimeError("send refused")
-        data = file.read() if hasattr(file, "read") else bytes(file)
-        self.sent_files.append({"entity": entity, "data": data, "kwargs": kwargs})
-        self.ref_counter += 1
-        ref = _Ref(
-            self.ref_counter,
-            access_hash=2000 + self.ref_counter,
-            file_reference=b"owner-ref",
-            mime_type=kwargs.get("mime_type", "video/mp4"),
-            size=len(data),
-            attributes=kwargs.get("attributes", []),
-        )
-        self.next_msg_id += 1
-        chat_id = self.owner_id if entity == "me" else int(entity)
-        message = _SavedMessage(self.next_msg_id, chat_id, data, ref)
-        if entity == "me":
-            self.saved_messages[(chat_id, message.id)] = message
-        return message
+        self.forbidden_calls.append(("send_file", entity))
+        raise AssertionError("Appearance must not send media to any chat")
 
-    async def get_messages(self, chat_id, ids=None):
-        if isinstance(ids, (list, tuple)):
-            msg_id = int(ids[0]) if ids else 0
-        else:
-            msg_id = int(ids or 0)
-        return self.saved_messages.get((int(chat_id), msg_id))
+    async def send_message(self, *args, **kwargs):
+        self.forbidden_calls.append(("send_message", args))
+        raise AssertionError("Appearance must not send a standalone message")
 
     async def forward_messages(self, entity, message_ids):
-        if self.fail_forward:
-            raise RuntimeError("forward refused")
-        self.forward_calls.append((entity, message_ids))
-        self.relay_id += 1
-        return SimpleNamespace(id=self.relay_id)
+        self.forbidden_calls.append(("forward_messages", entity, message_ids))
+        raise AssertionError("Appearance must not forward or relay media")
+
+    async def get_messages(self, *args, **kwargs):
+        self.forbidden_calls.append(("get_messages", args))
+        raise AssertionError("Appearance must not read a Saved Messages copy")
 
     async def delete_messages(self, chat_id, ids):
         values = [int(item) for item in ids]
@@ -333,10 +340,6 @@ class _SelfClient:
                     existing.buttons = buttons
         return True
 
-    async def send_message(self, *args, **kwargs):
-        self.send_message_calls.append((args, kwargs))
-        raise AssertionError("Menu must not send a standalone message")
-
     async def iter_download(self, media, chunk_size=256):
         data = getattr(media, "_bytes", b"")
         for start in range(0, len(data), 64):
@@ -350,21 +353,26 @@ class _SelfClient:
             raise self.inline_error
         handler = self.inline_query_handler
         assert handler is not None
-        event = _InlineEvent(query, self.owner_id, int(entity or 0))
+        event = _InlineEvent(self, query, self.owner_id, int(entity or 0))
         await handler(event)
+        self.last_inline_event = event
         return [_InlineResult(self, result, int(entity or 0)) for result in event.answered]
 
 
 class _HelperClient:
+    """Helper Bot client: records direct messages.uploadMedia requests only."""
+
     def __init__(self) -> None:
         self.handlers: list = []
         self.uploaded: list[tuple[str | None, bytes]] = []
         self.requests: list = []
-        self.fetched: list[tuple[int, list[int]]] = []
+        self.forbidden_calls: list[tuple] = []
         self.deleted: list[tuple] = []
         self.fail_upload = False
         self.doc_id = 9000
-        self.relay_doc_id = 9500
+        self.documents: dict[int, _Ref] = {}
+        self.upload_started = asyncio.Event()
+        self.upload_gate: asyncio.Event | None = None
 
     def on(self, builder):
         def _decorator(fn):
@@ -373,22 +381,20 @@ class _HelperClient:
 
         return _decorator
 
-    def _next_doc(self, *, relay: bool = False) -> _Ref:
-        if relay:
-            self.relay_doc_id += 1
-            return _Ref(
-                self.relay_doc_id,
-                access_hash=3000 + self.relay_doc_id,
-                file_reference=f"bot-relay-{self.relay_doc_id}".encode(),
-            )
+    def _next_doc(self) -> _Ref:
         self.doc_id += 1
-        return _Ref(
+        ref = _Ref(
             self.doc_id,
             access_hash=1000 + self.doc_id,
-            file_reference=f"bot-server-{self.doc_id}".encode(),
+            file_reference=f"bot-direct-{self.doc_id}".encode(),
         )
+        self.documents[ref.id] = ref
+        return ref
 
     async def upload_file(self, file, file_name=None, **kwargs):
+        self.upload_started.set()
+        if self.upload_gate is not None:
+            await self.upload_gate.wait()
         if self.fail_upload:
             raise RuntimeError("helper upload refused")
         data = file.read() if hasattr(file, "read") else bytes(file)
@@ -396,18 +402,20 @@ class _HelperClient:
         return types.InputFileBig(id=len(self.uploaded), parts=1, name=file_name or "x")
 
     async def __call__(self, request):
+        if not isinstance(request, functions.messages.UploadMediaRequest):
+            raise AssertionError(f"unexpected Helper request {type(request).__name__}")
+        if not isinstance(request.peer, types.InputPeerEmpty):
+            raise AssertionError("bot uploadMedia must use InputPeerEmpty")
+        if not isinstance(request.media, types.InputMediaUploadedDocument):
+            raise AssertionError("bot uploadMedia must carry a video document")
         if self.fail_upload:
             raise RuntimeError("helper upload refused")
         self.requests.append(request)
         return SimpleNamespace(document=self._next_doc())
 
-    async def get_messages(self, entity, ids):
-        values = list(ids) if isinstance(ids, (list, tuple)) else [ids]
-        self.fetched.append((int(entity), values))
-        return [SimpleNamespace(
-            id=values[0],
-            media=SimpleNamespace(document=self._next_doc(relay=True)),
-        )]
+    async def get_messages(self, *args, **kwargs):
+        self.forbidden_calls.append(("get_messages", args))
+        raise AssertionError("Helper must not fetch a relayed Saved Messages copy")
 
     async def delete_messages(self, chat_id, ids):
         self.deleted.append((chat_id, list(ids)))
@@ -575,38 +583,52 @@ def _button_data(buttons) -> list[str]:
     return out
 
 
+def _assert_no_forbidden(rig) -> None:
+    assert rig.self_client.forbidden_calls == []
+    assert rig.helper.forbidden_calls == []
+    assert rig.helper.deleted == []
+
+
 @pytest.mark.asyncio
-async def test_select_video_saves_once_and_persists_both_references(rig):
-    await _select_video(rig)
-    assert len(rig.self_client.sent_files) == 1
-    assert rig.self_client.sent_files[0]["entity"] == "me"
+async def test_selecting_video_prepares_direct_upload_without_saved_messages(rig):
+    data = mp4_bytes()
+    await _select_video(rig, data)
+
+    # The owner client never sends, forwards or reads anything.
+    _assert_no_forbidden(rig)
+    # The Helper Bot made one direct upload request (no chat message anywhere).
     assert len(rig.helper.uploaded) == 1
-    assert rig.helper.uploaded[0][1] == mp4_bytes()
+    assert rig.helper.uploaded[0][1] == data
+    assert len(rig.helper.requests) == 1
+    request = rig.helper.requests[0]
+    assert isinstance(request, functions.messages.UploadMediaRequest)
+    assert isinstance(request.peer, types.InputPeerEmpty)
+    assert isinstance(request.media, types.InputMediaUploadedDocument)
 
     stored = _stored_video(rig)
     assert stored is not None
-    assert stored["saved"]["msg_id"]
-    assert stored["saved"]["ref"]["id"]
-    assert stored["helper"]["ref"]["id"]
-    assert stored["saved"]["ref"]["id"] != stored["helper"]["ref"]["id"]
-    assert "Saved" in rig.painted[-1][1][1] or "selected" in rig.painted[-1][1][1].lower()
+    assert stored["version"] == appearance_service.preview_version()
+    assert stored["ref"]["id"] in rig.helper.documents
+    assert "saved" not in stored
+    assert "helper" not in stored
+    assert "saved" not in rig.doc_store.docs[appearance_media_refs.DOCUMENT_KEY]
+    assert "selected" in rig.painted[-1][1][1].lower()
 
-    before = len(rig.self_client.sent_files)
-    helper_before = len(rig.helper.uploaded)
-    token = appearance_service.preview_version()
-    ok, _notice = await appearance_service.select_image(token)
+    # Selecting the same stored video again reuses the prepared reference.
+    before_uploads = len(rig.helper.uploaded)
+    ok, _notice = await appearance_service.select_image(stored["version"])
     assert ok is True
-    assert len(rig.self_client.sent_files) == before
-    assert len(rig.helper.uploaded) == helper_before
+    assert len(rig.helper.uploaded) == before_uploads
+    assert rig.helper.requests == [request]
+    _assert_no_forbidden(rig)
 
 
 @pytest.mark.asyncio
-async def test_menu_opens_media_panel_in_exact_chat_with_buttons_and_no_media_work(rig):
+async def test_menu_builds_one_video_panel_message_with_keyboard_in_origin_chat(rig):
     await _select_video(rig)
-    rig.self_client.sent_files.clear()
-    rig.helper.uploaded.clear()
-    rig.helper.requests.clear()
-    rig.self_client.forward_calls.clear()
+    stored = _stored_video(rig)
+    helper_uploads = len(rig.helper.uploaded)
+    helper_requests = list(rig.helper.requests)
     rig.bucket.downloads = 0
     rig.timeline.clear()
 
@@ -616,13 +638,13 @@ async def test_menu_opens_media_panel_in_exact_chat_with_buttons_and_no_media_wo
     assert rig.timeline.index("panel_created") < rig.timeline.index("delete")
     assert rig.self_client.inline_calls[0]["entity"] == CHAT
     assert rig.self_client.click_calls[0][0] == CHAT
+    assert rig.self_client.click_calls[0][1] == "video"
     assert len(rig.self_client.created_messages) == 1
     message = rig.self_client.created_messages[0]
     assert message.chat_id == CHAT
     assert message.media is not None and message.document is not None
-    stored = _stored_video(rig)
-    assert message.media.document.id == stored["helper"]["ref"]["id"]
-    assert message.media.document.access_hash == stored["helper"]["ref"]["access_hash"]
+    assert message.media.document.id == stored["ref"]["id"]
+    assert message.media.document.access_hash == stored["ref"]["access_hash"]
     assert message.text and "LifeOS" in message.text
     data = _button_data(message.buttons)
     expected = {
@@ -634,26 +656,38 @@ async def test_menu_opens_media_panel_in_exact_chat_with_buttons_and_no_media_wo
     assert expected.issubset(set(data))
     assert "panel:_nav:close" in data
 
-    # Menu itself performed no media upload, save, relay, download or standalone send.
-    assert rig.self_client.sent_files == []
-    assert rig.self_client.forward_calls == []
-    assert rig.self_client.send_message_calls == []
-    assert rig.helper.uploaded == []
-    assert rig.helper.requests == []
+    # The inline result itself is the actual video result with the same
+    # keyboard; no separate media message or media work happened in Menu.
+    inline_event = rig.self_client.last_inline_event
+    assert inline_event is not None
+    result = inline_event.answered[0]
+    assert isinstance(result, types.InputBotInlineResultDocument)
+    assert result.type == "video"
+    assert isinstance(result.document, types.InputDocument)
+    assert result.document.id == stored["ref"]["id"]
+    assert isinstance(result.send_message, types.InputBotInlineMessageMediaAuto)
+    assert result.send_message.reply_markup is not None
+    assert result.send_message.reply_markup is message.buttons
+    assert len(rig.self_client.created_messages) == 1  # one panel, no extra media
+    assert len(rig.helper.uploaded) == helper_uploads
+    assert rig.helper.requests == helper_requests
     assert rig.bucket.downloads == 0
+    _assert_no_forbidden(rig)
 
 
 @pytest.mark.asyncio
-async def test_repeated_and_concurrent_menu_reuses_one_panel_and_one_reference(rig):
+async def test_repeated_and_concurrent_menu_opens_never_duplicate_media(rig):
     await _select_video(rig)
-    rig.self_client.sent_files.clear()
-    rig.helper.uploaded.clear()
-    rig.self_client.inline_delay = 0.02
+    helper_uploads = len(rig.helper.uploaded)
+    helper_requests = list(rig.helper.requests)
+    rig.bucket.downloads = 0
 
     first = await _open_menu(rig)
     assert first.calls == [("delete", CHAT)]
     assert len(rig.self_client.created_messages) == 1
     assert len(rig.self_client.inline_calls) == 1
+    panel = rig.self_client.created_messages[0]
+    assert panel.media is not None
 
     events = [_MenuEvent(rig.self_client, rig.timeline) for _ in range(3)]
     await asyncio.gather(*(rig.menu_handler(event) for event in events))
@@ -662,16 +696,22 @@ async def test_repeated_and_concurrent_menu_reuses_one_panel_and_one_reference(r
     assert len(rig.self_client.created_messages) == 1
     assert len(rig.self_client.inline_calls) == 1
     assert len(rig.manager.sessions.all_keys()) == 1
-    assert rig.self_client.sent_files == []
-    assert rig.helper.uploaded == []
-    assert len(rig.self_client.saved_messages) == 1
+    assert rig.self_client.created_messages[0] is panel
+    assert panel.media is not None
+    assert rig.self_client.edit_calls
+    assert len(rig.helper.uploaded) == helper_uploads
+    assert rig.helper.requests == helper_requests
+    assert rig.bucket.downloads == 0
+    assert appearance_service._video_repair_task is None
+    _assert_no_forbidden(rig)
 
 
 @pytest.mark.asyncio
-async def test_panel_callbacks_route_to_owner_chat_and_panel_message(rig):
+async def test_callbacks_work_on_media_attached_panel(rig):
     await _select_video(rig)
     await _open_menu(rig)
     message = rig.self_client.created_messages[0]
+    assert message.media is not None and message.document is not None
 
     click = _Click("panel:appearance", 9001, msg_id=message.id)
     await rig.callback_handler(click)
@@ -679,44 +719,239 @@ async def test_panel_callbacks_route_to_owner_chat_and_panel_message(rig):
     assert click.edits
     assert "Appearance" in click.edits[-1][0]
     assert click.edits[-1][1]
+    assert message.media is not None
+
+    preview = _Click("panel:appearance_preview", 9002, msg_id=message.id)
+    await rig.callback_handler(preview)
+    assert preview.answer_count == 1
+    assert preview.edits
+    assert "Preview Image & Video" in preview.edits[-1][0]
+    assert message.media is not None
 
     stranger = _Click(
-        "panel:appearance", 9002, sender_id=OTHER, msg_id=message.id,
+        "panel:appearance", 9003, sender_id=OTHER, msg_id=message.id,
     )
     await rig.callback_handler(stranger)
     assert stranger.answer_count == 1
     assert stranger.edits == []
 
     wrong_chat = _Click(
-        "panel:appearance", 9003, chat_id=CHAT + 1, msg_id=message.id,
+        "panel:appearance", 9004, chat_id=CHAT + 1, msg_id=message.id,
     )
     await rig.callback_handler(wrong_chat)
     assert wrong_chat.answer_count == 1
     assert wrong_chat.edits == []
+    _assert_no_forbidden(rig)
 
 
 @pytest.mark.asyncio
-async def test_changing_selection_updates_reference_and_replaces_stale_panel(rig):
+async def test_restart_loads_persisted_helper_reference_and_keeps_preview(rig):
+    await _select_video(rig)
+    stored = _stored_video(rig)
+    helper_uploads = len(rig.helper.uploaded)
+    rig.manager.sessions.clear_all()
+
+    # New process: only the persisted Helper reference remains.
+    appearance_service.reset_delivery_state()
+    assert await appearance_service.load_video_refs(force=True) is True
+    event = await _open_menu(rig)
+
+    assert event.calls == [("delete", CHAT)]
+    assert len(rig.self_client.created_messages) == 1
+    panel = rig.self_client.created_messages[0]
+    assert panel.media is not None and panel.document is not None
+    assert panel.media.document.id == stored["ref"]["id"]
+    assert panel.media.document.access_hash == stored["ref"]["access_hash"]
+    assert panel.media.document.file_reference
+    assert len(rig.helper.uploaded) == helper_uploads
+    assert len(rig.helper.requests) == helper_uploads
+    _assert_no_forbidden(rig)
+
+
+@pytest.mark.asyncio
+async def test_restart_without_reference_shows_bounded_error_and_recovers_directly(rig):
+    await _select_video(rig)
+    rig.doc_store.docs.clear()
+    rig.helper.uploaded.clear()
+    rig.helper.requests.clear()
+    rig.manager.sessions.clear_all()
+    appearance_service.reset_delivery_state()
+    assert await appearance_service.load_video_refs(force=True) is False
+
+    event = await _open_menu(rig)
+    assert event.calls == [("delete", CHAT)]
+    panel = rig.self_client.created_messages[0]
+    assert panel.media is None
+    assert panel.buttons is not None
+    assert "Video preview is not attached" in panel.text
+    assert rig.helper.uploaded == []
+    assert appearance_service._video_repair_task is None  # Menu did not upload
+    _assert_no_forbidden(rig)
+
+    # Explicit preparation outside Menu refreshes directly, without messages.
+    assert await appearance_service.prepare_video_delivery() is True
+    assert len(rig.helper.uploaded) == 1
+    refreshed = _stored_video(rig)
+    assert refreshed and refreshed["ref"]["id"]
+
+    event = await _open_menu(rig)
+    assert event.calls == [("delete", CHAT)]
+    assert len(rig.self_client.created_messages) == 2
+    media_panel = rig.self_client.created_messages[-1]
+    assert media_panel.media is not None
+    assert media_panel.media.document.id == refreshed["ref"]["id"]
+    assert any(ids == [panel.id] for _chat, ids in rig.self_client.deleted)
+    _assert_no_forbidden(rig)
+
+
+@pytest.mark.asyncio
+async def test_rejected_inline_video_result_refreshes_directly_without_chat_message(rig):
+    await _select_video(rig)
+    rig.helper.uploaded.clear()
+    rig.helper.requests.clear()
+    rig.self_client.video_answer_failures = 1
+
+    event = await _open_menu(rig)
+    assert event.calls == [("delete", CHAT)]
+    panel = rig.self_client.created_messages[0]
+    assert panel.media is None  # Telegram refused the video result
+    assert panel.buttons is not None
+    assert "Video preview is not attached" in panel.text
+    # The inline query itself did not wait for a new upload.
+    assert rig.helper.uploaded == []
+    refresh_task = appearance_service._video_repair_task
+    assert refresh_task is not None
+    await refresh_task
+    assert len(rig.helper.uploaded) == 1
+    refreshed = _stored_video(rig)
+    assert refreshed and refreshed["ref"]["id"]
+
+    event = await _open_menu(rig)
+    assert event.calls == [("delete", CHAT)]
+    assert len(rig.self_client.created_messages) == 2
+    media_panel = rig.self_client.created_messages[-1]
+    assert media_panel.media is not None
+    assert media_panel.media.document.id == refreshed["ref"]["id"]
+    assert any(ids == [panel.id] for _chat, ids in rig.self_client.deleted)
+    _assert_no_forbidden(rig)
+
+
+@pytest.mark.asyncio
+async def test_rejected_media_click_retries_with_bounded_error_and_refreshes_directly(rig):
+    await _select_video(rig)
+    rig.helper.uploaded.clear()
+    rig.helper.requests.clear()
+    rig.self_client.click_failures = 1
+
+    event = await _open_menu(rig)
+    assert event.calls == [("delete", CHAT)]
+    assert len(rig.self_client.created_messages) == 1
+    panel = rig.self_client.created_messages[0]
+    assert panel.media is None
+    assert "Video preview is not attached" in panel.text
+    assert rig.self_client.click_calls == [(CHAT, "video"), (CHAT, "article")]
+    assert rig.helper.uploaded == []
+    refresh_task = appearance_service._video_repair_task
+    assert refresh_task is not None
+    await refresh_task
+    assert len(rig.helper.uploaded) == 1
+    refreshed = _stored_video(rig)
+
+    await _open_menu(rig)
+    assert len(rig.self_client.created_messages) == 2
+    media_panel = rig.self_client.created_messages[-1]
+    assert media_panel.media is not None
+    assert media_panel.media.document.id == refreshed["ref"]["id"]
+    _assert_no_forbidden(rig)
+
+
+@pytest.mark.asyncio
+async def test_slow_media_preparation_never_blocks_inline_query_response(rig):
+    await _select_video(rig)
+    rig.helper.uploaded.clear()
+    rig.helper.requests.clear()
+    rig.helper.upload_started.clear()
+    rig.helper.upload_gate = asyncio.Event()
+    appearance_service.invalidate_video_delivery()
+
+    preparation = asyncio.create_task(appearance_service.prepare_video_delivery())
+    await asyncio.wait_for(rig.helper.upload_started.wait(), timeout=1)
+
+    # While the direct upload is still blocked, the inline query answers
+    # promptly with a bounded error; it never waits for or starts the upload.
+    started = asyncio.get_running_loop().time()
+    inline_event = _InlineEvent(rig.self_client, "menu", OWNER, CHAT)
+    await asyncio.wait_for(rig.self_client.inline_query_handler(inline_event), timeout=0.5)
+    elapsed = asyncio.get_running_loop().time() - started
+    assert elapsed < 0.5
+    assert inline_event.answered
+    result = inline_event.answered[0]
+    assert isinstance(result.send_message, types.InputBotInlineMessageText)
+    assert "Video preview is not attached" in result.send_message.message
+    assert result.send_message.reply_markup is not None
+    assert rig.helper.requests == []  # uploadMedia not reached yet
+    assert rig.self_client.forbidden_calls == []
+
+    rig.helper.upload_gate.set()
+    assert await asyncio.wait_for(preparation, timeout=1) is True
+    assert len(rig.helper.requests) == 1
+    refreshed = _stored_video(rig)
+
+    await _open_menu(rig)
+    media_panel = rig.self_client.created_messages[-1]
+    assert media_panel.media is not None
+    assert media_panel.media.document.id == refreshed["ref"]["id"]
+    _assert_no_forbidden(rig)
+
+
+@pytest.mark.asyncio
+async def test_image_preview_remains_photo_result_with_keyboard_and_no_saved_messages(
+    rig, monkeypatch,
+):
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://example.test")
+    ok, notice = await appearance_service.install_image(png_bytes(), "image/png")
+    assert ok is True, notice
+    assert settings_service.set_appearance_preview_enabled(True) is True
+
+    await _open_menu(rig)
+    assert len(rig.self_client.created_messages) == 1
+    panel = rig.self_client.created_messages[0]
+    assert panel.photo is not None
+    assert panel.buttons is not None
+    inline_event = rig.self_client.last_inline_event
+    result = inline_event.answered[0]
+    assert result.type == "photo"
+    assert isinstance(result.content, types.InputWebDocument)
+    assert isinstance(result.thumb, types.InputWebDocument)
+    assert isinstance(result.send_message, types.InputBotInlineMessageMediaAuto)
+    assert result.send_message.reply_markup is not None
+    assert not rig.helper.uploaded
+    _assert_no_forbidden(rig)
+
+
+@pytest.mark.asyncio
+async def test_changing_selection_replaces_stale_panel_with_new_direct_upload(rig):
     await _select_video(rig, mp4_bytes(pad=16))
     await _open_menu(rig)
     old_panel = rig.self_client.created_messages[0]
     old_stored = _stored_video(rig)
-    old_saved_id = old_stored["saved"]["msg_id"]
 
     await _select_video(rig, mp4_bytes(pad=4096))
     stored = _stored_video(rig)
-    assert stored["helper"]["ref"]["id"] != old_stored["helper"]["ref"]["id"]
-    assert stored["saved"]["msg_id"] != old_saved_id
-    assert len(rig.self_client.sent_files) == 2
+    assert stored["ref"]["id"] != old_stored["ref"]["id"]
     assert len(rig.helper.uploaded) == 2
+    assert len(rig.helper.requests) == 2
+    _assert_no_forbidden(rig)
 
     event = await _open_menu(rig)
     assert event.calls == [("delete", CHAT)]
     assert len(rig.self_client.created_messages) == 2
     new_panel = rig.self_client.created_messages[-1]
     assert new_panel.id != old_panel.id
-    assert new_panel.media.document.id == stored["helper"]["ref"]["id"]
+    assert new_panel.media is not None
+    assert new_panel.media.document.id == stored["ref"]["id"]
     assert any(ids == [old_panel.id] for _chat, ids in rig.self_client.deleted)
+    _assert_no_forbidden(rig)
 
 
 @pytest.mark.asyncio
@@ -724,46 +959,33 @@ async def test_failed_preparation_after_selection_never_shows_old_media(rig):
     await _select_video(rig, mp4_bytes(pad=16))
     old_stored = _stored_video(rig)
     rig.helper.fail_upload = True
-    rig.self_client.fail_forward = True
 
     await _select_video(rig, mp4_bytes(pad=4096))
     new_stored = _stored_video(rig)
-    assert new_stored["saved"]["msg_id"] != old_stored["saved"]["msg_id"]
-    assert "helper" not in new_stored
+    assert new_stored is None  # old reference was discarded on selection
+    assert "Video preview is not attached" in rig.painted[-1][1][1]
+    assert old_stored is not None
+    rig.helper.uploaded.clear()
+    rig.helper.requests.clear()
 
     event = await _open_menu(rig)
     assert event.calls == [("delete", CHAT)]
     message = rig.self_client.created_messages[0]
-    assert message.media is None
+    assert message.media is None and message.document is None
     assert message.buttons is not None
-    assert "not ready" in message.text.lower()
-    assert message.document is None
+    assert "Video preview is not attached" in message.text
+    assert rig.helper.uploaded == []  # Menu did not upload or retry
+    _assert_no_forbidden(rig)
 
-
-@pytest.mark.asyncio
-async def test_persisted_reference_survives_restart_without_media_work(rig):
-    await _select_video(rig)
-    stored = _stored_video(rig)
-    rig.self_client.sent_files.clear()
-    rig.helper.uploaded.clear()
-    rig.self_client.inline_calls.clear()
-    rig.self_client.created_messages.clear()
-    rig.manager.sessions.clear_all()
-
-    # New process: memory is gone, only the persisted document remains.
-    appearance_service.reset_delivery_state()
-    await appearance_service.load_video_refs(force=True)
-    event = await _open_menu(rig)
-
-    assert event.calls == [("delete", CHAT)]
-    assert len(rig.self_client.created_messages) == 1
-    assert (
-        rig.self_client.created_messages[0].media.document.id
-        == stored["helper"]["ref"]["id"]
-    )
-    assert rig.self_client.sent_files == []
-    assert rig.self_client.forward_calls == []
-    assert rig.helper.uploaded == []
+    rig.helper.fail_upload = False
+    assert await appearance_service.prepare_video_delivery() is True
+    recovered = _stored_video(rig)
+    assert recovered and recovered["ref"]["id"] != old_stored["ref"]["id"]
+    await _open_menu(rig)
+    media_panel = rig.self_client.created_messages[-1]
+    assert media_panel.media is not None
+    assert media_panel.media.document.id == recovered["ref"]["id"]
+    _assert_no_forbidden(rig)
 
 
 @pytest.mark.asyncio
@@ -790,86 +1012,70 @@ async def test_stale_scheduled_persist_cannot_overwrite_newer_reference(rig, mon
     await asyncio.wait_for(started.wait(), timeout=1)
 
     new_ref = {"id": 424242, "access_hash": 777, "file_reference": "bmV3"}
-    await appearance_media_refs.store_helper(
-        stored["version"], stored["key"], ref=new_ref, method="server_cache",
-    )
+    await appearance_media_refs.store(stored["version"], stored["key"], ref=new_ref)
     release.set()
     for _ in range(50):
         await asyncio.sleep(0.01)
         final = _stored_video(rig)
-        if final and (final.get("helper") or {}).get("ref", {}).get("id") == 424242:
+        if final and final.get("ref", {}).get("id") == 424242:
             break
     final = _stored_video(rig)
-    assert final["helper"]["ref"]["id"] == 424242
-    assert final["saved"]["msg_id"] == stored["saved"]["msg_id"]
+    assert final["ref"]["id"] == 424242
+    assert "saved" not in final
     assert len(writes) >= 3  # old snapshot, new state, then newest state after stale write
 
 
 @pytest.mark.asyncio
-async def test_rejected_media_click_falls_back_visibly_and_repairs_outside_query(rig):
+async def test_legacy_saved_messages_reference_is_never_used(rig):
     await _select_video(rig)
+    rig.helper.uploaded.clear()
+    rig.helper.requests.clear()
     stored = _stored_video(rig)
-    old_helper_id = stored["helper"]["ref"]["id"]
-    rig.self_client.sent_files.clear()
-    rig.helper.uploaded.clear()
-    rig.self_client.forward_calls.clear()
-    rig.self_client.click_failures = 1
-
-    event = await _open_menu(rig)
-    assert event.calls == [("delete", CHAT)]
-    assert len(rig.self_client.created_messages) == 1
-    panel = rig.self_client.created_messages[0]
-    assert panel.media is None
-    assert panel.buttons is not None
-    assert "not ready" in panel.text.lower()
-    assert rig.self_client.sent_files == []  # no duplicate Saved Messages copy
-
-    repair = appearance_service._video_repair_task
-    assert repair is not None
-    await repair
-    repaired = _stored_video(rig)
-    assert repaired["helper"]["ref"]["id"] != old_helper_id
-    assert rig.self_client.sent_files == []
-    assert rig.helper.uploaded == []  # refreshed by relaying the existing saved copy
-    assert rig.self_client.forward_calls
-
+    legacy = {
+        "version": 1,
+        "video": {
+            "version": stored["version"],
+            "key": stored["key"],
+            "kind": "video",
+            "saved": {
+                "msg_id": 555,
+                "ref": {"id": 555, "access_hash": 555, "file_reference": "c2F2ZWQ="},
+            },
+            "helper": {
+                "ref": {"id": 777, "access_hash": 777, "file_reference": "aGVscGVy"},
+            },
+            "updated_at": "2026-01-01T00:00:00+00:00",
+        },
+    }
+    rig.doc_store.docs[appearance_media_refs.DOCUMENT_KEY] = json.dumps(legacy)
+    rig.manager.sessions.clear_all()
+    appearance_service.reset_delivery_state()
+    assert await appearance_service.load_video_refs(force=True) is True
     await _open_menu(rig)
-    assert len(rig.self_client.created_messages) == 2
-    media_panel = rig.self_client.created_messages[-1]
-    assert media_panel.media is not None
-    assert media_panel.media.document.id == repaired["helper"]["ref"]["id"]
-    assert any(ids == [panel.id] for _chat, ids in rig.self_client.deleted)
-
-
-@pytest.mark.asyncio
-async def test_missing_reference_falls_back_to_text_and_repairs_without_new_save(rig):
-    await _select_video(rig)
-    rig.self_client.sent_files.clear()
-    rig.helper.uploaded.clear()
-    rig.self_client.forward_calls.clear()
-    appearance_service.invalidate_video_delivery()
-
-    event = await _open_menu(rig)
-    assert event.calls == [("delete", CHAT)]
     panel = rig.self_client.created_messages[0]
-    assert panel.media is None
-    assert panel.buttons is not None
-    assert rig.self_client.sent_files == []
+    assert panel.media is not None
+    assert panel.media.document.id == 777  # Helper ref only, never saved id 555
+    _assert_no_forbidden(rig)
 
-    repair = appearance_service._video_repair_task
-    if repair is not None:
-        await repair
-    repaired = _stored_video(rig)
-    assert repaired["helper"]["ref"]["id"]
-    assert rig.self_client.sent_files == []
+    # A legacy document with only a Saved Messages reference is not usable.
+    legacy["video"].pop("helper")
+    rig.doc_store.docs[appearance_media_refs.DOCUMENT_KEY] = json.dumps(legacy)
+    rig.manager.sessions.clear_all()
+    appearance_service.reset_delivery_state()
+    assert await appearance_service.load_video_refs(force=True) is False
+    await _open_menu(rig)
+    fallback = rig.self_client.created_messages[-1]
+    assert fallback.media is None
+    assert "Video preview is not attached" in fallback.text
     assert rig.helper.uploaded == []
+    _assert_no_forbidden(rig)
 
 
 @pytest.mark.asyncio
 async def test_failed_panel_creation_keeps_menu_command_and_shows_fallback(rig):
     await _select_video(rig)
-    rig.self_client.sent_files.clear()
     rig.helper.uploaded.clear()
+    rig.helper.requests.clear()
     rig.self_client.inline_error = RuntimeError("inline query failed")
 
     event = await _open_menu(rig)
@@ -881,6 +1087,40 @@ async def test_failed_panel_creation_keeps_menu_command_and_shows_fallback(rig):
     assert "Panel could not open" in text
     assert buttons is not None
     assert rig.self_client.created_messages == []
-    assert rig.self_client.sent_files == []
     assert rig.helper.uploaded == []
-    assert rig.self_client.send_message_calls == []
+    assert rig.helper.requests == []
+    _assert_no_forbidden(rig)
+
+
+@pytest.mark.asyncio
+async def test_no_old_saved_messages_relay_path_exists_or_is_reachable(rig):
+    for name in (
+        "_save_video_to_saved_messages",
+        "_await_relay_document",
+        "_download_saved_video",
+        "_prepare_video_telegram_file_id",
+        "_SAVED_VIDEO_MESSAGES",
+        "VIDEO_DELIVERY_TELEGRAM_FILE_ID",
+        "video_delivery_order",
+    ):
+        assert not hasattr(appearance_service, name), name
+    for name in ("saved_for", "store_saved", "helper_document_for", "_drop_helper"):
+        assert not hasattr(appearance_media_refs, name), name
+
+    await _select_video(rig)
+    await _open_menu(rig)
+    panel = rig.self_client.created_messages[0]
+    # Preview panel, toggle off/on and select action all stay relay-free.
+    for index, data in enumerate(
+        ("panel:appearance_preview", "action:appearance_toggle_preview",
+         "action:appearance_toggle_preview"),
+        start=1,
+    ):
+        click = _Click(data, 9100 + index, msg_id=panel.id)
+        await rig.callback_handler(click)
+        assert click.answer_count == 1
+        assert click.edits
+    _assert_no_forbidden(rig)
+    stored = _stored_video(rig)
+    assert stored is not None and "saved" not in stored
+    assert "saved" not in rig.doc_store.docs[appearance_media_refs.DOCUMENT_KEY]

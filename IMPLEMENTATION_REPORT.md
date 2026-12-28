@@ -108,21 +108,28 @@ added.
   `MAX_VIDEO_BYTES = 2 GiB`, applies). Bounded caches: 128 MiB video-byte
   budget, at most 8 retained document entries, with invalidation on selection/
   deletion/reset.
-- **Method 1 — server-cache upload (`server_cache`, default):** reads the
-  already-served Storage bytes into the bounded server cache and uploads them
-  directly to the Helper Bot inline video result, reusing cached bytes and
-  official `InputBotInlineResultDocument`/document attributes rather than
-  downloading or re-uploading the same bytes again on repeated panel builds.
-- **Method 2 — Telegram file-ID delivery (`telegram_file_id`):** saves the
-  video to the owner's Saved Messages (user client), retains the saved message
-  id and the Helper-Bot-scoped document reference, then builds the inline video
-  result from that document. Saved messages that were migrated to the Helper
-  Bot retain their owner-side message id; a stale/expired reference is resolved
-  without re-uploading the bytes when the saved message still exists.
-- `APPEARANCE_VIDEO_DELIVERY` selects the preferred method; if it fails the
-  other method is tried, and if both fail the panel is answered with its
-  preserved working TEXT panel (never an empty/broken panel). Media-result
-  rejection invalidates the affected video delivery state.
+- **Direct Helper upload only:** selection/update (or an explicit retry)
+  reads the already-served Storage bytes into the bounded server cache and
+  uploads them directly with the Helper Bot via
+  `messages.UploadMediaRequest(peer=InputPeerEmpty(), media=InputMediaUploadedDocument(...))`,
+  which creates no chat message. The resulting Helper-owned `InputDocument`
+  (id, access hash, file reference) is persisted in the existing
+  `bot_settings` JSON document `appearance_media_refs:v1`; only that Helper
+  reference is stored.
+- **Panel attachment:** `apply_to_inline_results` composes the cached Helper
+  document into `InputBotInlineResultDocument(type="video", document=...,
+  send_message=InputBotInlineMessageMediaAuto(message=caption,
+  reply_markup=...))`, so the video and the existing panel keyboard/callbacks
+  belong to the same message in the originating chat. Repeated Menu opens reuse
+  the cached reference and existing panel without downloading, uploading or
+  sending media.
+- **Failure handling:** Saved Messages is never used (no owner-client send,
+  forward, relay or persisted saved-message id). Missing, expired or refused
+  references are never silently delivered as a plain text panel: the panel
+  keeps its keyboard and carries a bounded "Video preview is not attached"
+  notice. Media rejection invalidates the delivery state and schedules one
+  bounded direct-upload refresh outside the inline-query window; the refresh
+  creates no chat message.
 - All video uploads go through the existing outbound governor/egress
   admission/large-transfer slot with `telegram_media` accounting; inline
   results use the existing Helper lifecycle, callback ownership validation and
@@ -192,12 +199,10 @@ added.
 - No live Telegram client/Helper Bot credentials were used here, so these are
   verified only by implementation and offline tests, not live delivery:
   - Helper Bot accepting `messages.UploadMediaRequest(peer=InputPeerEmpty(), …)`
-    for the server-cache method;
-  - owner Saved Messages → Helper Bot document relay/reference resolution for
-    the file-ID method (including helper username/entity resolution);
-  - real `file_reference` expiry/rotation, Saved Messages deletion/replacement,
-    video inline-result rendering/playback and keyboard preservation in current
-    Telegram clients;
+    and the returned Helper `InputDocument` rendering as an inline video panel;
+  - real `file_reference` expiry/rotation, video inline-result
+    rendering/playback and keyboard/callback preservation in current Telegram
+    clients;
   - live panel replacement transitions between text/image/video and caption
     limits across clients.
 - No live Supabase/Render/bandwidth measurement was performed; limits and
@@ -1867,51 +1872,54 @@ Implemented on `c278712` and merged forward with `origin/main` `6c74d00`
 
 ---
 
-# Follow-up — Appearance Media + Menu Panel Flow (2026-12-28)
+# Follow-up — Appearance Video Attached Directly to Panel (2026-12-28)
 
-- **Root cause:** the deployed/current Menu path deleted the command, then the
-  Helper inline-query composition called `appearance_service.apply_to_inline_results`
-  → `_as_video_result` → `ensure_video_document` inside Telegram's inline answer
-  window. Missing/in-memory-only video references were prepared there: the Self
-  client ran `send_file("me", ...)` (the observed standalone Saved Messages video),
-  then the result was relayed/uploaded. Slow preparation or a rejected inline
-  media result meant Telegram never created a clickable result in the originating
-  chat, so no panel opened; the command had already been deleted and the fallback
-  had no buttons.
-- **Fix:** selection/update (`install_video` / `select_image` / preview enable)
-  saves the video once to Saved Messages, prepares the Helper Bot's own
-  client-scoped reference, and persists both in the existing `bot_settings` JSON
-  document `appearance_media_refs:v1` via `appearance_media_refs.py` (no schema
-  change). Inline composition uses only the in-memory/persisted Helper
-  `InputDocument`; it never downloads, uploads, relays or sends to Saved
-  Messages. Missing/expired/refused references fall back to the visible text
-  panel and schedule one bounded repair task (`_VIDEO_REPAIR_TIMEOUT_S = 180s`)
-  outside the inline window; repair relays the existing Saved Messages copy
-  first, then falls back to bounded saved/Storage bytes + Helper upload, without
-  a new Saved Messages upload. Selection changes invalidate old references and
-  panels; concurrent writers use revision-checked persistence so an old
-  invalidation snapshot cannot overwrite a newer reference.
+- **Root cause:** the prior flow unconditionally saved every selected video to
+  the owner's Saved Messages (`send_file("me", ...)`), then obtained the Helper
+  Bot's media reference by forwarding that saved message and relaying/fetching
+  the forwarded copy (`telegram_file_id`), with Menu opens able to schedule
+  repair that saved another copy. The inline-query path could also fall back to
+  a plain text panel and treat that as success, so the panel appeared without
+  the video.
+- **Fix:** removed the Saved Messages send/forward/relay implementation and
+  its persisted fields/`APPEARANCE_VIDEO_DELIVERY` switch. The Helper Bot now
+  uses only its supported direct upload (`messages.UploadMediaRequest` with
+  `InputPeerEmpty` and `InputMediaUploadedDocument`), which creates no chat
+  message; only the Helper `InputDocument` is cached and persisted in the
+  existing `bot_settings` JSON document `appearance_media_refs:v1` (no schema
+  change; legacy reads keep only the Helper ref). The inline result attaches
+  that document and the existing keyboard to the same `InputBotInlineMessageMediaAuto`
+  panel message in the originating chat. Menu reuses/edits the panel and never
+  starts uploads; missing/expired/rejected references show a bounded
+  "Video preview is not attached" notice with the keyboard instead of silently
+  accepting text-only delivery, and rejection refreshes via one bounded direct
+  upload outside the inline window. Selection changes invalidate old
+  references and panels; concurrent writers use revision-checked persistence.
 - **Menu/lifecycle:** `misc.py` sends the panel first and deletes the Menu
   command only after success; failure keeps the command with a visible fallback
   edit and buttons. `lifecycle.py` uses per-chat locks (global lock only for
   state), applies Appearance on reuse, and replaces panels when delivery state
   changes. `inline_sender.py` serializes per-chat reuse/create; `inline_engine.py`
-  retries media click rejection once with text fallback and schedules repair;
-  `panels.py` forwards the configured input timeout; `supervisor.py` performs a
-  bounded startup reference load.
-- **Tests:** new `tests/test_appearance_media_menu_flow.py` (11 end-to-end fake
-  Telegram/Storage rig tests: selection save/persist, idempotent repeat, exact
-  chat panel/buttons/no media side effects, repeated/concurrent Menu reuse,
-  callback owner/chat/message validation, selection change stale-panel
-  replacement, failed prep never showing old media, restart reuse, stale-write
-  persistence race, media click rejection fallback + relay repair, missing-ref
-  repair, failed panel creation fallback); `tests/test_appearance_video.py`
-  updated (43 passed together with the new file). Focused regression run
-  (Appearance, panel, callback and history suites): **378 passed**; full suite
-  excluding pre-existing untracked broken test files: **9030 passed, 27
-  skipped**, with one unrelated order-dependent `test_history_panel.py` failure
-  that passes alone (66 passed).
-  `python3 -m compileall -q backend tests` and `git diff --check`: passed.
+  retries media rejection once with a text fallback that carries the bounded
+  error notice and schedules direct refresh; `panels.py` forwards the
+  configured input timeout; `supervisor.py` loads the persisted Helper ref at
+  boot.
+- **Tests:** `tests/test_appearance_media_menu_flow.py`   was rewritten as a
+  16-test end-to-end rig over the real selection handler, service, persistence,
+  Menu, inline engine, lifecycle and callback router with recording fake
+  Telegram clients that fail on any Saved Messages send/forward/relay: direct
+  upload selection, panel+video+keyboard in the originating chat, repeated and
+  concurrent Menu reuse with zero media work, callbacks on the media panel,
+  restart with persisted Helper ref, restart without ref bounded error plus
+  direct recovery, inline media-result rejection refresh, media-click rejection
+  refresh, slow preparation not blocking inline response, unchanged image photo
+  preview, selection replacement, failed preparation never showing old media,
+  stale scheduled persistence, legacy Saved-Messages-reference rejection, failed
+  panel creation fallback, and absence of the old relay path.
+  `tests/test_appearance_video.py` was updated to direct-upload-only
+  expectations with bot-scoped document and bounded error assertions. Focused
+  run of the two files: **47 passed**; combined Appearance, inline-panel,
+  callback/lifecycle and architecture-doc regression run: **624 passed**.
 - **Live gap:** no live Telegram/Render credentials in this environment; real
-  inline cached-document rendering, Saved Messages message format and production
+  inline document rendering/playback, `file_reference` expiry and production
   deployment remain unverified live.
