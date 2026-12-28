@@ -120,6 +120,18 @@ ACTION_REUPLOAD = "reupload"
 ACTION_STORAGE_UPLOAD = "storage_upload"
 ACTION_MEDIA_FORWARD = "media_forward"
 ACTION_UNKNOWN = "unknown"
+#: Narrow exception: a user-initiated Deep Save whose destination is the
+#: owner's Saved Messages. It skips ONLY the staged percentage tiers; the
+#: independent daily/monthly limits, the 4 GB hard limit, large-transfer
+#: concurrency and fail-closed accounting still apply, and its bytes are still
+#: recorded under the normal ``telegram_media`` ledger category.
+ACTION_DEEP_SAVE_SAVED_MESSAGES = "deep_save_saved_messages"
+#: Narrow exception: the owner-initiated Appearance preview upload (gallery
+#: Storage write and, for video, the owner/Helper Bot upload that prepares the
+#: inline video result). It skips ONLY the staged percentage tiers; hard/daily
+#: limits, large-transfer concurrency, fail-closed accounting and ledger
+#: attribution remain unchanged.
+ACTION_APPEARANCE_PREVIEW = "appearance_preview"
 
 _CATEGORY_ACTIONS = {
     "text": ACTION_TEXT,
@@ -150,6 +162,10 @@ _ACTION_MIN_TIER = {
     ACTION_STORAGE_UPLOAD: POLICY_NONESSENTIAL_UPLOAD_PCT,
     ACTION_MEDIA_FORWARD: POLICY_NONESSENTIAL_UPLOAD_PCT,
     ACTION_SINGLE_MEDIA: POLICY_STRICT_TEXT_ONLY_PCT,
+    # Deep Save to Saved Messages is evaluated explicitly in
+    # ``_assert_policy_allows``; it is never denied by the staged tiers. The
+    # entry keeps the action class valid for classification.
+    ACTION_DEEP_SAVE_SAVED_MESSAGES: POLICY_STRICT_TEXT_ONLY_PCT + 10,
     # Unknown payloads are treated as potentially automatic media: they are
     # never allowed once any staged restriction is active.
     ACTION_UNKNOWN: POLICY_AUTOMATIC_MEDIA_PCT,
@@ -159,6 +175,14 @@ _ACTION_MIN_TIER = {
 #: are never marked automatic.
 _AUTOMATIC_MEDIA: ContextVar[bool] = ContextVar(
     "lifeos_automatic_outbound_media", default=False
+)
+
+#: Set ONLY around a narrow owner-initiated operation (Deep Save to Saved
+#: Messages, or an Appearance preview upload). It never applies to automatic/
+#: provider/other upload paths, and the automatic scope always takes precedence
+#: in classification.
+_STAGED_POLICY_SCOPE: ContextVar[Optional[str]] = ContextVar(
+    "lifeos_staged_policy_scope", default=None
 )
 
 _STATE_KEY = "outbound_bandwidth_state"
@@ -853,8 +877,10 @@ async def get_policy_status(now: Optional[datetime] = None) -> Dict[str, Any]:
 
 def classify_outbound_action(category: Any, action: Optional[str] = None) -> str:
     """Classify an outbound payload explicitly, never by its current size."""
+    raw_action: Optional[str] = None
     if action is not None:
         action = str(action).strip()
+        raw_action = action
         if action in _ACTION_MIN_TIER or action == ACTION_TEXT:
             resolved = action
         else:
@@ -871,6 +897,28 @@ def classify_outbound_action(category: Any, action: Optional[str] = None) -> str
         # automatic egress; the 50% tier must deny it regardless of which tool
         # or provider wrapper happens to be executing.
         return ACTION_AUTOMATIC_MEDIA
+    scope = _STAGED_POLICY_SCOPE.get()
+    key = str(category or "").strip()
+    if scope == ACTION_DEEP_SAVE_SAVED_MESSAGES:
+        # Narrow scope: ONLY the normal Single Media ledger category used by
+        # Deep Save, or an explicitly resolved Deep Save action, is exempt
+        # from the staged tiers. Provider, storage, reupload and forward
+        # categories are deliberately untouched even inside this scope.
+        if raw_action is None and key == "telegram_media":
+            return ACTION_DEEP_SAVE_SAVED_MESSAGES
+        if resolved == ACTION_DEEP_SAVE_SAVED_MESSAGES:
+            return ACTION_DEEP_SAVE_SAVED_MESSAGES
+    if scope == ACTION_APPEARANCE_PREVIEW:
+        # Narrow scope: ONLY the Appearance preview's Storage write and its
+        # single-video Telegram upload are exempt from the staged tiers. Every
+        # other category, and any use outside this scope, keeps its normal
+        # action class.
+        if raw_action == ACTION_APPEARANCE_PREVIEW:
+            return ACTION_APPEARANCE_PREVIEW
+        if raw_action is None and key in ("storage_upload", "telegram_media"):
+            return ACTION_APPEARANCE_PREVIEW
+        if resolved in (ACTION_STORAGE_UPLOAD, ACTION_SINGLE_MEDIA):
+            return ACTION_APPEARANCE_PREVIEW
     return resolved
 
 
@@ -887,6 +935,45 @@ def automatic_media_scope():
             yield
         finally:
             _AUTOMATIC_MEDIA.reset(token)
+
+    return _scope()
+
+
+def deep_save_saved_messages_scope():
+    """Mark the user-initiated Deep Save pipeline to the owner's Saved Messages.
+
+    This exempts its upload from the STAGED percentage tiers only. The monthly
+    4 GB hard limit, daily limit, large-transfer concurrency, fail-closed
+    accounting and ledger/attribution recording are all unchanged, and the
+    automatic media scope always takes precedence.
+    """
+    @contextlib.contextmanager
+    def _scope():
+        token = _STAGED_POLICY_SCOPE.set(ACTION_DEEP_SAVE_SAVED_MESSAGES)
+        try:
+            yield
+        finally:
+            _STAGED_POLICY_SCOPE.reset(token)
+
+    return _scope()
+
+
+def appearance_preview_scope():
+    """Mark ONLY the owner-initiated Appearance preview upload operation.
+
+    This exempts the preview's Storage upload and single-video Telegram upload
+    from the STAGED percentage tiers only. The monthly 4 GB hard limit, daily
+    limit, large-transfer concurrency, fail-closed accounting and
+    ledger/attribution recording are all unchanged, and the automatic media
+    scope always takes precedence.
+    """
+    @contextlib.contextmanager
+    def _scope():
+        token = _STAGED_POLICY_SCOPE.set(ACTION_APPEARANCE_PREVIEW)
+        try:
+            yield
+        finally:
+            _STAGED_POLICY_SCOPE.reset(token)
 
     return _scope()
 
@@ -910,6 +997,11 @@ def _assert_policy_allows(
             action, 0, int(snapshot.get("effective_monthly_bytes") or 0),
             str(snapshot.get("detail") or "the effective monthly metric is unavailable."),
         )
+    if action in (ACTION_DEEP_SAVE_SAVED_MESSAGES, ACTION_APPEARANCE_PREVIEW):
+        # Hard limit and trusted-measurement checks already ran above (and are
+        # repeated by the reservation). Staged percentage tiers are the only
+        # restriction these narrow scoped classes bypass.
+        return
     tier = int(snapshot.get("tier") or 0)
     minimum = _ACTION_MIN_TIER.get(action, POLICY_AUTOMATIC_MEDIA_PCT)
     if tier >= minimum:
@@ -964,9 +1056,22 @@ def ensure_action_allowed_sync(
 
 
 def effective_media_action(base: str = ACTION_SINGLE_MEDIA) -> str:
-    """Return the automatic class for a scheduled context, else ``base``."""
+    """Return the effective action class for the current execution context.
+
+    A scheduled context is ALWAYS automatic media (never exempt). In the
+    narrow Deep Save-to-Saved-Messages scope, single/bulk media resolve to the
+    Deep Save class so only the staged tiers are skipped; every other base is
+    returned unchanged.
+    """
     if _AUTOMATIC_MEDIA.get():
         return ACTION_AUTOMATIC_MEDIA
+    scope = _STAGED_POLICY_SCOPE.get()
+    if scope == ACTION_DEEP_SAVE_SAVED_MESSAGES and base in (
+        ACTION_SINGLE_MEDIA, ACTION_BULK_MEDIA,
+    ):
+        return ACTION_DEEP_SAVE_SAVED_MESSAGES
+    if scope == ACTION_APPEARANCE_PREVIEW and base == ACTION_SINGLE_MEDIA:
+        return ACTION_APPEARANCE_PREVIEW
     return base
 
 

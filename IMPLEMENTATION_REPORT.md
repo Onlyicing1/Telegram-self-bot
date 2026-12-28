@@ -1,3 +1,216 @@
+# Implementation Report — Appearance Preview Staged-Bandwidth Fix (2026-12-28)
+
+**Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)
+
+**Baseline:** `origin/main` `67cb9ae988130d02891694692284ef5941b1810c` (forward commit, no history rewrite)
+
+**Status:** Implemented and verified with local tests. Live Telegram/Render/Supabase verification was not performed.
+
+## 1. Proven root cause
+
+The production log `appearance: video upload failed: OutboundBandwidthPolicyError` came from the gallery upload catch in `backend/services/appearance_service.py::install_video`.
+
+The upload path was:
+
+1. The owner's `Upload another video` flow entered the existing Helper Bot pending-input handler `backend/bot/handlers/appearance.py::_video_input`.
+2. `_video_input` called `appearance_service.install_video(data, declared_mime)` after the bounded download.
+3. `install_video` called `outbound_bandwidth_service.ensure_action_allowed(ACTION_STORAGE_UPLOAD, len(data))`, then `_upload_sync` would call `reserve_outbound_bytes_sync("storage_upload", len(data))` before Supabase Storage received bytes.
+4. `classify_outbound_action("storage_upload")` returns `ACTION_STORAGE_UPLOAD`, whose `_ACTION_MIN_TIER` entry is `POLICY_NONESSENTIAL_UPLOAD_PCT` (80).
+5. In the production snapshot `OUTBOUND_POLICY_SNAPSHOT tier=90 effective=3634990957 ... trusted=true partial=false`, `_assert_policy_allows` evaluated `tier >= minimum` (`90 >= 80`) and raised `OutboundBandwidthPolicyError` for action `storage_upload`. The Storage upload never ran, so no video bytes reached Telegram; this matches `telegram_media_payload_out=0`.
+
+The same staged policy also denied the later Telegram video-delivery upload: `telegram_media` classifies as `ACTION_SINGLE_MEDIA` with minimum tier `POLICY_STRICT_TEXT_ONLY_PCT` (90).
+
+## 2. Fix and why its scope is narrow
+
+- `backend/services/outbound_bandwidth_service.py` adds `ACTION_APPEARANCE_PREVIEW` and `appearance_preview_scope()`, reusing the same scoped-policy pattern as `deep_save_saved_messages_scope()` (one shared context-scope mechanism, no parallel policy authority).
+- Inside that scope only `storage_upload` / `ACTION_STORAGE_UPLOAD` and `telegram_media` / `ACTION_SINGLE_MEDIA` remap to `ACTION_APPEARANCE_PREVIEW` and skip the staged percentage tiers. Outside the scope every class keeps its normal policy. Automatic-media scope still takes precedence. Unrelated provider, reupload, file upload, forward, bulk, album and automatic categories stay denied even inside the scope. `ACTION_APPEARANCE_PREVIEW` itself is resolved only inside the scope.
+- `_assert_policy_allows` runs the independent 4 GB hard-limit and trusted-measurement checks before the staged-tier bypass. Reservations still record the real bytes under `storage_upload` / `telegram_media`; daily limits, accounting write/confirmation, large-transfer slots and fail-closed behavior are unchanged.
+- `backend/services/appearance_service.py` wraps `install_image`/`install_video` gallery Storage uploads and `_reserve_and_admit_video_upload` (used by both `server_cache` and `telegram_file_id` delivery) in `appearance_preview_scope()`. A bounded notice helper reports hard-limit, daily-limit, unverifiable-measurement, accounting-unavailable and policy refusals accurately without mutating the gallery or selection. The fallback to a working text panel on video-delivery failure is preserved.
+- No schema/SQL change, no Render configuration/environment change, no new client/listener/scheduler/loop/executor, no global limit change.
+
+## 3. Test results (actual)
+
+- `tests/test_appearance_video.py` expanded with the 90% tier image/video upload, both video delivery methods, fallback, narrow-scope, retained hard/daily limit, untrusted/partial measurement, accounting failure and large-transfer concurrency tests.
+- Focused suites (`tests/test_appearance_video.py`, all Appearance suites, `tests/test_deep_save_bandwidth_exception.py`, outbound bandwidth policy/governor/governance/concurrency, egress emergency, bandwidth panel and Save album progress): **461 passed** (exit 0).
+- Broader related regression suite (30 files: Appearance/panel/inline/helper, bandwidth/egress, Save engine/albums/v2/metadata/progress/status): **1025 passed** (exit 0).
+- `compileall -q backend tests` and `git diff --check`: passed (exit 0).
+
+## 4. Remaining limitations
+
+- No live Telegram, Render or Supabase verification was performed: after deploy, retry `Upload another video` while the service is near the 90% tier and confirm the Storage upload, Helper Bot upload request, both delivery methods, rendering and actionable error messages; confirm the Render egress report and real production bandwidth accounting.
+
+---
+
+# Implementation Report — Appearance Preview Restore + Video, Deep Save Bandwidth Exception (2026-12-28)
+
+**Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)
+
+**Baseline:** `origin/main` `a133a75bd2b87e36151b6005b043186d5ceb3c50`, merged forward with latest `origin/main` `50a4ae71a3dbafdc17b2a19bf06c959e06fb93f0` (no history rewrite)
+
+**Status:** Appearance image preview restored from the last pre-removal tree
+(`d2343bf` removed it; `4115732` reconciled the removal with bandwidth work),
+video previews added on the same architecture/lifecycle with two independent
+delivery methods, and a narrow staged-bandwidth exception added for
+user-initiated Deep Save to Saved Messages. Focused/regression checks pass
+locally. Live Telegram verification was not performed. No database schema,
+Supabase write, RLS, migration history, production data, secret, Render change,
+deployment or manual restart was made.
+
+## 1. Historical image implementation restored (only image-related parts)
+
+Restored from `d2343bf^` (the last working pre-removal implementation), without
+reverting either `d2343bf` or `4115732`:
+
+- `backend/services/appearance_service.py` — image validation/upload/gallery,
+  versioned image serving, JPEG/thumbnail renditions, image URL/Open Graph
+  metadata, delivery state, panel-message replacement need calculation, and
+  inline photo-result composition.
+- `backend/bot/handlers/appearance.py` — restored Appearance UI, image gallery,
+  upload input, select/toggle handlers and image preparation on the shared panel
+  lifecycle.
+- `backend/helper/inline_engine.py` — restored media-result fallback to the
+  preserved text panel when Telegram rejects the composed photo result, plus
+  narrow media-rejection classification.
+- `backend/helper/panels.py` — restored delivery-state replacement/home-view
+  handling so enabling/disabling/switching media replaces the panel through
+  `PanelLifecycleManager.replace_panel` while preserving callback ownership and
+  Helper Bot editing rules.
+- `backend/helper/lifecycle.py` — restored the delivery-state hooks; preserved
+  later external-session attachment/detachment work.
+- `backend/bot/handlers/ai.py` — restored the media-caption-fit fallback for
+  Test Modules results.
+- `backend/bot/handlers/history.py` — restored media/video-aware panel text
+  limit and delivery-state lookup.
+- `backend/web/app.py` — restored `/appearance/preview/{version}` and
+  `/appearance/image/{version}` routes before static/SPA mounting; preserved
+  later egress middleware/optional-traffic controls.
+- `backend/services/settings_service.py` — restored the two preview settings
+  accessors, defaults and validators.
+- Tests restored: `tests/test_appearance_delivery.py`,
+  `tests/test_appearance_gallery.py`, `tests/test_appearance_image_cache.py`,
+  `tests/test_appearance_ui.py`, `tests/test_panel_update_delivery.py`,
+  `tests/test_history_panel.py`; the Appearance assertions in
+  `tests/test_database_architecture_doc.py` were restored to the 21-accessor
+  state while keeping the later migration counts.
+- Documentation updated: `AGENTS.md`, `DATABASE_ARCHITECTURE.md`, `ROADMAP.md`.
+
+## 2. Video preview architecture and delivery methods
+
+Video support reuses the restored image state, gallery, validation,
+replacement, cache, pending-input, Helper Bot, inline-result and lifecycle
+infrastructure; no second client/listener/scheduler/loop/executor or schema was
+added.
+
+- **Storage/gallery:** videos live under the same `appearance/preview` prefix
+  and share the bounded 10-item gallery; the existing key column selects an
+  image or video. Videos are kept byte-for-byte (no silent transcode, resize,
+  compression or duration/resolution limit; only Telegram's upload ceiling,
+  `MAX_VIDEO_BYTES = 2 GiB`, applies). Bounded caches: 128 MiB video-byte
+  budget, at most 8 retained document entries, with invalidation on selection/
+  deletion/reset.
+- **Direct Helper upload only:** selection/update (or an explicit retry)
+  reads the already-served Storage bytes into the bounded server cache and
+  uploads them directly with the Helper Bot via
+  `messages.UploadMediaRequest(peer=InputPeerEmpty(), media=InputMediaUploadedDocument(...))`,
+  which creates no chat message. The resulting Helper-owned `InputDocument`
+  (id, access hash, file reference) is persisted in the existing
+  `bot_settings` JSON document `appearance_media_refs:v1`; only that Helper
+  reference is stored.
+- **Panel attachment:** `apply_to_inline_results` composes the cached Helper
+  document into `InputBotInlineResultDocument(type="video", document=...,
+  send_message=InputBotInlineMessageMediaAuto(message=caption,
+  reply_markup=...))`, so the video and the existing panel keyboard/callbacks
+  belong to the same message in the originating chat. Repeated Menu opens reuse
+  the cached reference and existing panel without downloading, uploading or
+  sending media.
+- **Failure handling:** Saved Messages is never used (no owner-client send,
+  forward, relay or persisted saved-message id). Missing, expired or refused
+  references are never silently delivered as a plain text panel: the panel
+  keeps its keyboard and carries a bounded "Video preview is not attached"
+  notice. Media rejection invalidates the delivery state and schedules one
+  bounded direct-upload refresh outside the inline-query window; the refresh
+  creates no chat message.
+- All video uploads go through the existing outbound governor/egress
+  admission/large-transfer slot with `telegram_media` accounting; inline
+  results use the existing Helper lifecycle, callback ownership validation and
+  Helper-only edit rules.
+
+## 3. Deep Save to Saved Messages bandwidth exception and retained limits
+
+- Added the scoped `ACTION_DEEP_SAVE_SAVED_MESSAGES` classification and
+  `deep_save_saved_messages_scope()` in
+  `backend/services/outbound_bandwidth_service.py`. `execute_save` wraps
+  single-item and album Deep Save (`_deep_save_one`/`_deep_save_album`) in that
+  scope.
+- Inside the scope only the user-initiated Deep Save pipeline to the owner's
+  Saved Messages skips the staged percentage tiers (single saves and albums).
+  Automatic media (`automatic_media_scope`) still takes precedence and remains
+  blocked, and unrelated `storage_upload`, `provider_media`, `reupload`,
+  `file_upload`, `media_forward` and other destinations remain subject to the
+  staged policy.
+- Every Deep Save upload still reserves/records bytes in the outbound bandwidth
+  ledger under its existing `telegram_media` category and keeps attribution
+  labels (`deep_save`/`album_member`).
+- Retained unchanged: independent 4 GB monthly hard limit, daily limit,
+  large-transfer concurrency slot, trusted/fail-closed measurement and
+  accounting-failure denial. No monitoring was disabled and no limit changed
+  globally.
+
+## 4. Tests and actual results
+
+- New `tests/test_appearance_video.py`: **16 passed** (validation, WebM metadata,
+  gallery/UI, server-cache upload + cache reuse + single-flight, Saved Messages
+  file-ID flow + bot-scoped document + refresh without re-upload, relay-failure
+  fallback, all-failure text fallback, stale selection disable, video
+  transition/failed replacement, lifecycle replacement state, media rejection
+  classification, same-panel select action).
+- New `tests/test_deep_save_bandwidth_exception.py`: **20 passed** (staged tiers
+  50–90 exemption, automatic-media precedence, unrelated-action denial, ledger
+  accounting, daily limit, 4 GB hard limit and reservation ceiling, fail-closed
+  untrusted measurement/accounting, single save and album end-to-end, attribution
+  labels).
+- Updated `tests/test_save_album_view_once_progress.py` tests that previously
+  asserted Deep Save refusal at staged thresholds now assert the narrow
+  exemption while also proving ordinary bulk/single media stays denied.
+- Restored `tests/test_appearance_delivery.py` now picks the real
+  `_inline_router` handler from the current registration (which also registers
+  the newer bot-inline-send capture handler); it no longer assumes exactly one
+  registered handler.
+- Focused/regression suite (30 test files covering Appearance, video, insertion/
+  inline/panel/callback ownership, History panel, Save engine + albums + album
+  view-once + metadata + semantics, bandwidth governor/policy/egress/panel and
+  database architecture doc), rerun after merging latest `origin/main`
+  `50a4ae7`: **855 passed** (exit 0, 3 unrelated deprecation warnings).
+- Upstream latest-main suite (`test_chat_interaction_modes.py`,
+  `test_history_ai_tools.py`, `test_large_context_processing.py`,
+  `test_model_maintenance.py`, `test_auto_delete_mode_and_interactions.py`)
+  after the merge: **221 passed** (exit 0).
+- A combined run that places `test_bandwidth_panel.py` before
+  `test_chat_interaction_modes.py` shows 1074 passed plus 2 order-dependent
+  failures in the Replace follow-up tests; the same 2 failures reproduce on
+  unmodified `origin/main` `50a4ae7` and both pass when the suites are run
+  separately, so they are pre-existing upstream test-order coupling rather than
+  this change.
+- `compileall -q backend tests`: passed (exit 0).
+- `git diff --check`: passed (exit 0).
+
+## 5. Remaining live Telegram/API verification gaps
+
+- No live Telegram client/Helper Bot credentials were used here, so these are
+  verified only by implementation and offline tests, not live delivery:
+  - Helper Bot accepting `messages.UploadMediaRequest(peer=InputPeerEmpty(), …)`
+    and the returned Helper `InputDocument` rendering as an inline video panel;
+  - real `file_reference` expiry/rotation, video inline-result
+    rendering/playback and keyboard/callback preservation in current Telegram
+    clients;
+  - live panel replacement transitions between text/image/video and caption
+    limits across clients.
+- No live Supabase/Render/bandwidth measurement was performed; limits and
+  accounting behavior above are verified by the offline test suites and source
+  review only.
+
+---
+
 # Implementation Report — Replace Inline Keyboard Preservation (2026-12-25 follow-up)
 
 **Repository:** `Onlyicing1/Telegram-self-bot` (LifeOS)
@@ -874,6 +1087,96 @@ Inspected baseline: `origin/main` `9216a8900453e800e1dbf8b0c67d26637b686756`.
 AI_LATENCY_TRACE id=9f3a1c7d2e40 outcome=success total_ms=1619.8 stage_count=11 dropped=0 skipped=0 provider=gemini model=gemini-2.5-flash provider_calls=2 provider_retries=0 tool_calls=0 db_calls=6 db_ms=48.2 stages=telegram_update:1.8:ok,semaphore_wait:0.3:ok,config_load:12.4:ok,telegram_context:41.6:ok(messages=10),ai_history_restore:26.7:ok(depth=1,count=50),context_build:1.2:ok(depth=1),prompt_build:8.9:ok(depth=1),provider_request:1498.3:ok(depth=1,attempt=1,call=primary),conversation_update:0.6:ok(depth=1),ai_engine:1536.9:ok,telegram_delivery:26.8:ok(chunks=1)
 ```
 
+## Model Maintenance delivery — manual/automatic testing, refresh and provider updates
+
+Implemented on `c278712` and merged forward with `origin/main` `6c74d00`
+(2026-12-25); the merged large-context work from main is preserved untouched.
+
+### Implemented behavior
+
+- **Manual actions** in the new **Model Maintenance** panel (AI main panel,
+  Provider panel and Test Modules results all link to it):
+  - **Test Models** keeps the existing streaming Test Modules diagnostic.
+  - **Refresh Models** runs the new multi-provider refresh and reports added,
+    removed, returned and metadata-changed models.
+  - **Update Providers** validates configured provider keys with isolated
+    per-provider probes.
+  - **Refresh Providers and Test Models** runs the combined workflow in order:
+    Provider Update → Model Refresh → Model Testing → shared candidate pool.
+- **Automatic schedules** for `provider_update`, `model_refresh`,
+  `model_testing` and the optional `combined` workflow. Each job has its own
+  toggle, schedule, Run Now, last/next execution and last result. Modes:
+  every N minutes (1–1440), every N hours (1–168), daily HH:MM and weekly on
+  multiple selected weekdays HH:MM, using the project's existing scheduling
+  primitives and timezone convention (default `TZ`, fallback Asia/Tehran/UTC).
+  Changes and disable take effect without restart; state is persisted in one
+  bounded `bot_settings` document (`ai_model_maintenance:v1`) — no Supabase
+  schema change. Schedules and results restore at boot through the existing
+  `Supervisor` and are driven by the existing `TaskScheduler` wake loop (no
+  second scheduler/executor/loop).
+- **Overlap, duplicate and catch-up safety**: one in-memory single-flight claim
+  covers manual Test Modules streaming, manual maintenance actions, scheduled
+  jobs and recovery. Due boundaries advance before execution; an occurrence
+  more than 60 seconds overdue is skipped forward (`missed_during_downtime`),
+  never replayed. When the combined schedule is due, overlapping individual
+  due jobs are consumed by the combined run instead of duplicated.
+- **Provider recovery**: temporary rate limits, exhausted quota, authentication
+  failures, removed/invalid models and temporary errors stay distinct.
+  Cooldowns and `Retry-After` are respected; eligible due recovery is driven by
+  the same scheduler. Recovery rechecks only the affected provider, refreshes
+  its catalog when possible, retests eligible models and restores proven
+  models to the existing ProviderManager candidate pool and health state.
+  User-disabled providers are never probed, enabled or modified; credentials
+  and endpoints are never overwritten or invented; auth failures are not
+  auto-retried (a manual recheck or changed credential can recover them).
+- **Last-known-good preservation**: a failed or incomplete model discovery
+  keeps the previous catalog and removes nothing; only a complete successful
+  response updates the current catalog. `ever_seen` distinguishes new models
+  from previously unavailable models that returned. Only complete test runs
+  publish the pool; partial runs never replace saved results or the pool.
+- **Resource protection**: bounded provider refresh/probe concurrency (3),
+  one-at-a-time testing per provider, reuse of refreshed catalogs by Model
+  Testing/combined runs to avoid duplicate discovery, isolated per-provider
+  failures, concise credential-free logs, and bounded persisted state.
+- **UI**: manual vs automatic actions are separated; panels show schedule
+  status/configuration, last and next execution, provider discovery results,
+  discovered/tested/passed/failed/skipped counts, cooldown waits, partial
+  failures and recovery status. Existing Test Modules, Provider, Model
+  Fallback and Automatic Fallback panels/callbacks remain registered.
+
+### Changed files
+
+| File | Change |
+|---|---|
+| `backend/ai/model_maintenance.py` | New persisted maintenance service: schedule validation/modes, single-flight claims, provider gating/blocks, catalog change detection/LKG, testing analysis/pool/health/snapshot recording, combined workflow, due scheduling/recovery, formatting helpers. |
+| `backend/ai/model_discovery.py` | Records last discovery HTTP status and `Retry-After` (delta or HTTP date), exposes `get_last_fetch_error`; clears error metadata on resets/cache clears. |
+| `backend/ai/discovery.py` | Added ENV-only `scan_provider_configs()` and isolated `probe_provider(name)` without cache writes. |
+| `backend/ai/model_tester.py` | Optional maintenance inputs (`providers_status`, `catalogs`, `skip_providers`, `skip_pairs`, `preserve_providers`, `per_provider_concurrency`) with backward-compatible call signatures and per-provider semaphores. |
+| `backend/ai/providers/manager/manager.py` | Added `get_model_candidates`, `provider_health_state`, `record_maintenance_success`, `record_maintenance_failure` (auth/quota/rate/removed/temporary classification). |
+| `backend/ai/task_scheduler.py` | Optional maintenance hook on the existing wake loop; launches one tracked execution task and cancels it on stop; next-due hint included in sleep calculation. |
+| `backend/runtime/supervisor.py` | Loads persisted maintenance state at boot (non-fatal timeout-guarded) and passes the service to `TaskScheduler`. |
+| `backend/bot/handlers/ai.py` | Model Maintenance + automatic job panels, manual/automatic callbacks and inputs, links from AI/Provider/Test Modules panels, single-flight coordination for streaming tests. |
+| `backend/bot/handlers/ai_test_progress.py` | Releases the model_testing claim and records the completed streaming payload into maintenance state (without a second snapshot write). |
+| `tests/test_model_maintenance.py` | New regression suite covering all required manual/automatic, scheduling, persistence, overlap, ordering, isolation, recovery, catalog change, runtime pool, UI and backward-compatibility scenarios. |
+| `IMPLEMENTATION_REPORT.md`, `ROADMAP.md` | Delivery record and roadmap status. |
+
+### Validation
+
+- Focused post-merge suite (`tests/test_model_maintenance.py`, model tester/candidate/fallback/editor suites, task scheduler, runtime wiring, Glass UI, model selection, large-context processing and chat interaction modes): **339 passed**.
+- Full suite after merging `origin/main` (`PYTHONPATH=/tmp/pydeps:. python3 -m pytest -q`): **8,847 passed, 27 skipped, 1 failed**; the single failure is `tests/test_40_usage_read_side.py::test_daily_usage_read`, an unrelated existing time-of-day boundary test (26-hours-ago sample crosses two UTC dates near midnight); it reproduces alone and was not modified in this delivery.
+- `python3 -m compileall -q backend tests`: exit 0.
+- `python3 -m py_compile` all changed files: exit 0.
+- `git diff --check`: exit 0.
+
+### Remaining verification gaps
+
+- No live Telegram session, live provider/network calls or deployment were run;
+  tests use scripted discovery/providers and an in-memory settings store.
+- Large-context distribution, chunk scheduling and synthesis logic were not
+  modified.
+
+---
+
 ## 7. Continue Search / Answer Is Wrong callback fix (2026-12-25)
 
 ### Confirmed root causes
@@ -1566,3 +1869,57 @@ AI_LATENCY_TRACE id=9f3a1c7d2e40 outcome=success total_ms=1619.8 stage_count=11 
    `delivery_confirmed=true` and `delivery_outcome=confirmed` only when the
    Telegram message was actually accepted; a failed delivery must stay
    `delivery_confirmed=false` while synthesis status remains separate.
+
+---
+
+# Follow-up — Appearance Video Attached Directly to Panel (2026-12-28)
+
+- **Root cause:** the prior flow unconditionally saved every selected video to
+  the owner's Saved Messages (`send_file("me", ...)`), then obtained the Helper
+  Bot's media reference by forwarding that saved message and relaying/fetching
+  the forwarded copy (`telegram_file_id`), with Menu opens able to schedule
+  repair that saved another copy. The inline-query path could also fall back to
+  a plain text panel and treat that as success, so the panel appeared without
+  the video.
+- **Fix:** removed the Saved Messages send/forward/relay implementation and
+  its persisted fields/`APPEARANCE_VIDEO_DELIVERY` switch. The Helper Bot now
+  uses only its supported direct upload (`messages.UploadMediaRequest` with
+  `InputPeerEmpty` and `InputMediaUploadedDocument`), which creates no chat
+  message; only the Helper `InputDocument` is cached and persisted in the
+  existing `bot_settings` JSON document `appearance_media_refs:v1` (no schema
+  change; legacy reads keep only the Helper ref). The inline result attaches
+  that document and the existing keyboard to the same `InputBotInlineMessageMediaAuto`
+  panel message in the originating chat. Menu reuses/edits the panel and never
+  starts uploads; missing/expired/rejected references show a bounded
+  "Video preview is not attached" notice with the keyboard instead of silently
+  accepting text-only delivery, and rejection refreshes via one bounded direct
+  upload outside the inline window. Selection changes invalidate old
+  references and panels; concurrent writers use revision-checked persistence.
+- **Menu/lifecycle:** `misc.py` sends the panel first and deletes the Menu
+  command only after success; failure keeps the command with a visible fallback
+  edit and buttons. `lifecycle.py` uses per-chat locks (global lock only for
+  state), applies Appearance on reuse, and replaces panels when delivery state
+  changes. `inline_sender.py` serializes per-chat reuse/create; `inline_engine.py`
+  retries media rejection once with a text fallback that carries the bounded
+  error notice and schedules direct refresh; `panels.py` forwards the
+  configured input timeout; `supervisor.py` loads the persisted Helper ref at
+  boot.
+- **Tests:** `tests/test_appearance_media_menu_flow.py`   was rewritten as a
+  16-test end-to-end rig over the real selection handler, service, persistence,
+  Menu, inline engine, lifecycle and callback router with recording fake
+  Telegram clients that fail on any Saved Messages send/forward/relay: direct
+  upload selection, panel+video+keyboard in the originating chat, repeated and
+  concurrent Menu reuse with zero media work, callbacks on the media panel,
+  restart with persisted Helper ref, restart without ref bounded error plus
+  direct recovery, inline media-result rejection refresh, media-click rejection
+  refresh, slow preparation not blocking inline response, unchanged image photo
+  preview, selection replacement, failed preparation never showing old media,
+  stale scheduled persistence, legacy Saved-Messages-reference rejection, failed
+  panel creation fallback, and absence of the old relay path.
+  `tests/test_appearance_video.py` was updated to direct-upload-only
+  expectations with bot-scoped document and bounded error assertions. Focused
+  run of the two files: **47 passed**; combined Appearance, inline-panel,
+  callback/lifecycle and architecture-doc regression run: **624 passed**.
+- **Live gap:** no live Telegram/Render credentials in this environment; real
+  inline document rendering/playback, `file_reference` expiry and production
+  deployment remain unverified live.

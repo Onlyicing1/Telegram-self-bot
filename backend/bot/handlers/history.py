@@ -53,6 +53,7 @@ from backend.helper.rpc_timeout import rpc_await
 from backend.runtime.task_guard import guarded_create_task
 from backend.telegram_api.peers import PeerType, classify_entity
 from backend.services import (
+    appearance_service,
     history_ai_service,
     history_policy,
     history_service,
@@ -104,8 +105,11 @@ DIALOGS_TIMEOUT_S = 15.0
 OPERATION_TIMEOUT_S = 300.0
 LINK_RESOLVE_TIMEOUT_S = 60.0
 
-#: Telegram's own bound for a text message. Every panel is a text message
-#: with buttons, so this single bound applies to every panel view.
+#: Telegram's own bound for a text message. A panel with Appearance preview is
+#: a PHOTO or VIDEO message, so its text is a CAPTION
+#: (``appearance_service.MAX_CAPTION_CHARS``); a plain text panel carries this
+#: larger bound. The panel's on-screen state decides only how much text the
+#: SAME message can take — never its destination.
 MAX_RESULT_TEXT_CHARS = 4096
 
 #: A paginated result keeps the original inline panel and its Telegram limits.
@@ -1064,12 +1068,18 @@ def _edit_failure_kind(error: str) -> str:
     return _EDIT_ERROR_KINDS.get(str(error or ""), "telegram_error")
 
 
-def _panel_limit() -> int:
-    """The Telegram text limit of a panel message.
-
-    A panel is text with buttons, so there is exactly one bound.
-    """
-    return MAX_RESULT_TEXT_CHARS
+def _panel_limit(panel_chat_id: int, panel_msg_id: int) -> tuple[int, bool]:
+    """The Telegram text limit of THIS panel and whether it is a media panel."""
+    state = appearance_service.delivered_state(panel_chat_id, panel_msg_id)
+    media_panel = (
+        state[0] in ("media", "video")
+        if state else appearance_service.preview_active()
+    )
+    limit = (
+        appearance_service.MAX_CAPTION_CHARS if media_panel
+        else MAX_RESULT_TEXT_CHARS
+    )
+    return limit, media_panel
 
 
 def _forget_panel_pages(panel_chat_id: int, panel_msg_id: int) -> None:
@@ -1140,11 +1150,13 @@ async def _deliver_result(
 ) -> tuple[bool, str]:
     """Edit the ORIGINAL panel with page 1; never replace or redirect it.
 
-    The Helper Bot performs the edit (``_editor`` builds an inline-only
-    editor); a refusal is returned as an honest failure and no other panel,
-    chat or message is created.
+    The panel's on-screen delivery state decides only how much text Telegram
+    can carry (media caption vs text message) — it never changes the
+    destination. The Helper Bot performs the edit (``_editor`` builds an
+    inline-only editor); a refusal is returned as an honest failure and no
+    other panel, chat or message is created.
     """
-    limit = _panel_limit()
+    limit, media_panel = _panel_limit(panel_chat_id, panel_msg_id)
     pages = _paginate(body, limit)
     total = len(pages)
     retained_chars = sum(_text_units(page) for page in pages)
@@ -1168,9 +1180,9 @@ async def _deliver_result(
         if total > 1:
             _remember_pages(panel_chat_id, panel_msg_id, pages, token)
         logger.info(
-            "HISTORY_RESULT_DELIVERED path=helper-inline-panel "
+            "HISTORY_RESULT_DELIVERED path=helper-inline-panel media=%s "
             "pages=%s chars=%s",
-            total, _text_units(text),
+            media_panel, total, _text_units(text),
         )
         return True, ""
     error = editor.last_error or "NoEditablePanel"

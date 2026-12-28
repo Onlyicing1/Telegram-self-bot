@@ -8,7 +8,9 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import (
+    FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse,
+)
 
 from backend.db import client as db_client
 from backend.health import snapshot as health_snapshot
@@ -361,11 +363,65 @@ def _apply_runtime_selection(provider: str, model: str) -> None:
         logger.warning("api/ai: runtime selection apply failed: %s", exc)
 
 
+# ── Appearance preview ───────────────────────────────────────────────────────
+#
+# These two routes are registered BEFORE the SPA fallback (added in
+# mount_static below), so they are never shadowed by it and the existing
+# /guide mount is untouched.
+#
+#   /appearance/preview/<version> — the public page Telegram fetches for its
+#     web-page preview: Open Graph tags + an immediate continue to /guide/.
+#   /appearance/image/<version>   — the stored image itself, versioned per
+#     upload so a replacement is never served from Telegram's preview cache.
+
+@app.get("/appearance/preview/{version}")
+async def appearance_preview(version: str):
+    from backend.services import appearance_service
+
+    meta = appearance_service.preview_meta(version)
+    if meta is None:
+        raise HTTPException(status_code=404, detail="Not found")
+    return HTMLResponse(appearance_service.preview_html(meta))
+
+
+@app.get("/appearance/image/{version}")
+async def appearance_image(version: str, fmt: str = "", thumb: int = 0):
+    from backend.services import appearance_service
+
+    # Telegram fetches an inline photo as a JPEG web document, so the panel's
+    # media points here with ``?fmt=jpeg``, and its required THUMBNAIL document
+    # points here with ``?fmt=jpeg&thumb=1``. The stored object is untouched:
+    # both renditions are encoded on demand from the same bytes.
+    if (fmt or "").strip().lower() in ("jpeg", "jpg"):
+        encoded = await (
+            appearance_service.telegram_thumb(version)
+            if thumb
+            else appearance_service.telegram_photo(version)
+        )
+        if encoded is None:
+            raise HTTPException(status_code=404, detail="Not found")
+        return Response(
+            content=encoded,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        )
+
+    payload = await appearance_service.image_payload(version)
+    if payload is None:
+        raise HTTPException(status_code=404, detail="Not found")
+    data, media_type = payload
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
+
+
 # ── Appearance preview video (HTTP inline media) ─────────────────────────────
 #
 # Telegram fetches these public, versioned URLs itself when the Helper Bot
 # sends an inline video result. They are registered BEFORE the SPA fallback,
-# serve ONLY the currently selected video version, and never proxy arbitrary
+# serve ONLY the currently selected MP4 version, and never proxy arbitrary
 # Storage keys. Traffic uses the existing outbound governor and emergency
 # admission; the selected bytes are served from a bounded RAM cache.
 
@@ -379,15 +435,18 @@ async def _admit_appearance_egress(byte_count: int):
     size = int(byte_count or 0)
     if size <= 0:
         return None
-    await bw.ensure_action_allowed(bw.ACTION_SINGLE_MEDIA, size)
-    admission = await egress_emergency.admit_transfer(
-        size, label="appearance_download",
-    )
-    try:
-        await bw.reserve_outbound_bytes("telegram_media", size)
-    except BaseException:
-        admission.release()
-        raise
+    # The Appearance preview scope bypasses only staged percentage tiers; the
+    # independent hard monthly/daily limits and trusted measurement still run.
+    with bw.appearance_preview_scope():
+        await bw.ensure_action_allowed(bw.ACTION_SINGLE_MEDIA, size)
+        admission = await egress_emergency.admit_transfer(
+            size, label="appearance_download",
+        )
+        try:
+            await bw.reserve_outbound_bytes("telegram_media", size)
+        except BaseException:
+            admission.release()
+            raise
     return admission
 
 

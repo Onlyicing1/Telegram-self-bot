@@ -257,16 +257,42 @@ layer — an execution interface, never just a text response.
   Anti-Edit / Anti-Delete keeps its existing private-chat capture scope.
 - **Settings / General**, **Context Panel**, **Health Dashboard**.
 - **Appearance** — the owner's personalization, kept out of Settings: a
-  shared static header and per-main-page title/body overrides for exactly the
-  top-level pages. Values are three `panel_settings` columns owned by
-  `settings_service` (`appearance_*`) and composed centrally by
+  shared static header, per-main-page title/body overrides for exactly the
+  top-level pages, and an optional preview image or video with its own switch.
+  Values are five `panel_settings` columns owned by `settings_service`
+  (`appearance_*`) and composed centrally by
   `backend/services/appearance_service.py` at the panel render boundary, so
-  dynamic results, pickers and confirmations are never rewritten. Panels are
-  text-and-buttons only: no image, photo result, uploaded media, Storage
-  object, URL or web-page card is ever part of a panel, and there is no
-  image endpoint or preview route. The Helper Bot is the only editor of this
-  panel. See §31.3 part 15 of `DATABASE_ARCHITECTURE.md` and
-  `IMPLEMENTATION_REPORT.md`.
+  dynamic results, pickers and confirmations are never rewritten. Images are
+  delivered as the panel message's OWN PHOTO with the page text as its caption
+  (`/appearance/image/<version>`); videos are delivered as the panel's own
+  video result from a reusable Helper-Bot document reference, attached to the
+  same panel message that carries the inline keyboard and callbacks. Selection,
+  updating or an explicit retry uploads the video directly with the Helper Bot
+  (`messages.UploadMediaRequest` with `InputPeerEmpty` and
+  `InputMediaUploadedDocument`, which creates no chat message); only the
+  prepared Helper `InputDocument` reference is persisted in the existing
+  `bot_settings` JSON document `appearance_media_refs:v1` (no schema change).
+  Saved Messages is never used for this feature: no media is sent, forwarded
+  or relayed there, and no saved-message id or owner-client document is stored.
+  Inline-query results are composed only from the in-memory/persisted Helper
+  reference, never downloads or uploads; a missing, expired or refused
+  reference is never silently accepted as a plain text panel: the panel
+  carries a bounded "Video preview is not attached" notice and a bounded
+  background task refreshes the reference by direct upload outside the inline
+  window. Opening Menu never starts media preparation or upload. Only a durable
+  Storage object key is stored, never bytes or a signed URL. Enabling,
+  disabling or switching the selected media REPLACES the panel message through
+  `PanelLifecycleManager.replace_panel` (create first, delete the old message
+  after); failed media attachment keeps the panel working with its keyboard
+  and the visible bounded error. The Menu command is deleted only after the
+  panel exists; failure keeps the command and edits in a visible fallback with
+  buttons. Owner-initiated preview uploads use a narrow staged-bandwidth
+  exception (`appearance_preview_scope`) covering only the gallery Storage
+  write and the single-video Telegram upload; unrelated upload classes stay
+  restricted, and the 4 GB hard limit, daily limit, large-transfer concurrency,
+  fail-closed accounting and ledger recording remain enforced. The Helper Bot
+  is the only editor of this panel. See §31.3 part 15 of
+  `DATABASE_ARCHITECTURE.md` and `IMPLEMENTATION_REPORT.md`.
 
 Actions (`action:*`), panels (`panel:*`), and inputs (`input:*`) are registered
 through `backend/helper` registries and dispatched by `panels._callback_router`.
@@ -400,6 +426,13 @@ source message
   TTL, in `_deep_save_one` and in every album member. The classification is
   kept only as safe `[SAVE_TRACE]` evidence (`ephemeral_guard`,
   `member_N_ephemeral`); there is no refusal branch and no bypass to maintain.
+- **Bandwidth policy**: user-initiated Deep Save to the owner's Saved Messages
+  is narrowly exempt from the staged monthly percentage tiers (single saves
+  and albums) through a scoped policy action; unrelated media/provider/
+  automatic/other-destination uploads stay subject to the staged policy. Every
+  Deep Save upload is still recorded in the outbound bandwidth ledger and
+  attribution, and the independent 4 GB monthly hard limit, daily limit,
+  large-transfer concurrency slot and fail-closed accounting remain enforced.
 - **Transfer progress**: `execute_save` / `execute_link_save` accept an optional
   `progress` observer (`SaveProgressEvent`, real Telethon byte counts). Both
   Glass inputs bind

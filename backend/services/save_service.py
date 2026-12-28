@@ -2261,26 +2261,34 @@ async def execute_save(
                 )
 
         try:
-            if len(members) <= 1:
-                return await _deep_save_one(
-                    client, owner_id, reply_msg, tz_str,
-                    metadata=metadata, progress=progress, item_index=1, item_count=1,
-                    trace=trace,
-                )
+            # Deep Save's ONLY destination is the owner's Saved Messages ("me").
+            # This scope skips staged percentage tiers for this user-initiated
+            # pipeline only; hard/daily limits, concurrency, accounting and
+            # automatic-media classification are unchanged.
+            from backend.services import outbound_bandwidth_service as _bw
 
-            outcome = await _deep_save_album(
-                client, owner_id, members, tz_str,
-                metadata=metadata, progress=progress, trace=trace,
-            )
-            logger.info(
-                "[SAVE] album finished: %d files, %s",
-                len(members), "saved" if outcome.saved else "not saved",
-            )
-            trace.returned(
-                "save", "execute_save",
-                save_trace.OUTCOME_OK if outcome.saved else save_trace.OUTCOME_REFUSED,
-            )
-            return outcome
+            with _bw.deep_save_saved_messages_scope():
+                if len(members) <= 1:
+                    return await _deep_save_one(
+                        client, owner_id, reply_msg, tz_str,
+                        metadata=metadata, progress=progress,
+                        item_index=1, item_count=1, trace=trace,
+                    )
+
+                outcome = await _deep_save_album(
+                    client, owner_id, members, tz_str,
+                    metadata=metadata, progress=progress, trace=trace,
+                )
+                logger.info(
+                    "[SAVE] album finished: %d files, %s",
+                    len(members), "saved" if outcome.saved else "not saved",
+                )
+                trace.returned(
+                    "save", "execute_save",
+                    save_trace.OUTCOME_OK if outcome.saved
+                    else save_trace.OUTCOME_REFUSED,
+                )
+                return outcome
         finally:
             if admission is not None:
                 admission.release()

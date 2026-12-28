@@ -5584,6 +5584,22 @@ is shown ABOVE that live content rather than replacing it.
   but still stored. No other object is touched.
 - **Clear selection (`clear_selection`)** writes `''` and deletes nothing; every
   stored image remains in the gallery.
+- **Video support (no schema change):** the same key column selects either an
+  image or a video object under `IMAGES_PREFIX`; the shared bounded gallery
+  holds at most 10 images/videos. Videos are stored untouched (no transcode,
+  resize or quality change), bounded only by Telegram's upload ceiling
+  (`MAX_VIDEO_BYTES = 2 GiB`). Delivery uses only a Helper Bot direct upload
+  (`messages.UploadMediaRequest` with `InputPeerEmpty` and
+  `InputMediaUploadedDocument`, no chat message); the prepared Helper
+  `InputDocument` is cached and persisted in the existing `bot_settings` JSON
+  document `appearance_media_refs:v1`, and attached with the panel keyboard to
+  the same inline panel message in the originating chat. Saved Messages is not
+  used, and a missing/expired/refused reference shows a bounded error notice
+  with the keyboard and refreshes through one bounded direct upload outside the
+  inline window. Owner-initiated preview uploads use the narrow
+  `appearance_preview_scope` exception for staged percentage tiers only; the
+  hard limit, daily limit, concurrency, fail-closed accounting and ledger stay
+  enforced.
 - **Reset (`reset_header` / `reset_page_text`)** writes `''` or drops the page
   entry; it does not touch the preview image or the gallery.
 

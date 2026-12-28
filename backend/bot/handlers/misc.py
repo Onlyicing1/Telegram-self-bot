@@ -1009,17 +1009,44 @@ def register(client, owner_id: int):
 
         helper = get_client()
         if helper is None:
-            text, _ = render_edit("LifeOS", "Choose a category:", _build_menu_buttons())
-            await rpc_await(event.edit(text), timeout=_RPC_T, label="menu.no_helper_edit")
+            text, buttons = render_edit("LifeOS", "Choose a category:", _build_menu_buttons())
+            await rpc_await(
+                event.edit(text, buttons=buttons),
+                timeout=_RPC_T,
+                label="menu.no_helper_edit",
+            )
             return
 
         try:
-            await rpc_await(event.delete(), timeout=_RPC_T, label="menu.delete")
-            await rpc_await(send_inline_panel(client, event.chat_id, "menu"), timeout=_RPC_T, label="menu.send_inline")
+            sent = await rpc_await(
+                send_inline_panel(client, event.chat_id, "menu"),
+                timeout=_RPC_T,
+                label="menu.send_inline",
+            )
         except Exception as exc:
             logger.warning("menu inline send failed: %s", exc)
+            sent = False
+
+        if sent:
+            # Delete the command only after the panel message exists.
             try:
-                text, _ = render_edit("LifeOS", "Choose a category:", _build_menu_buttons())
-                await rpc_await(event.edit(text), timeout=_RPC_T, label="menu.fallback_edit")
-            except Exception:
-                pass
+                await rpc_await(event.delete(), timeout=_RPC_T, label="menu.delete")
+            except Exception as exc:
+                logger.warning("menu command delete failed: %s", exc)
+            return
+
+        # The command was kept; show a visible fallback with usable buttons.
+        try:
+            text, buttons = render_edit(
+                "LifeOS",
+                "Choose a category:\n\n"
+                "_Panel could not open. The command was kept; send Menu to retry._",
+                _build_menu_buttons(),
+            )
+            await rpc_await(
+                event.edit(text, buttons=buttons),
+                timeout=_RPC_T,
+                label="menu.fallback_edit",
+            )
+        except Exception:
+            pass

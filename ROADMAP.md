@@ -106,7 +106,13 @@ real egress sources continue to be investigated.
 Intended behavior (all on the EXISTING governor and lifecycle):
 
 - the staged monthly policy (50/60/70/80/90 %) and the independent 4 GB monthly
-  hard limit stay in force, unchanged;
+  hard limit stay in force, unchanged for unrelated traffic; a narrow
+  user-initiated Deep Save → Saved Messages exception bypasses only the staged
+  percentage tiers (single saves and albums), while the 4 GB hard limit, daily
+  limit, large-transfer slot, fail-closed accounting and ledger recording remain
+  enforced; a similarly narrow scoped exception keeps owner-initiated Appearance
+  preview image/video uploads usable at the 90% tier, with the same retained
+  limits and no exemption for unrelated upload classes;
 - text and owner control paths remain exempt and prioritized;
 - a large governed upload (≥ 8 MiB) now holds a process-wide slot for its whole
   duration, so two large uploads cannot run concurrently; the second is refused
@@ -1167,11 +1173,45 @@ by those suites; the audit confirmed no Appearance coverage was lost.
 Implemented: one Appearance category, shared header overrides, per-main-page
 title/body overrides, and a preview image with an independent switch, delivered
 as the panel's own photo with a versioned `/appearance/image/<version>` rendition,
-backed by a durable Storage object key and a ten-image bounded gallery.
+backed by a durable Storage object key and a ten-item bounded gallery.
 
-Still required (Stage 2): live Telegram verification of small-preview rendering,
-tap-through and keyboard preservation on current clients; optional strict-write
-hardening for the remaining panel settings.
+The image-preview implementation removed in `d2343bf` was restored from the
+last working pre-removal tree (image UI/handlers/service/gallery, media delivery
+and inline-result integration, image cache and panel lifecycle, settings
+accessors, tests and documentation) while preserving unrelated later changes.
+Video previews use the same lifecycle and gallery with direct Helper Bot
+upload only: the selected video's Storage bytes are uploaded through
+`messages.UploadMediaRequest` (`InputPeerEmpty`, `InputMediaUploadedDocument`,
+no chat message), the prepared Helper `InputDocument` is cached and persisted
+in the existing `bot_settings` document `appearance_media_refs:v1`, and the
+inline result attaches that document and the panel keyboard to the same panel
+message in the originating chat. Saved Messages is never used; missing,
+expired or refused references show a bounded error notice with the keyboard
+and refresh through one bounded direct upload outside the inline window, while
+Menu opens never trigger media work. Video bytes/duration/resolution are not
+transcoded or restricted beyond Telegram's upload ceiling, and delivery state
+is bounded.
+
+Deep Save to Saved Messages now has a narrow staged-bandwidth exception (single
+and album), with the independent 4 GB monthly hard limit, daily limit,
+large-transfer concurrency, fail-closed accounting and ledger attribution
+preserved.
+
+Appearance preview uploads (gallery Storage write and the single-video Telegram
+upload for direct Helper delivery) now have a narrow scoped staged-bandwidth
+exception through `appearance_preview_scope()`, following the same pattern as
+Deep Save. It bypasses only the staged percentage tiers inside the explicit
+Appearance upload scope; unrelated Telegram media, provider, storage, reupload,
+file, forward, bulk and automatic uploads stay restricted, and the 4 GB monthly
+hard limit, daily limit, large-transfer concurrency, trusted-measurement checks,
+fail-closed accounting and ledger recording remain enforced. Refusals return a
+bounded actionable message and do not mutate the gallery or selection.
+
+Still required (Stage 2): live Telegram verification of image/video preview
+rendering, video playback, file-reference retention/expiry and keyboard
+preservation on current clients; live verification of an Appearance upload at
+the 90% tier and real Render egress accounting; optional strict-write hardening
+for the remaining panel settings.
 
 Explicitly out of scope: a generated default image, web-dashboard upload,
 multiple selected images, per-page preview images, scheduled rotation, or any
@@ -1660,6 +1700,41 @@ it does not depend on or redefine any other UI delivery.
   passing, plus an owner check of the resulting Telegram panels.
 - Only then may this item be marked implemented; this roadmap entry itself does
   not mark it complete.
+
+## Model availability maintenance — DELIVERED 2026-12-25
+
+Status: **IMPLEMENTED AND TESTED** (details and validation in
+`IMPLEMENTATION_REPORT.md` section 7). This workstream is separate from the
+deferred large-context distribution/chunk scheduling/synthesis work, which was
+not modified.
+
+Delivered:
+
+- Manual **Test Models**, **Refresh Models**, **Update Providers** and
+  **Refresh Providers and Test Models** actions in the existing AI settings
+  surface (Model Maintenance panel linked from AI, Provider and Test Modules).
+- Per-job automatic schedules for provider update, model refresh, Model Testing
+  and the optional combined workflow: toggle, every N minutes/hours, daily
+  HH:MM, weekly on selected weekdays HH:MM, timezone, last/next execution, last
+  result and Run Now. Persisted in the existing `bot_settings` document and
+  restored across restarts without a schema change or restart to edit/disable.
+- Existing `TaskScheduler` wake loop drives due work and recovery; one
+  single-flight claim prevents manual/scheduled overlap, duplicate scheduled
+  runs and catch-up replay; combined-due runs consume overlapping individual
+  due jobs.
+- Provider recovery respects cooldown/`Retry-After`, distinguishes rate limits,
+  exhausted quota, auth, removed models and temporary failures, rechecks when
+  eligible, refreshes catalogs, retests and restores proven models to the shared
+  ProviderManager pool without restart; credentials/user-disabled providers are
+  never overwritten or enabled.
+- Catalog change reporting (new, removed, returned, metadata changed) with
+  last-known-good preservation on temporary discovery failure; only complete
+  test runs publish the runtime pool.
+- New `tests/test_model_maintenance.py` regression suite plus existing
+  model/fallback/runtime/scheduler suites passing.
+
+Remaining: live Telegram/provider/Render verification; large-context
+chunking/synthesis changes remain deferred and untouched.
 
 ## Open items carried over (untouched by this delivery)
 

@@ -55,11 +55,17 @@ class TaskScheduler:
         owner_id: int,
         execution_coordinator=None,
         outcome_notifier=None,
+        maintenance=None,
     ) -> None:
         self.repository = repository
         self.owner_id = owner_id
         self.execution_coordinator = execution_coordinator
         self.outcome_notifier = outcome_notifier
+        # Optional Model Maintenance service. It has no loop of its own: this
+        # scheduler drives its due work on the same wake loop and tracks the
+        # single background execution so shutdown cancels it cleanly.
+        self.maintenance = maintenance
+        self._maintenance_tasks: set[asyncio.Task] = set()
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
         self._recovery_lock = asyncio.Lock()
@@ -97,6 +103,12 @@ class TaskScheduler:
             preparation.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
+        maintenance_tasks = list(self._maintenance_tasks)
+        self._maintenance_tasks.clear()
+        for task in maintenance_tasks:
+            task.cancel()
+        if maintenance_tasks:
+            await asyncio.gather(*maintenance_tasks, return_exceptions=True)
 
     async def recover(self) -> int:
         """Resolve occurrences left unfinished by a previous process.
@@ -459,14 +471,48 @@ class TaskScheduler:
                 break
         return processed, progressed_any
 
-    async def _next_hint(self) -> datetime | None:
-        """The repository's advisory next boundary; ``None`` when unknown."""
+    async def _start_maintenance(self, reference: datetime) -> None:
+        """Ask Model Maintenance for due work on THIS scheduler wake.
+
+        No second loop: due work is claimed and launched as one tracked task
+        (single-flight inside the service) while the task scheduler continues
+        serving Taskloom boundaries.
+        """
+        if self.maintenance is None:
+            return
         try:
-            return await self.repository.next_run_hint(self.owner_id)
+            actions = await self.maintenance.take_due(reference)
         except asyncio.CancelledError:
             raise
         except Exception:
-            return None
+            logger.exception("Model maintenance scheduling failed")
+            return
+        if not actions:
+            return
+        task = asyncio.create_task(
+            self.maintenance.execute_actions(actions),
+            name="lifeos-model-maintenance",
+        )
+        self._maintenance_tasks.add(task)
+        task.add_done_callback(self._maintenance_tasks.discard)
+
+    async def _next_hint(self) -> datetime | None:
+        """Nearest advisory boundary (Taskloom or Model Maintenance)."""
+        hint: datetime | None = None
+        try:
+            hint = await self.repository.next_run_hint(self.owner_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            hint = None
+        if self.maintenance is not None:
+            try:
+                maintenance_hint = self.maintenance.next_due()
+            except Exception:
+                maintenance_hint = None
+            if maintenance_hint is not None and (hint is None or maintenance_hint < hint):
+                hint = maintenance_hint
+        return hint
 
     async def run_once(self, now: datetime | None = None) -> int:
         reference = now or datetime.now(timezone.utc)
@@ -474,6 +520,7 @@ class TaskScheduler:
         # survive into this wake's sleep.
         self._wake_hint = None
         self._wake_hint_known = False
+        await self._start_maintenance(reference)
         processed = await self._run_due_retries(reference)
         hint = await self._next_hint()
         try:

@@ -195,9 +195,9 @@ class RuntimeSupervisor:
         # from the settings cache just loaded. Menu/category/Appearance opens
         # read this RAM state and never re-query the database.
         try:
-            from backend.services import appearance_media_refs
+            from backend.services import appearance_service
 
-            appearance_media_refs.restore_selection_at_startup()
+            appearance_service.restore_video_selection_at_startup()
         except Exception as exc:  # noqa: BLE001 — startup restore is never fatal
             logger.warning("Appearance selection restore failed: %s", exc)
 
@@ -209,6 +209,24 @@ class RuntimeSupervisor:
             await optional_traffic_service.refresh()
         except Exception:  # noqa: BLE001 — fail closed, never block startup
             pass
+
+        # Appearance video references: one bounded durable read at boot so the
+        # inline-query response path never reads the database or Telegram.
+        try:
+            from backend.services import appearance_service
+
+            await asyncio.wait_for(
+                appearance_service.load_video_refs(),
+                timeout=CANDIDATE_RESTORE_TIMEOUT_S,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("Appearance video reference restore at boot: status=timeout")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — restore is never fatal
+            logger.warning(
+                "Appearance video reference restore failed: %s", type(exc).__name__
+            )
 
         await self._provision_media_engines()
 
@@ -281,6 +299,7 @@ class RuntimeSupervisor:
         await self._restore_ai_chat_modes()
         await self._restore_ai_content_language()
         await self._restore_ai_model_candidates()
+        await self._restore_ai_model_maintenance()
 
     async def _apply_ai_config_at_boot(self) -> None:
         """Apply the persisted AI config to the live runtime once at startup.
@@ -398,6 +417,25 @@ class RuntimeSupervisor:
             raise
         except Exception as exc:  # noqa: BLE001 — candidate restore is never fatal
             logger.warning("AI model candidate restore failed: %s", type(exc).__name__)
+
+    async def _restore_ai_model_maintenance(self) -> None:
+        """Load persisted Model Maintenance schedules/catalogs at boot."""
+        try:
+            from backend.ai import model_maintenance
+
+            result = await asyncio.wait_for(
+                model_maintenance.load(), timeout=CANDIDATE_RESTORE_TIMEOUT_S,
+            )
+            logger.info(
+                "AI model maintenance restore at boot: jobs_enabled=%s",
+                sum(1 for job in result.get("jobs", {}).values() if job.get("enabled")),
+            )
+        except asyncio.TimeoutError:
+            logger.warning("AI model maintenance restore at boot: status=timeout")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — restore is never fatal
+            logger.warning("AI model maintenance restore failed: %s", type(exc).__name__)
 
     async def _provision_media_engines(self) -> None:
         """Provision the OPTIONAL OCR/STT engines behind the media boundary.
@@ -646,8 +684,11 @@ class RuntimeSupervisor:
                 get_task_repository(), notification_service, self.owner_id
             )
 
+            from backend.ai import model_maintenance
+
             self._task_scheduler = TaskScheduler(
-                get_task_repository(), self.owner_id, coordinator, outcome_notifier
+                get_task_repository(), self.owner_id, coordinator, outcome_notifier,
+                maintenance=model_maintenance.get_service(),
             )
 
             # Event-driven automation shares the same repository, execution

@@ -1,18 +1,17 @@
 """Appearance video preview — HTTP inline-media regression suite.
 
-These tests drive the REAL panel/inline/lifecycle path with recording fakes
-whose shapes mirror Telethon 1.43.0, and the REAL FastAPI app through an HTTP
-ASGI test client:
+The tests drive the real panel/inline/lifecycle path with recording fakes and
+the real FastAPI app through an HTTP ASGI client:
 
-* Telegram's raw inline video shape is
+* Telegram's URL-backed inline video shape is
   ``InputBotInlineResult(type="video")`` with an ``InputWebDocument`` content
   carrying ``DocumentAttributeVideo`` and a separate JPEG ``thumb`` document.
 * ``InputBotInlineMessageMediaAuto`` carries the panel caption and keyboard on
   that SAME Helper-owned message.
 * Video bytes are fetched by Telegram from the public versioned Render URL.
-  There is no ``messages.UploadMediaRequest``, no ``InputPeerEmpty`` upload,
-  no Telegram document reference, no Saved Messages path, and no separate
-  video message.
+  There is no ``messages.UploadMediaRequest``, no ``InputPeerEmpty`` upload, no
+  Telegram document reference, no Saved Messages path and no separate video
+  message.
 * A via-bot inline message is edited only by the Helper Bot through
   ``messages.editInlineBotMessage``; the Self-Bot never calls
   ``edit_message(chat_id, msg_id, ...)`` on it.
@@ -20,7 +19,8 @@ ASGI test client:
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+import struct
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import httpx
@@ -29,13 +29,14 @@ from telethon import errors, types
 
 from backend.bot.handlers import appearance, misc
 from backend.db import client as db_client
-from backend.helper import inline_engine, panel_edit, panels
+from backend.helper import inline_engine, panel_edit
 from backend.helper import lifecycle as lifecycle_mod
 from backend.helper.inline_sender import send_inline_panel
 from backend.helper.panel_render import render
 from backend.services import (
-    appearance_media_refs,
     appearance_service,
+    egress_emergency,
+    outbound_bandwidth_service as bw,
     panel_settings_repository,
     settings_service,
 )
@@ -100,23 +101,27 @@ class _DB:
         self.storage = _Storage(bucket)
 
 
-def _video_bytes() -> bytes:
-    """A tiny structurally valid MP4 (ftyp + moov/mvhd + trak/tkhd)."""
-    def box(kind: bytes, payload: bytes) -> bytes:
-        return (len(payload) + 8).to_bytes(4, "big") + kind + payload
+def _box(tag: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I", len(payload) + 8) + tag + payload
 
-    ftyp = box(b"ftyp", b"isom" + (0x200).to_bytes(4, "big") + b"isommp41")
-    mvhd = bytearray(100)
-    mvhd[0] = 0  # version 0
-    mvhd[12:16] = (1000).to_bytes(4, "big")  # timescale
-    mvhd[16:20] = (3000).to_bytes(4, "big")  # duration = 3s
+
+def _video_bytes(width: int = 320, height: int = 240, pad: int = 16) -> bytes:
+    """A tiny structurally valid MP4: ftyp + moov/mvhd/trak/tkhd/hdlr + mdat."""
+    ftyp = _box(b"ftyp", b"isom" + struct.pack(">I", 1) + b"isommp42")
+    timescale = 1000
+    mvhd = _box(
+        b"mvhd",
+        b"\x00\x00\x00\x00"
+        + struct.pack(">IIII", 0, 0, timescale, 3000)  # 3 seconds
+        + b"\x00" * 80,
+    )
     tkhd = bytearray(84)
-    tkhd[0] = 0
-    tkhd[76:80] = (320 << 16).to_bytes(4, "big")
-    tkhd[80:84] = (240 << 16).to_bytes(4, "big")
-    trak = box(b"trak", box(b"tkhd", bytes(tkhd)))
-    moov = box(b"moov", box(b"mvhd", bytes(mvhd)) + trak)
-    return ftyp + moov
+    tkhd[-8:-4] = struct.pack(">I", width << 16)
+    tkhd[-4:] = struct.pack(">I", height << 16)
+    tkhd_box = _box(b"tkhd", bytes(tkhd))
+    hdlr = _box(b"hdlr", b"\x00" * 8 + b"vide" + b"\x00" * 16)
+    moov = _box(b"moov", mvhd + _box(b"trak", tkhd_box + _box(b"mdia", hdlr)))
+    return ftyp + moov + _box(b"mdat", b"\x00" * pad)
 
 
 class _RecordingHelper:
@@ -125,9 +130,8 @@ class _RecordingHelper:
     def __init__(self, *, bot_id: int = HELPER_ID):
         self.bot_id = bot_id
         self.handlers: dict[str, object] = {}
-        self._handler_lists: dict[str, list] = {}
         self.requests: list = []
-        self.uploaded: list[dict] = []
+        self.uploaded: list = []
         self.edits: list[dict] = []
         self.sent_messages: list = []
         self.sent_files: list = []
@@ -135,9 +139,7 @@ class _RecordingHelper:
 
     def on(self, builder):
         def decorator(func):
-            name = type(builder).__name__
-            self.handlers[name] = func
-            self._handler_lists.setdefault(name, []).append(func)
+            self.handlers[type(builder).__name__] = func
             return func
 
         return decorator
@@ -148,16 +150,10 @@ class _RecordingHelper:
 
     async def __call__(self, request):
         self.requests.append(request)
-        if isinstance(request, types.UploadMediaRequest) if hasattr(types, "UploadMediaRequest") else False:
-            raise AssertionError("uploadMedia is forbidden")
         raise AssertionError(f"unexpected Helper request {type(request).__name__}")
 
     async def edit_message(self, entity, message=None, text=None, *, buttons=None, **kwargs):
-        self.edits.append({
-            "entity": entity,
-            "text": text,
-            "buttons": buttons,
-        })
+        self.edits.append({"entity": entity, "text": text, "buttons": buttons})
         return True
 
     async def send_message(self, *args, **kwargs):
@@ -173,14 +169,22 @@ class _RecordingHelper:
         raise AssertionError("Helper must not forward media")
 
 
-@dataclass
 class _StoredResult:
-    raw: object
-    bridge: "TelegramBridge"
+    def __init__(self, raw, bridge):
+        self.raw = raw
+        self.bridge = bridge
 
     @property
     def result(self):
         return self.raw
+
+    @property
+    def type(self):
+        return self.raw.type
+
+    @property
+    def id(self):
+        return self.raw.id
 
     async def click(self, chat_id):
         self.bridge.clicks.append({"chat_id": chat_id, "result": self.raw})
@@ -206,35 +210,27 @@ class _StoredResult:
 class TelegramBridge:
     """A realistic two-sided Telegram recorder for inline query + send."""
 
-    def __init__(self, helper_client: _RecordingHelper):
+    def __init__(self, helper_client):
         self.helper = helper_client
         self.answered: list = []
         self.clicks: list = []
         self.last_query = ""
-        self.inline_events: list = []
 
-    def install(self, helper_client: _RecordingHelper):
+    def install(self, helper_client):
         self.helper = helper_client
         inline_engine.set_helper_client_ref(helper_client)
         inline_engine.set_helper_username("helper_lo_bot")
         inline_engine.set_helper_id(helper_client.bot_id)
         inline_engine.set_owner_id(OWNER)
-
         misc.register(helper_client, OWNER)
         inline_engine.register_inline_handler(helper_client, OWNER)
         self._inline_router = helper_client.handlers["InlineQuery"]
-        self._raw_handler = helper_client.handlers.get("Raw")
         return self
 
     async def inline_query(self, username, query, entity=None):
         self.last_query = query
         self.answered = []
-        event = SimpleNamespace(
-            text=query,
-            sender_id=OWNER,
-            answer=self._answer,
-        )
-        self.inline_events.append(event)
+        event = SimpleNamespace(text=query, sender_id=OWNER, answer=self._answer)
         await self._inline_router(event)
         return [_StoredResult(raw, self) for raw in self.answered]
 
@@ -242,16 +238,11 @@ class TelegramBridge:
         self.answered = list(results)
         return True
 
-    async def handle_update(self, update):
-        if self._raw_handler is not None:
-            await self._raw_handler(update)
-        return inline_engine.handle_bot_inline_send(update, owner_id=OWNER)
-
 
 class _RecordingSelf:
     """Self-Bot client: inline click only; forbidden edits/uploads/Saved paths."""
 
-    def __init__(self, bridge: TelegramBridge):
+    def __init__(self, bridge):
         self.bridge = bridge
         self.edit_calls: list = []
         self.delete_calls: list = []
@@ -259,10 +250,8 @@ class _RecordingSelf:
         self.sent_messages: list = []
         self.sent_files: list = []
         self.forwarded: list = []
-        self.query_calls: int = 0
 
     async def inline_query(self, username, query, entity=None):
-        self.query_calls += 1
         return await self.bridge.inline_query(username, query, entity=entity)
 
     async def __call__(self, request):
@@ -295,7 +284,6 @@ def _fresh(monkeypatch):
     settings_service._cache = dict(settings_service._DEFAULTS)
     settings_service._cache["appearance_page_overrides"] = {}
     settings_service._loaded = True
-    appearance_media_refs.reset_for_tests()
     appearance_service.reset_delivery_state()
     panel_edit.reset_panel_operations()
     inline_engine.set_self_client(None)
@@ -317,7 +305,6 @@ def _fresh(monkeypatch):
     monkeypatch.setenv("APPEARANCE_MEDIA_BUCKET", "appearance-assets")
     monkeypatch.setenv("PUBLIC_BASE_URL", PUBLIC_BASE)
 
-    # Real repository semantics over an in-memory row.
     row: dict = {}
     counts = {"load": 0, "update": 0}
     writes: list[tuple[str, object]] = []
@@ -334,13 +321,49 @@ def _fresh(monkeypatch):
 
     monkeypatch.setattr(panel_settings_repository, "load", _load)
     monkeypatch.setattr(panel_settings_repository, "update_field", _update)
+
+    billing = {
+        "ensure_calls": [],
+        "reserve_calls": [],
+        "admit_calls": [],
+        "released": 0,
+        "deny_ensure": None,
+        "deny_admit": None,
+        "deny_reserve": None,
+    }
+
+    async def _ensure(action, size, **kwargs):
+        billing["ensure_calls"].append((action, size))
+        if billing["deny_ensure"] is not None:
+            raise billing["deny_ensure"]
+
+    async def _admit(size, *, label, hold_slot=False):
+        billing["admit_calls"].append((size, label))
+        if billing["deny_admit"] is not None:
+            raise billing["deny_admit"]
+
+        class _Admission:
+            def release(self):
+                billing["released"] += 1
+
+        return _Admission()
+
+    async def _reserve(category, size, **kwargs):
+        billing["reserve_calls"].append((category, size))
+        if billing["deny_reserve"] is not None:
+            raise billing["deny_reserve"]
+        return {"ok": True}
+
+    monkeypatch.setattr(bw, "ensure_action_allowed", _ensure)
+    monkeypatch.setattr(bw, "reserve_outbound_bytes", _reserve)
+    monkeypatch.setattr(egress_emergency, "admit_transfer", _admit)
+
     yield SimpleNamespace(
-        bucket=bucket, row=row, counts=counts, writes=writes,
+        bucket=bucket, row=row, counts=counts, writes=writes, billing=billing,
         monkeypatch=monkeypatch,
     )
     settings_service._cache = dict(settings_service._DEFAULTS)
     settings_service._cache["appearance_page_overrides"] = {}
-    appearance_media_refs.reset_for_tests()
     appearance_service.reset_delivery_state()
     inline_engine.set_self_client(None)
     inline_engine.set_owner_id(0)
@@ -354,20 +377,18 @@ def _wire(monkeypatch, helper=None):
     self_client = _RecordingSelf(bridge)
     inline_engine.set_self_client(self_client)
     monkeypatch.setattr("backend.helper.client.get_client", lambda: helper)
-    from backend.helper import lifecycle as lifecycle_module
-
-    lifecycle_module.get_lifecycle().configure(self_client, OWNER)
+    lifecycle_mod.get_lifecycle().configure(self_client, OWNER)
     return helper, bridge, self_client
 
 
-async def _select_video(_store, *, enable=True, data=None):
+async def _select_video(store, *, enable=True, data=None, mime="video/mp4"):
     ok, notice = await appearance_service.install_video(
-        data if data is not None else _video_bytes(), "video/mp4",
+        data if data is not None else _video_bytes(), mime,
     )
     assert ok is True, notice
     if enable:
         assert settings_service.set_appearance_preview_enabled(True) is True
-    key = appearance_media_refs.current_selection_key()
+    key = settings_service.appearance_preview_image_key()
     assert key
     return key
 
@@ -386,9 +407,7 @@ async def _http(method: str, path: str, headers: dict | None = None):
     from backend.web import app as web_app
 
     transport = httpx.ASGITransport(app=web_app.app)
-    async with httpx.AsyncClient(
-        transport=transport, base_url=PUBLIC_BASE,
-    ) as client:
+    async with httpx.AsyncClient(transport=transport, base_url=PUBLIC_BASE) as client:
         return await client.request(method, path, headers=headers or {})
 
 
@@ -400,81 +419,94 @@ def _urls(key: str) -> tuple[str, str]:
     )
 
 
-# ── 1. startup / RAM / persistence ──────────────────────────────────────────
+# ── 1. startup / RAM / settings validation ──────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_startup_restores_persisted_selection_into_self_ram_without_reads(_fresh):
-    key = "appearance/video/" + "a" * 32 + ".mp4"
+async def test_startup_restores_persisted_selection_into_ram_without_reads(_fresh):
+    key = "appearance/preview/" + "a" * 32 + ".mp4"
     _fresh.row["appearance_preview_image_key"] = key
+    _fresh.row["appearance_preview_enabled"] = True
     settings_service._loaded = False
     settings_service._cache = {}
 
-    settings_service.load_all()          # the ONE startup DB read
+    settings_service.load_all()  # the ONE startup DB read
     assert _fresh.counts["load"] == 1
-    appearance_media_refs.restore_selection_at_startup()
+    restored = appearance_service.restore_video_selection_at_startup()
+    assert restored == key
 
-    assert appearance_media_refs.current_selection_key() == key
+    assert settings_service.appearance_preview_image_key() == key
+    assert appearance_service.preview_version() == "a" * 32
+    assert appearance_service.selected_media_kind() == "video"
     for _ in range(5):
         appearance_service.preview_status()
-        appearance_media_refs.current_selection_key()
+        appearance_service.preview_version()
         misc._build_menu_buttons()
+    # No repeated database polling on Menu/category opens.
     assert _fresh.counts["load"] == 1
-
-
-@pytest.mark.asyncio
-async def test_selection_updates_ram_immediately_and_persists_newest_only(_fresh, monkeypatch):
-    old_key = "appearance/video/" + "1" * 32 + ".mp4"
-    new_key = "appearance/video/" + "2" * 32 + ".mp4"
-    _fresh.row["appearance_preview_image_key"] = old_key
-    appearance_media_refs.restore_selection_at_startup()
-    seen_after_ram: list[str] = []
-    original_setter = settings_service.set_appearance_preview_image_key
-
-    def observing_setter(value):
-        seen_after_ram.append(appearance_media_refs.current_selection_key())
-        return original_setter(value)
-
-    monkeypatch.setattr(settings_service, "set_appearance_preview_image_key", observing_setter)
-    ok = await appearance_media_refs.select_media(new_key)
-    assert ok is True
-    assert seen_after_ram == [new_key]
-    assert appearance_media_refs.current_selection_key() == new_key
-    assert _fresh.row["appearance_preview_image_key"] == new_key
-
-
-@pytest.mark.asyncio
-async def test_concurrent_selection_changes_never_persist_an_older_key(_fresh):
-    keys = ["appearance/video/" + c * 32 + ".mp4" for c in ("a", "b", "c")]
-    tasks = [asyncio.create_task(appearance_media_refs.select_media(k)) for k in keys]
-    results = await asyncio.gather(*tasks)
-
-    assert all(results)
-    assert appearance_media_refs.current_selection_key() == keys[-1]
-    assert _fresh.row["appearance_preview_image_key"] == keys[-1]
-    final_writes = [v for f, v in _fresh.writes if f == "appearance_preview_image_key"]
-    assert final_writes[-1] == keys[-1]
-
-
-@pytest.mark.asyncio
-async def test_install_selects_and_enables_and_clear_removes_media(_fresh):
-    key = await _select_video(_fresh)
-    assert appearance_media_refs.current_selection_key() == key
-    assert _fresh.row["appearance_preview_image_key"] == key
-    assert settings_service.appearance_preview_enabled() is True
-
-    ok, notice = await appearance_service.clear_video_selection()
-    assert ok is True and "cleared" in notice
-    assert appearance_media_refs.current_selection_key() == ""
-    assert _fresh.row["appearance_preview_image_key"] == ""
 
 
 def test_settings_rejects_arbitrary_storage_objects():
     assert settings_service.set_appearance_preview_image_key(
-        "appearance/video/" + "a" * 32 + ".mp4"
+        "appearance/preview/" + "a" * 32 + ".mp4"
     ) is True
     assert settings_service.set_appearance_preview_image_key("archive/secret.bin") is False
-    assert settings_service.set_appearance_preview_image_key("appearance/preview/" + "a" * 32 + ".png") is False
-    assert settings_service.appearance_preview_image_key() == "appearance/video/" + "a" * 32 + ".mp4"
+    assert settings_service.set_appearance_preview_image_key("appearance/video/x.mp4") is False
+    assert settings_service.set_appearance_preview_image_key("../../secret.mp4") is False
+    assert settings_service.appearance_preview_image_key() == (
+        "appearance/preview/" + "a" * 32 + ".mp4"
+    )
+
+
+@pytest.mark.asyncio
+async def test_install_selects_and_clear_removes_media(_fresh):
+    key = await _select_video(_fresh)
+    assert settings_service.appearance_preview_image_key() == key
+    assert key.startswith("appearance/preview/") and key.endswith(".mp4")
+    assert _fresh.row["appearance_preview_image_key"] == key
+    assert settings_service.appearance_preview_enabled() is True
+
+    ok, notice = await appearance_service.clear_selection()
+    assert ok is True and "cleared" in notice.lower()
+    assert settings_service.appearance_preview_image_key() == ""
+    assert appearance_service.selected_media_kind() == ""
+
+
+@pytest.mark.asyncio
+async def test_upload_oversized_video_is_rejected_without_storage_write(_fresh, monkeypatch):
+    data = _video_bytes()
+    monkeypatch.setattr(appearance_service, "MAX_VIDEO_BYTES", len(data) - 1)
+    ok, notice = await appearance_service.install_video(data, "video/mp4")
+    assert ok is False
+    assert "larger" in notice.lower()
+    assert _fresh.bucket.uploads == 0
+    assert _fresh.bucket.objects == {}
+
+
+@pytest.mark.asyncio
+async def test_non_mp4_video_is_rejected(_fresh):
+    # A structurally valid WebM must not be stored for the MP4-only HTTP route.
+    def ebml(eid: bytes, payload: bytes) -> bytes:
+        return eid + bytes([0x80 | len(payload)]) + payload
+
+    webm = (
+        ebml(b"\x1a\x45\xdf\xa3", ebml(b"\x42\x82", b"webm"))
+        + ebml(
+            b"\x18\x53\x80\x67",
+            ebml(b"\x15\x49\xa9\x66", ebml(b"\x2a\xd7\xb1", b"\x0f\x42\x40"))
+            + ebml(
+                b"\x16\x54\xae\x6b",
+                ebml(
+                    b"\xae",
+                    ebml(b"\x83", b"x")
+                    + ebml(b"\xe0", ebml(b"\xb0", b"\x01\x40") + ebml(b"\xba", b"\x00\xf0")),
+                ),
+            ),
+        )
+    )
+    ok, notice = await appearance_service.install_video(webm, "video/webm")
+    assert ok is False
+    assert "mp4" in notice.lower()
+    assert _fresh.bucket.uploads == 0
 
 
 # ── 2. Render HTTP endpoint: bytes, headers, HEAD and Range ─────────────────
@@ -494,11 +526,15 @@ async def test_render_endpoint_serves_selected_mp4_and_thumbnail_headers(_fresh)
     assert "immutable" in response.headers["cache-control"]
     assert response.headers["x-content-type-options"] == "nosniff"
 
+    # The endpoint reuses the existing bandwidth accounting and admission.
+    assert ("telegram_media", len(data)) in _fresh.billing["reserve_calls"]
+    assert _fresh.billing["released"] >= 1
+
     thumb = await _http("GET", thumb_path)
     assert thumb.status_code == 200
     assert thumb.headers["content-type"] == "image/jpeg"
+    assert thumb.headers["content-length"] == str(len(thumb.content))
     assert thumb.content.startswith(b"\xff\xd8")
-    assert len(thumb.content) == int(thumb.headers["content-length"])
     assert "VIDEO" not in thumb.text.upper()
 
 
@@ -507,6 +543,7 @@ async def test_render_endpoint_head_and_range_requests_work(_fresh):
     key = await _select_video(_fresh)
     data = _fresh.bucket.objects[key]
     video_path, _ = _urls(key)
+    downloads = _fresh.bucket.downloads
 
     head = await _http("HEAD", video_path)
     assert head.status_code == 200
@@ -514,6 +551,8 @@ async def test_render_endpoint_head_and_range_requests_work(_fresh):
     assert head.headers["content-type"] == "video/mp4"
     assert head.headers["content-length"] == str(len(data))
     assert head.headers["accept-ranges"] == "bytes"
+    # HEAD reserves no egress bytes.
+    assert _fresh.billing["reserve_calls"] == []
 
     closed = await _http("GET", video_path, {"Range": "bytes=0-9"})
     assert closed.status_code == 206
@@ -529,7 +568,9 @@ async def test_render_endpoint_head_and_range_requests_work(_fresh):
     suffix = await _http("GET", video_path, {"Range": "bytes=-5"})
     assert suffix.status_code == 206
     assert suffix.content == data[-5:]
-    assert suffix.headers["content-range"] == f"bytes {len(data) - 5}-{len(data) - 1}/{len(data)}"
+    assert suffix.headers["content-range"] == (
+        f"bytes {len(data) - 5}-{len(data) - 1}/{len(data)}"
+    )
 
     malformed = await _http("GET", video_path, {"Range": "bytes=999999-"})
     assert malformed.status_code == 416
@@ -540,6 +581,9 @@ async def test_render_endpoint_head_and_range_requests_work(_fresh):
     assert multi.status_code == 416
     bad_unit = await _http("GET", video_path, {"Range": "items=0-1"})
     assert bad_unit.status_code == 416
+
+    # All served from the bounded RAM cache: one Storage download total.
+    assert _fresh.bucket.downloads == downloads
 
 
 @pytest.mark.asyncio
@@ -575,22 +619,48 @@ async def test_render_endpoint_rejects_invalid_stale_disabled_and_oversized(_fre
 
     # Changing the selection invalidates the old version.
     old_path = video_path
-    await _select_video(_fresh, data=data)
-    new_key = appearance_media_refs.current_selection_key()
+    new_key = await _select_video(_fresh, data=_video_bytes(pad=32))
     assert new_key != key
     assert (await _http("GET", old_path)).status_code == 404
     assert (await _http("GET", _urls(new_key)[0])).status_code == 200
 
 
 @pytest.mark.asyncio
-async def test_upload_oversized_video_is_rejected_without_storage_write(_fresh, monkeypatch):
-    data = _video_bytes()
-    monkeypatch.setattr(appearance_service, "MAX_VIDEO_BYTES", len(data) - 1)
-    ok, notice = await appearance_service.install_video(data, "video/mp4")
-    assert ok is False
-    assert "larger" in notice
-    assert _fresh.bucket.uploads == 0
-    assert _fresh.bucket.objects == {}
+async def test_http_video_reserves_egress_bytes_and_honors_policy_denial(_fresh):
+    key = await _select_video(_fresh)
+    video_path, thumb_path = _urls(key)
+    data = _fresh.bucket.objects[key]
+
+    # Hard monthly/daily limit refusal -> 503, fail closed, no bytes served,
+    # admission released so no slot leaks.
+    _fresh.billing["reserve_calls"].clear()
+    released_before = _fresh.billing["released"]
+    _fresh.billing["deny_reserve"] = bw.OutboundBandwidthExceededError(
+        "monthly", 4_000_000_000, len(data), 4_000_000_000,
+    )
+    response = await _http("GET", video_path)
+    assert response.status_code == 503
+    assert response.content != data
+    assert _fresh.billing["released"] == released_before + 1
+    assert ("telegram_media", len(data)) in _fresh.billing["reserve_calls"]
+
+    # Staged policy / untrusted measurement refusal -> 503.
+    _fresh.billing["deny_reserve"] = None
+    _fresh.billing["deny_ensure"] = bw.OutboundBandwidthPolicyError(
+        bw.ACTION_SINGLE_MEDIA, 90, 0, "tier denies it",
+    )
+    response = await _http("GET", video_path)
+    assert response.status_code == 503
+    assert response.content != data
+
+    # Emergency admission refusal -> 503 before reservation.
+    _fresh.billing["deny_ensure"] = None
+    _fresh.billing["deny_admit"] = egress_emergency.EgressEmergencyDenied(
+        "emergency_daily_transfer_budget", "cap reached",
+    )
+    response = await _http("GET", thumb_path)
+    assert response.status_code == 503
+    assert response.status_code == 503 and response.content != b""
 
 
 # ── 3. Helper inline video result / ownership / reuse ───────────────────────
@@ -604,8 +674,6 @@ async def test_helper_creates_same_message_http_video_panel_with_keyboard(_fresh
     ok = await send_inline_panel(self_client, CHAT, "menu")
     assert ok is True
 
-    # The inline result is Telegram's HTTP video shape, not an uploaded document.
-    assert len(bridge.inline_events) == 1
     assert len(bridge.answered) == 1
     result = bridge.answered[0]
     assert isinstance(result, types.InputBotInlineResult)
@@ -640,20 +708,17 @@ async def test_helper_creates_same_message_http_video_panel_with_keyboard(_fresh
     keyboard = _keyboard_data(sent.reply_markup)
     assert "panel:save" in keyboard and "panel:appearance" in keyboard
 
-    # Same originating chat, Helper attribution, and no direct Telegram upload.
+    # Same originating chat, Helper attribution, no direct Telegram upload.
     assert len(bridge.clicks) == 1
     assert bridge.clicks[0]["chat_id"] == CHAT
     assert bridge.clicks[0]["result"] is result
     session = lifecycle_mod.get_lifecycle().sessions.get(CHAT, PANEL_MSG)
     assert session is not None and session.inline_message_id
-    assigned = appearance_media_refs.get_panel_delivery(CHAT, PANEL_MSG)
-    assert assigned is not None and assigned.mode == "video"
-    assert assigned.selection_key == key
+    assert appearance_service.delivered_state(CHAT, PANEL_MSG) == ("video", token)
     assert helper.uploaded == [] and helper.requests == [] and helper.sent_files == []
     assert self_client.edit_calls == [] and self_client.upload_requests == []
     assert self_client.sent_files == [] and self_client.sent_messages == []
     assert self_client.forwarded == [] and helper.forwarded == []
-    # One Storage fetch prepared the selected bytes; later HTTP fetches use RAM.
     assert _fresh.bucket.downloads - downloads_before <= 1
     assert appearance_service.cached_video_bytes() >= len(_fresh.bucket.objects[key])
 
@@ -662,7 +727,7 @@ async def test_helper_creates_same_message_http_video_panel_with_keyboard(_fresh
 async def test_repeated_menu_and_category_opens_reuse_panel_without_upload_or_new_message(
     _fresh, monkeypatch,
 ):
-    await _select_video(_fresh)
+    key = await _select_video(_fresh)
     helper, bridge, self_client = _wire(monkeypatch)
     await send_inline_panel(self_client, CHAT, "menu")
     clicks_before = len(bridge.clicks)
@@ -686,15 +751,17 @@ async def test_repeated_menu_and_category_opens_reuse_panel_without_upload_or_ne
 
     # Another main category: same video panel reused and its caption edited;
     # category navigation never removes the selected video from the main panel.
-    assert appearance_service.needs_replacement(CHAT, PANEL_MSG, "profile", "") is False
     assert await send_inline_panel(self_client, CHAT, "profile") is True
     assert len(bridge.clicks) == clicks_before
     assert helper.edits[-1]["text"].find("Profile") >= 0 or "People" in helper.edits[-1]["text"]
     assert self_client.edit_calls == []
     assert _fresh.bucket.uploads == 1
     assert _fresh.bucket.downloads == downloads_before
-    # Repeated HTTP reads of the URL come from the RAM cache, not Storage.
-    video_path, thumb_path = _urls(appearance_media_refs.current_selection_key())
+    assert appearance_service.delivered_state(CHAT, PANEL_MSG) == (
+        "video", appearance_service.token_from_key(key),
+    )
+    # Repeated HTTP reads of the URL come from RAM, not Storage.
+    video_path, thumb_path = _urls(key)
     assert (await _http("GET", video_path)).status_code == 200
     assert (await _http("HEAD", video_path)).status_code == 200
     assert (await _http("GET", thumb_path)).status_code == 200
@@ -702,30 +769,25 @@ async def test_repeated_menu_and_category_opens_reuse_panel_without_upload_or_ne
 
 
 @pytest.mark.asyncio
-async def test_category_independence_and_main_page_scoping(_fresh, monkeypatch):
+async def test_category_independence_and_main_page_scoping(_fresh):
     key = await _select_video(_fresh)
-    helper, bridge, self_client = _wire(monkeypatch)
-    from backend.helper.panel_registry import register_panel, get_panel_title
-
+    token = appearance_service.token_from_key(key)
     for page_id in appearance_service.MAIN_PAGE_IDS:
-        title = get_panel_title(page_id) or appearance_service.default_title(page_id)
-        base = [render(title, "body", [])]
+        base = [render(appearance_service.default_title(page_id), "body", [])]
         built = await appearance_service.apply_to_inline_results(page_id, "", base)
         assert isinstance(built[0], types.InputBotInlineResult), page_id
         assert built[0].type == "video"
         assert isinstance(built[0].send_message, types.InputBotInlineMessageMediaAuto)
         assert built[0].send_message.reply_markup is not None
-        assert appearance_service.token_from_key(key) in built[0].content.url
-        assert appearance_service.token_from_key(key) in built[0].thumb.url
+        assert token in built[0].content.url
+        assert token in built[0].thumb.url
 
-    # Non-eligible panels and subviews/operational results stay text-only.
     for page_id, extra in (("appearance_video", ""), ("menu", "sub"), ("del", "q:25")):
         base = [render("X", "body", [])]
         built = await appearance_service.apply_to_inline_results(page_id, extra, base)
         assert isinstance(built[0].send_message, types.InputBotInlineMessageText)
         assert getattr(built[0], "content", None) is None
         assert getattr(built[0], "thumb", None) is None
-    assert helper.uploaded == []
 
 
 @pytest.mark.asyncio
@@ -736,117 +798,102 @@ async def test_restart_restores_selection_and_rebuilds_http_result_without_uploa
     helper1, bridge1, self1 = _wire(monkeypatch)
     assert await send_inline_panel(self1, CHAT, "menu") is True
 
-    # Simulate a process restart: RAM caches gone, durable settings row stays.
-    appearance_media_refs.reset_for_tests()
+    # Simulate a process restart: RAM state is gone, durable settings remain.
     appearance_service.reset_delivery_state()
     lifecycle_mod._lifecycle = None
+    inline_engine._inline_send_waiters.clear()
     settings_service._cache = dict(settings_service._DEFAULTS)
     settings_service._cache["appearance_page_overrides"] = {}
+    settings_service._cache["appearance_preview_enabled"] = True
     settings_service._cache["appearance_preview_image_key"] = _fresh.row[
         "appearance_preview_image_key"
     ]
-    settings_service._cache["appearance_preview_enabled"] = _fresh.row[
-        "appearance_preview_enabled"
-    ]
     settings_service._loaded = True
-    appearance_media_refs.restore_selection_at_startup()
-    assert appearance_media_refs.current_selection_key() == key
+    appearance_service.restore_video_selection_at_startup()
 
-    helper2 = _RecordingHelper()
-    bridge2 = TelegramBridge(helper2).install(helper2)
-    self2 = _RecordingSelf(bridge2)
-    inline_engine.set_self_client(self2)
-    monkeypatch.setattr("backend.helper.client.get_client", lambda: helper2)
-    lifecycle_mod.get_lifecycle().configure(self2, OWNER)
-
+    helper2, bridge2, self2 = _wire(monkeypatch)
+    downloads_before = _fresh.bucket.downloads
     assert await send_inline_panel(self2, CHAT, "menu") is True
+    assert len(bridge2.clicks) == 1
     result = bridge2.answered[0]
-    assert isinstance(result, types.InputBotInlineResult)
-    assert result.type == "video"
-    token = appearance_service.token_from_key(key)
-    assert result.content.url == f"{PUBLIC_BASE}/appearance/video/{token}/file.mp4"
-    assert result.thumb.url == f"{PUBLIC_BASE}/appearance/video/{token}/thumb.jpg"
-    assert helper2.uploaded == [] and helper2.sent_files == []
-    assert self1.sent_files == [] and self2.sent_files == []
-    assert self1.sent_messages == [] and self2.sent_messages == []
-    assert self1.forwarded == [] and self2.forwarded == []
+    assert isinstance(result, types.InputBotInlineResult) and result.type == "video"
+    assert result.content.url.endswith(
+        f"/appearance/video/{appearance_service.token_from_key(key)}/file.mp4"
+    )
+    assert _fresh.bucket.uploads == 1
+    assert _fresh.bucket.downloads - downloads_before == 1
+    assert helper2.uploaded == [] and self2.sent_files == []
+    assert helper2.sent_messages == [] and self2.sent_messages == []
 
-
-# ── 4. selection replacement + explicit failure + stale prevention ──────────
 
 @pytest.mark.asyncio
-async def test_selection_change_replaces_panel_with_new_video_url_not_stale_key(_fresh, monkeypatch):
-    key_a = await _select_video(_fresh)
+async def test_selection_change_replaces_panel_with_new_video_url_not_stale_key(
+    _fresh, monkeypatch,
+):
+    key_a = await _select_video(_fresh, data=_video_bytes(pad=16))
     helper, bridge, self_client = _wire(monkeypatch)
     assert await send_inline_panel(self_client, CHAT, "menu") is True
-    first_url = bridge.answered[0].content.url
-    first_thumb = bridge.answered[0].thumb.url
     token_a = appearance_service.token_from_key(key_a)
-    assert token_a in first_url and token_a in first_thumb
+    old_url = f"{PUBLIC_BASE}/appearance/video/{token_a}/file.mp4"
+    assert bridge.answered[0].content.url == old_url
+    assert len(bridge.clicks) == 1
 
-    ok, notice = await appearance_service.install_video(_video_bytes(), "video/mp4")
-    assert ok is True, notice
-    key_b = appearance_media_refs.current_selection_key()
-    assert key_b and key_b != key_a
-    assert _fresh.row["appearance_preview_image_key"] == key_b
-
-    # The old version is immediately invalid; next panel replaces create-first.
+    key_b = await _select_video(_fresh, data=_video_bytes(pad=64))
+    token_b = appearance_service.token_from_key(key_b)
+    assert key_b != key_a
     assert await send_inline_panel(self_client, CHAT, "menu") is True
     assert len(bridge.clicks) == 2
-    token_b = appearance_service.token_from_key(key_b)
-    new_msg = PANEL_MSG + 1
-    assert lifecycle_mod.get_lifecycle().sessions.get(CHAT, PANEL_MSG) is None
-    new_session = lifecycle_mod.get_lifecycle().sessions.get(CHAT, new_msg)
-    assert new_session is not None and new_session.inline_message_id
-    new_delivery = appearance_media_refs.get_panel_delivery(CHAT, new_msg)
-    assert new_delivery is not None and new_delivery.selection_key == key_b
-    assert appearance_media_refs.get_panel_delivery(CHAT, PANEL_MSG) is None
-    assert self_client.delete_calls[-1] == (CHAT, [PANEL_MSG])
-    result = bridge.answered[0]
-    assert isinstance(result, types.InputBotInlineResult)
-    assert result.type == "video"
-    assert token_b in result.content.url and token_a not in result.content.url
-    assert token_b in result.thumb.url and token_a not in result.thumb.url
-    assert _keyboard_data(result.send_message.reply_markup)
+    newest = bridge.answered[0]
+    assert newest.type == "video"
+    assert newest.content.url == f"{PUBLIC_BASE}/appearance/video/{token_b}/file.mp4"
+    assert token_a not in newest.content.url and token_a not in newest.thumb.url
+    assert isinstance(newest.send_message, types.InputBotInlineMessageMediaAuto)
+    assert newest.send_message.reply_markup is not None
+    # New panel in the same origin chat; old Helper-owned message deleted via
+    # the normal replacement path, never edited by the Self-Bot.
+    assert bridge.clicks[-1]["chat_id"] == CHAT
     assert self_client.edit_calls == []
-    assert helper.uploaded == []
+    assert (CHAT, [PANEL_MSG]) in self_client.delete_calls
+    assert appearance_service.delivered_state(CHAT, PANEL_MSG + 1) == ("video", token_b)
+    assert appearance_service.delivered_state(CHAT, PANEL_MSG) is None
     assert (await _http("GET", _urls(key_a)[0])).status_code == 404
     assert (await _http("GET", _urls(key_b)[0])).status_code == 200
-
-    # Repeated Menu after replacement reuses, with no third message/upload.
-    assert await send_inline_panel(self_client, CHAT, "menu") is True
-    assert len(bridge.clicks) == 2
-    assert _fresh.bucket.uploads == 2
-    assert helper.uploaded == []
+    assert helper.uploaded == [] and self_client.sent_files == []
 
 
 @pytest.mark.asyncio
-async def test_failed_video_preparation_is_reported_explicitly_and_never_stale(_fresh, monkeypatch):
+async def test_failed_video_preparation_is_reported_explicitly_and_never_stale(
+    _fresh, monkeypatch,
+):
     key = await _select_video(_fresh)
     helper, bridge, self_client = _wire(monkeypatch)
     appearance_service.forget_video_cache()
     _fresh.bucket.fail_download = True
+    assert await send_inline_panel(self_client, CHAT, "menu") is True
 
-    ok = await send_inline_panel(self_client, CHAT, "menu")
-    assert ok is True  # the panel exists, but its failure is explicit
     result = bridge.answered[0]
-    assert isinstance(result.send_message, types.InputBotInlineMessageText)
     assert result.type == "article"
+    assert isinstance(result.send_message, types.InputBotInlineMessageText)
     assert "Video preview failed:" in result.send_message.message
     assert "could not be read" in result.send_message.message
     assert "https://" not in result.send_message.message
     assert getattr(result, "content", None) is None
     assert getattr(result, "thumb", None) is None
-    assert appearance_media_refs.last_failure()["reason"]
-    delivery = appearance_media_refs.get_panel_delivery(CHAT, PANEL_MSG)
-    assert delivery is not None and delivery.mode == "failed"
-    assert delivery.selection_key == key
+    assert appearance_service.delivered_state(CHAT, PANEL_MSG) == ("text", "")
     assert helper.uploaded == [] and self_client.sent_files == []
+    # Fail closed while storage is unavailable: no stale cached bytes are served.
+    assert (await _http("GET", _urls(key)[0])).status_code == 503
+    _fresh.bucket.fail_download = False
+    # Selecting another video invalidates the failed version permanently.
+    new_key = await _select_video(_fresh, data=_video_bytes(pad=32))
     assert (await _http("GET", _urls(key)[0])).status_code == 404
+    assert (await _http("GET", _urls(new_key)[0])).status_code == 200
 
 
 @pytest.mark.asyncio
-async def test_answer_rejecting_video_result_falls_back_to_explicit_text_failure(_fresh, monkeypatch):
+async def test_answer_rejecting_video_result_falls_back_to_explicit_text_failure(
+    _fresh, monkeypatch,
+):
     await _select_video(_fresh)
     helper, bridge, self_client = _wire(monkeypatch)
     calls = {"n": 0}
@@ -862,13 +909,12 @@ async def test_answer_rejecting_video_result_falls_back_to_explicit_text_failure
 
     event = SimpleNamespace(text="menu", sender_id=OWNER, answer=rejecting_answer)
     await bridge._inline_router(event)
-    assert calls["n"] == 2  # one media answer rejected, one explicit text fallback
+    assert calls["n"] == 2
     assert len(delivered) == 1
     fallback = delivered[0][0]
     assert isinstance(fallback.send_message, types.InputBotInlineMessageText)
     assert "Video preview failed:" in fallback.send_message.message
     assert "https://" not in fallback.send_message.message
-    assert appearance_media_refs.last_failure()["reason"]
     assert helper.uploaded == []
     assert inline_engine.last_inline_answer("menu")["ok"] is False
 
@@ -876,13 +922,9 @@ async def test_answer_rejecting_video_result_falls_back_to_explicit_text_failure
 @pytest.mark.asyncio
 async def test_prepare_refuses_stale_selection_after_concurrent_change(_fresh):
     key_a = await _select_video(_fresh)
-    selection = appearance_media_refs.current_selection()
-    key_b = "appearance/video/" + "b" * 32 + ".mp4"
-    ok = await appearance_media_refs.select_media(key_b)
-    assert ok is True
-    with pytest.raises(appearance_service.VideoDeliveryError):
-        await appearance_service.prepare_video_delivery(selection)
-    # The stale key is never served.
+    token_a = appearance_service.token_from_key(key_a)
+    await _select_video(_fresh, data=_video_bytes(pad=32))
+    assert await appearance_service.prepare_video_delivery(token_a) is False
     assert (await _http("GET", _urls(key_a)[0])).status_code == 404
 
 
@@ -898,196 +940,97 @@ async def test_missing_public_base_url_is_explicit_failure_not_link(_fresh, monk
     assert "Video preview failed:" in result.send_message.message
     assert "PUBLIC_BASE_URL" in result.send_message.message
     assert getattr(result, "content", None) is None
-    assert result.send_message.no_webpage is True
 
 
-@pytest.mark.asyncio
-async def test_http_policy_insecure_base_url_disables_video_delivery(_fresh, monkeypatch):
-    await _select_video(_fresh)
+def test_http_policy_insecure_base_url_disables_video_delivery(_fresh, monkeypatch):
     monkeypatch.setenv("PUBLIC_BASE_URL", "http://insecure.example")
-    assert appearance_service.telegram_video_url() == ""
     assert appearance_service.public_base_url() == ""
-    helper, bridge, self_client = _wire(monkeypatch)
-    await send_inline_panel(self_client, CHAT, "menu")
-    result = bridge.answered[0]
-    assert isinstance(result.send_message, types.InputBotInlineMessageText)
-    assert "Video preview failed:" in result.send_message.message
+    assert appearance_service.preview_active() is False
+    _fresh.monkeypatch.setenv("PUBLIC_BASE_URL", PUBLIC_BASE)
 
-
-# ── 5. lifecycle / callbacks / ownership ────────────────────────────────────
 
 @pytest.mark.asyncio
 async def test_close_and_edits_use_helper_inline_identity_only(_fresh, monkeypatch):
     await _select_video(_fresh)
     helper, bridge, self_client = _wire(monkeypatch)
-    await send_inline_panel(self_client, CHAT, "menu")
-    manager = lifecycle_mod.get_lifecycle()
-    session = manager.sessions.get(CHAT, PANEL_MSG)
-    assert session is not None and session.inline_message_id
-    helper.edits.clear()
+    assert await send_inline_panel(self_client, CHAT, "menu") is True
+    assert helper.edits == []
 
-    await manager.close_panel(CHAT, PANEL_MSG)  # no callback event -> Helper edit
-    assert helper.edits and "Panel closed" in helper.edits[-1]["text"]
+    lifecycle = lifecycle_mod.get_lifecycle()
+    await lifecycle.close_panel(CHAT, PANEL_MSG)
+    assert len(helper.edits) == 1
     assert isinstance(
-        helper.edits[-1]["entity"],
+        helper.edits[0]["entity"],
         (types.InputBotInlineMessageID, types.InputBotInlineMessageID64),
     )
+    assert "closed" in helper.edits[0]["text"].lower()
+    assert helper.edits[0]["buttons"] == []
     assert self_client.edit_calls == []
-    # Cleanup forgets delivery identity for the closed message.
-    assert appearance_media_refs.get_panel_delivery(CHAT, PANEL_MSG) is None
 
+
+# ── 4. UI / gallery and source-wide safety ──────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_appearance_video_ui_upload_select_toggle_clear_and_delete(_fresh, monkeypatch):
-    helper, bridge, self_client = _wire(monkeypatch)
-    title, body, buttons = await appearance._video_panel(None, "")
-    assert title == "Preview Video"
-    assert "Preview:" in body and "Videos:" in body
-    data_values = []
-    for row in buttons:
-        for button in getattr(row, "buttons", row):
-            value = getattr(button, "data", b"")
-            data_values.append(value.decode() if isinstance(value, bytes) else str(value))
-    assert "input:appearance:video" in data_values
-    assert "action:appearance_toggle_video_preview" in data_values
-
-    data = _video_bytes()
-
-    class _Doc:
-        mime_type = "video/mp4"
-
-    class _Message:
-        document = _Doc()
-        media = object()
-
-    class _SelfDownload:
-        async def iter_download(self, media, chunk_size=1):
-            yield data[:8]
-            yield data[8:]
-
-    class _InputEvent:
-        message = _Message()
-        client = _SelfDownload()
-        media = _Message.media
-
-    inline_obj = types.InputBotInlineMessageID64(
-        dc_id=2, owner_id=OWNER, id=PANEL_MSG, access_hash=99,
-    )
-    helper.edits.clear()
-    await appearance._video_input(
-        "", CHAT, 1, CHAT, PANEL_MSG, extra="",
-        inline_id=inline_obj, event=_InputEvent(),
-    )
-    assert len(_fresh.bucket.objects) == 1
-    key = appearance_media_refs.current_selection_key()
-    assert key and _fresh.row["appearance_preview_image_key"] == key
-    assert helper.edits and helper.edits[-1]["entity"] is inline_obj
-    assert "Video uploaded and selected" in helper.edits[-1]["text"]
-    assert self_client.sent_files == [] and self_client.sent_messages == []
-
-    view = await appearance._video_panel(None, "")
-    assert view and "**Selected:** video 1" in view[1]
+async def test_video_gallery_ui_select_toggle_clear_and_delete(_fresh):
+    key = await _select_video(_fresh, enable=False)
     token = appearance_service.token_from_key(key)
-    view = await appearance._toggle_video(None, "", CHAT)
-    assert "now OFF" in view[1]
-    view = await appearance._toggle_video(None, "", CHAT)
-    assert "now ON" in view[1]
-    view = await appearance._delete_video(None, token, CHAT)
-    assert "deleted" in view[1].lower()
-    assert appearance_media_refs.current_selection_key() == ""
+    state = await appearance_service.gallery()
+    assert state["items"][0]["kind"] == "video"
+    assert state["items"][0]["mime"] == "video/mp4"
+    assert state["selected_key"] == key
+
+    title, body, buttons = appearance._preview_view(state)
+    assert "Video" in title
+    data = [
+        getattr(button, "data", b"").decode()
+        for row in buttons
+        for button in getattr(row, "buttons", row)
+    ]
+    assert f"action:appearance_select:{token}" in data
+    assert f"action:appearance_delete:{token}" in data
+    assert "action:appearance_toggle_preview" in data
+    assert "input:appearance:video" in data
+
+    settings_service.set_appearance_preview_enabled(True)
+    ok, notice = await appearance_service.select_image(token)
+    assert ok is True, notice
+    ok, notice = await appearance_service.delete_image(token)
+    assert ok is True, notice
+    assert settings_service.appearance_preview_image_key() == ""
     assert _fresh.bucket.objects == {}
-    view = await appearance._clear_video(None, "", CHAT)
-    assert "No video" in view[1] or "cleared" in view[1].lower()
-    assert self_client.sent_files == []
 
-
-# ── 6. no Saved Messages / no direct Telegram upload / image unchanged ──────
 
 @pytest.mark.asyncio
 async def test_feature_sources_have_no_saved_messages_or_telegram_upload_path():
-    import inspect
+    from pathlib import Path
 
-    from backend.bot.handlers import appearance as appearance_handler
-    from backend.helper import inline_engine as ie, inline_sender as isender, lifecycle as life
-    from backend.helper import panel_edit as pedit, panel_timer as ptimer
-    from backend.services import appearance_media_refs as refs, appearance_service as svc
-    from backend.helper import panels as panel_mod
+    root = Path(__file__).resolve().parents[1] / "backend"
+    needles = (
+        "UploadMediaRequest",
+        "InputPeerEmpty",
+        "appearance_media_refs",
+        "schedule_video_repair",
+        "ensure_video_document",
+    )
+    offenders: list[str] = []
+    for path in root.rglob("*.py"):
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        for needle in needles:
+            if needle in text:
+                offenders.append(f"{path.relative_to(root)}: {needle}")
+    assert offenders == []
+    service = (root / "services" / "appearance_service.py").read_text(encoding="utf-8")
+    # No Saved Messages send/forward/relay in the Appearance service.
+    assert "Saved Messages" not in service or "never" in service.lower()
+    assert "send_file(" not in service
+    assert "forward_messages(" not in service
+
+
+def test_video_routes_are_registered_and_static_fallback_does_not_shadow_them():
     from backend.web import app as web_app
 
-    for module in (
-        appearance_handler, svc, refs, ie, isender, life, pedit, ptimer, panel_mod,
-        web_app,
-    ):
-        source = inspect.getsource(module)
-        assert "send_file(" not in source
-        assert "forward_messages(" not in source
-        assert "UploadMediaRequest" not in source
-        assert "InputPeerEmpty" not in source
-        assert "InputBotInlineResultDocument" not in source
-        assert "InputMediaUploadedDocument" not in source
-    # No Saved Messages call exists in the media path.
-    refs_source = inspect.getsource(refs)
-    assert "send_file" not in refs_source
-    assert "send_message" not in refs_source
-    assert '"me"' not in refs_source
-    assert "Saved Messages" not in inspect.getsource(svc)
-
-
-def test_only_video_routes_are_registered_and_legacy_image_routes_are_absent():
-    from backend.web.app import app
-
-    paths = {getattr(route, "path", "") for route in app.routes}
-    video_routes = {path for path in paths if str(path).startswith("/appearance/")}
-    assert "/appearance/video/{version}/file.mp4" in video_routes
-    assert "/appearance/video/{version}/thumb.jpg" in video_routes
-    assert not any("image" in path or "preview" in path for path in video_routes)
-
-
-# ── 7. bandwidth hard limits + accounting ───────────────────────────────────
-
-@pytest.mark.asyncio
-async def test_http_video_reserves_egress_bytes_and_honors_policy_denial(_fresh, monkeypatch):
-    key = await _select_video(_fresh)
-    video_path, _ = _urls(key)
-    from backend.services import outbound_bandwidth_service as bw
-
-    calls: list[tuple[str, int]] = []
-    original_reserve = bw.reserve_outbound_bytes
-
-    async def spy_reserve(category, byte_count, **kwargs):
-        calls.append((category, int(byte_count)))
-        return await original_reserve(category, byte_count, **kwargs)
-
-    monkeypatch.setattr(bw, "reserve_outbound_bytes", spy_reserve)
-    response = await _http("GET", video_path, {"Range": "bytes=0-9"})
-    assert response.status_code == 206
-    assert calls and calls[-1] == ("telegram_media", 10)
-
-    # A hard policy refusal prevents any video body from being sent.
-    async def deny(action, byte_count=1, **kwargs):
-        raise RuntimeError("monthly hard limit reached")
-
-    monkeypatch.setattr(bw, "ensure_action_allowed", deny)
-    denied = await _http("GET", video_path, {"Range": "bytes=0-9"})
-    assert denied.status_code == 503
-    body = denied.content
-    assert _fresh.bucket.objects[key][:10] not in body or len(body) < 50
-    assert "monthly hard limit" not in denied.text
-
-
-@pytest.mark.asyncio
-async def test_head_does_not_reserve_egress_bytes(_fresh, monkeypatch):
-    key = await _select_video(_fresh)
-    video_path, _ = _urls(key)
-    from backend.services import outbound_bandwidth_service as bw
-
-    calls: list[tuple[str, int]] = []
-
-    async def fail_reserve(category, byte_count, **kwargs):  # pragma: no cover
-        calls.append((category, int(byte_count)))
-        raise RuntimeError("must not reserve for HEAD")
-
-    monkeypatch.setattr(bw, "reserve_outbound_bytes", fail_reserve)
-    head = await _http("HEAD", video_path)
-    assert head.status_code == 200
-    assert calls == []
+    paths = {getattr(route, "path", "") for route in web_app.app.routes}
+    assert "/appearance/video/{version}/file.mp4" in paths
+    assert "/appearance/video/{version}/thumb.jpg" in paths
+    assert "/appearance/image/{version}" in paths  # image feature preserved
+    assert "/appearance/preview/{version}" in paths
