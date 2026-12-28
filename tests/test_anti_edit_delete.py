@@ -174,6 +174,11 @@ class _FakeDB:
             self.aed_entries.append(dict(self._payload))
             return _Result([dict(self._payload)])
         if self._op == "upsert":
+            if self._table == "bot_settings":
+                payloads = self._payload if isinstance(self._payload, list) else [self._payload]
+                for payload in payloads:
+                    self.rows[payload["key"]] = dict(payload)
+                return _Result([dict(p) for p in payloads])
             if self._table == "aed_archive_entries":
                 self.upsert_batches.append([dict(p) for p in self._payload])
             by_id = {row["id"]: row for row in self.aed_entries}

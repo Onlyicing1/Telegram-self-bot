@@ -1,570 +1,278 @@
-# Investigation and Implementation: Final Automatic Fallback UX and Runtime
-
-Date: 2026-12-17
-
-> **Follow-up investigation (baseline `origin/main` `9216a89`)** — Task editor
-> stale-version root cause, Automatic Fallback persistence gap, and model
-> catalog cache findings are recorded in section F below.
-
-
-Repository: `Onlyicing1/Telegram-self-bot`
-
-Inspected baseline: `origin/main` at
-`b058e10c1bd9151173006b21540c903280209fd9`.
-
-## A. Findings before the change
-
-Every layer still exposed or depended on user-selected fallback models:
-
-1. **Schema/validation/serialization**
-   - `backend/ai/task_model_routing.py` canonical manual routing included
-     `fallback_scope` and `fallbacks`, validated each fallback entry against the
-     provider catalog, enforced scope, bounds, deduplication and ordering, and
-     returned the list from `normalize_routing` / `routing_pairs`.
-   - `TaskDraft` stored `fallback_scope`, `fallback_entries` and
-     `fallback_pick_provider`; `draft_routing` serialized them and
-     `draft_from_task` prefilled them into the editor.
-   - Wizard review showed a fallback list; evidence emitted
-     `configured_fallbacks` and `fallback_scope`.
-2. **Telegram UI**
-   - `backend/bot/handlers/taskloom.py` rendered fallback order/entries, scope
-     toggle, add/remove/up/down controls and dedicated fallback provider/model
-     pages. The same wizard is shared by Task creation, Task editing and Update
-     Bio, so all three exposed fallback-model management.
-3. **Runtime**
-   - `ProviderManager` tried configured fallback lists from routing (regardless
-     of task scope) before appending shared Model Testing candidates, and could
-     run a legacy explicit fallback even when the global Automatic Fallback
-     switch was off. The task toggle and global switch interaction was
-     inconsistent with the final disabled-primary-only rule.
-4. **Legacy storage**
-   - Old rows could contain `fallback_scope`/`fallbacks`; the canonical
-     validator required them to remain in normalized output, so they could
-     re-enter drafts, API responses and routing evidence.
-
-## B. Implemented contract
-
-### UX (creation, editing, Update Bio)
-
-- Only primary model selection (auto/manual provider/model) and the Automatic
-  Fallback on/off toggle remain. No fallback-model list, selector, scope,
-  ordering, add/remove control, extra question or management callback is
-  rendered.
-- Legacy `model_scope` / `fb_*` callbacks and legacy fallback wizard steps are
-  refused or mapped to the single model page without exposing a selector.
-- Review shows `Automatic Fallback: On/Off`; the editor round-trips only the
-  primary and toggle.
-
-### Schema/validation/serialization
-
-- Canonical manual route is
-  `{mode:'manual', provider, model, fallback:<boolean>}`.
-- `normalize_routing` accepts legacy `fallback_scope`/`fallbacks` keys for
-  old-row compatibility but ignores them completely (no catalog validation,
-  bounds or scope checks) and returns only the canonical fields.
-- `routing_pairs` returns only the primary pair.
-- `TaskDraft`, `draft_routing`, `build_candidate`, `TaskCandidate`,
-  `TaskCreationService`, `TaskManagementService.update_definition`,
-  `TaskRepository` validation and execution routing all share this canonical
-  normalization.
-- Unchanged-task updates that omit `model_routing` keep the stored primary and
-  toggle; updates carrying legacy fields normalize them away. No DB migration
-  was added.
-
-### Runtime
-
-- `ProviderManager.chat` still owns the single routing/retry/health path.
-- Primary model is always first.
-- Automatic Fallback active only when the task toggle is on **and** the global
-  Automatic Fallback switch is on. Otherwise a manual route is primary-only.
-- When active, the manager dynamically discovers eligible `AVAILABLE` Model
-  Testing candidates from `_automatic_fallback_pairs`:
-  - priority provider first, deterministic order;
-  - deduplicated and primary-excluded;
-  - bounded by the existing `_MAX_SHARED_ROUTING_CANDIDATES = 3` limit;
-  - excludes disabled/missing-credential/unhealthy providers, cooling or
-    quarantined providers/models, unavailable/404/tool-incompatible models,
-    unsupported capabilities, and already-attempted pairs;
-  - pool updates apply to the next execution with no Task edit.
-- Legacy `fallback_scope`/`fallbacks` are never consulted and cannot restrict
-  or extend the pool.
-- Retry, cooldown, quarantine, provider eligibility, capability checks,
-  prepare-ahead evidence and failure diagnostics are preserved. Evidence no
-  longer emits `configured_fallbacks`/`fallback_scope`; it records configured
-  primary, actual pair, task/global fallback flags, fallback occurrence/reason
-  and bounded attempts.
-- Auto routing (`model_routing={}`) remains governed by the global Automatic
-  Fallback switch.
-
-## C. Regression coverage
-
-- New `tests/test_automatic_fallback_contract.py` covers creation, editing and
-  Update Bio toggle-only UX; legacy callback refusal; legacy stored-list
-  stripping in creation/update/execution/draft; dynamic Model Testing pool
-  without Task edits; primary/duplicate/failed/unavailable/quarantined/
-  incompatible exclusions; disabled task/global fallback primary-only; and
-  Update Bio runtime parity.
-- Updated `test_taskloom_model_routing.py`,
-  `test_task_routing_shared_fallback.py`, `test_task_routing_reliability.py`,
-  `test_task_routing_snapshot.py`, `test_automatic_model_fallback.py`, and
-  `test_task_model_routing.py` to the canonical contract.
-- Existing wizard/editor/UI/manager suites remain green.
-
-## D. Validation results
-
-- Focused contract/routing/wizard/editor/ui suites: **222 passed**.
-- Full suite `PYTHONPATH=/tmp/pydeps2:. python3 -m pytest -q`: **8,585 passed,
-  27 skipped** (231.34s).
-- `python3 -m compileall -q backend tests`: exit 0.
-- `git diff --check`: exit 0.
-
-## E. Limits / unverified behavior
-
-- No live Telegram UI session, production provider call, live Model Testing
-  discovery, Task #22 execution, or Render deployment was run.
-- Tests use scripted providers and in-memory repositories; handler/render
-  behavior is verified, not the Telegram client visual rendering.
-- Old database rows are not backfilled or migrated; legacy fields remain safe
-  because all application read/runtime paths ignore them and validated writes
-  strip them.
-- No Supabase SQL/schema, secret, Render configuration, scheduler, executor,
-  ToolRegistry, or ToolExecutor authority change was made.
-
-## F. Follow-up investigation: editor stale version, fallback persistence, catalog cache
-
-Inspected baseline: `origin/main` `9216a8900453e800e1dbf8b0c67d26637b686756`.
-
-### F.1 Task editor stale-version failure
-
-- Lifecycle traced: task detail Edit button -> `_wizard_panel("edit:<id>")` ->
-  `_start_edit` -> `draft_from_task(view.task)` captures `editing_version` ->
-  `TaskDraft` -> review -> `_wizard_create` -> `TaskManagementService.
-  update_definition` -> repository CAS on `(id, owner_id, version)`.
-- Root cause: `version` is one CAS token shared by definition edits AND runtime
-  bookkeeping. `TaskScheduler` advances `next_run_at` through
-  `repository.advance_next_run`, which writes `version = expected_version + 1`.
-  A user editing a scheduled task while it runs therefore got a stale-version
-  refusal even though no definition field had changed. Genuine concurrent
-  definition writes also correctly increment the version and must not be
-  overwritten.
-- Fix: `TaskDraft` now stores `editing_base`, a canonical SHA-256 fingerprint
-  of the editable definition (`label`, schedule, timezone, actions,
-  `ai_instruction`, canonical `model_routing`, destination) captured at open.
-  `_wizard_create` on a CAS miss re-reads the task; if the definition
-  fingerprint still matches `editing_base`, it updates the draft's version and
-  retries the SAME CAS update. If any definition field changed, it keeps the
-  existing stale notice and saves nothing. Explicit Reload still rebuilds the
-  draft from the stored task and adopts its current version.
-
-### F.2 Automatic Fallback persistence
-
-- Traced toggle UI -> `TaskDraft.fallback_enabled` -> `draft_routing` ->
-  `TaskCandidate` / `TaskCreationService` / `TaskManagementService.
-  update_definition` -> repository -> `draft_from_task` -> runtime
-  `ProviderManager._routing_eligible`.
-- Root causes found: (a) `SupabaseTaskRepository.update_task` validated the
-  merged row but serialized the RAW incoming `updates["model_routing"]` into
-  the PATCH payload, so legacy `fallback_scope`/`fallbacks` fields could be
-  written back instead of the canonical primary + toggle; (b) the Model
-  Fallback settings panel/toggle read `fallback_settings.current()` without
-  ensuring the durable document had been loaded, so a reopened panel could show
-  defaults instead of the saved toggle.
-- Fix: the Supabase PATCH now writes the normalized
-  `merged["model_routing"]` (canonical `{mode, provider, model, fallback}`);
-  the fallback panel/toggle now await `fallback_settings.ensure_loaded()`.
-  The existing `ai_tasks.model_routing` JSON configuration is reused; no
-  schema change or dedicated fallback column is needed.
-- Contract preserved: primary-only configuration plus one Automatic Fallback
-  toggle; ON uses the shared eligible Model Testing pool dynamically and OFF
-  uses only the primary. No per-task fallback model list is stored.
-
-### F.3 Model catalog cache
-
-- Found two distinct cache issues:
-  1. Taskloom maintained its own `_MODEL_CATALOGS` snapshot and TTL beside the
-     shared `model_discovery` cache used by Model Testing and catalog paths.
-     A refresh of the shared cache (or an invalidation of it) did not update
-     the selector until the separate TTL expired.
-  2. `_ai_test_models_action` always called `test_snapshot.load_snapshot()`
-     (a durable `bot_settings` read) even when `_last_test_payload` already
-     held the latest in-memory results from a completed Model Testing run.
-- Fix: removed `_MODEL_CATALOGS`; `_model_choices` and `_model_catalog_status`
-  read the authoritative shared `model_discovery` cache and its recorded
-  status/source, and `reset_model_catalog_cache` clears that shared cache.
-  `_ai_test_models_action` renders `_last_test_payload` when it has results and
-  only loads the snapshot on a cold process. No additional polling, duplicate
-  cache, or second model registry was introduced; newly eligible models appear
-  after the normal in-memory cache refresh/run.
-
-### F.4 Validation
-
-- Focused suites (new regression file plus editor, routing, Automatic
-  Fallback contract, selector catalog, model tester snapshot/grid, repository,
-  automatic fallback): **186 passed**.
-- Broader suite: 8,586 passed, 27 skipped; the only 5 failures were in
-  `tests/test_egress_attribution.py` from the environment's unpinned httpx
-  0.29.0 JSON spacing, and that file passes **55 passed** when httpx 0.27.0 is
-  used.
-- `python3 -m compileall -q backend tests`: exit 0; `git diff --check`: exit 0.
-- Limits: no live Telegram session, provider call, production Model Testing
-  pool inspection, or deployment was performed; tests use real handlers with
-  in-memory repositories, scripted/fake clients, and patched provider
-  boundaries.
-
-## G. Per-chat AI interaction modes (2026-12-20)
-
-Inspected baseline: `origin/main`
-`c7b03896ae8473dbeff3c5effc8a5a67cf4557ba` (clean worktree, HEAD equal to
-origin/main before edits). No Notion page was available in the workspace, so
-the implementation follows the task requirements and source inspection.
-
-### G.1 Findings and constraints
-
-- `_execute_ai` in `backend/bot/handlers/ai_unified.py` owns the request
-  lifecycle and calls the existing delivery layer (`deliver_response` /
-  `deliver_single_message`) after the engine runs; Edit mode edits the
-  original event message in place.
-- The Helper Bot (`backend/helper/client.py`) is a separate optional client.
-  It owns only messages it sends; it cannot edit/delete Self-Bot messages.
-  Helper callbacks pass through the existing `panels.register_callback_handlers`
-  router, which requires owner admission and a lifecycle session matching the
-  clicked `(chat_id, message_id)` (or inline message id).
-- Durable settings use the existing `bot_settings` JSON document helpers
-  (`db_client.settings_document_state` / `settings_document_write`); no new
-  table or schema change was needed. `DATABASE_ARCHITECTURE.md` was not changed.
-- Helper Bot message edits must use the Helper client (not the self client
-  editor) and raw answer text must not be re-styled by the panel renderer;
-  helper views are rendered directly through `helper.edit_message`.
-
-### G.2 Implementation
-
-- `chat_modes.py`: global default + per-chat overrides in
-  `ai_chat_interaction_mode:v1`; default `edit`; `inherit` clears an override;
-  invalid/unreadable store fails closed and refuses writes; no configured-chat
-  count cap; boot preload in `runtime/supervisor.py`.
-- `chat_interaction.py`: bounded request registry in
-  `ai_chat_interaction_requests:v1`; Replace sequence is register (write the
-  full prompt) → send Helper placeholder with prompt excerpt → persist Helper
-  handoff → delete exact original via self client. Registration or placeholder
-  failure returns no handle and leaves the original untouched for Edit
-  fallback. Final Helper edit/send failure falls back to a self-client message
-  so the answer is not lost; the placeholder/registry keeps the prompt. Hybrid
-  keeps the original and normal new reply message, then best-effort sends a
-  Helper companion; companion failure never affects the answer. Source buttons
-  are extracted only from real `web_search`/`web_fetch` result records and
-  stored with the request; callback modes/sources/answer/dismiss validate
-  exact clicked chat, owner, request id, and closed state, and are idempotent.
-- `delivery.py`: added `DeliveryResult.message_ids`, public
-  `render_answer_chunks`, and `preserve_request` reply delivery; Edit-mode
-  behavior/signatures remain unchanged.
-- `ai_unified.py`: snapshots effective mode once at request start; Replace
-  routes status/thinking/success/failure through the Helper handle and never
-  edits the original; Hybrid skips original edits and delivers new reply
-  message(s) via `preserve_request=True`, then companion; Edit keeps existing
-  calls. ReplyResolver registers the actual delivered message id.
-- `ai_chat_mode.py` + `ai.py`: AI Settings shows default/override count and an
-  `Interaction mode` button; current-chat switch happens immediately; manage
-  view paginates all configured chats; registered through existing panel,
-  inline-builder, and action registries in `router.py`.
-- `helper/lifecycle.py`: `attach_external_session` / `detach_session` attach
-  Helper-owned response messages to the existing callback session table without
-  adding a timer, client, scheduler, executor, or update loop.
-
-### G.3 Validation
-
-- `tests/test_chat_interaction_modes.py`: **26 passed**.
-- Focused/regression batch (15 files): **497 passed**.
-- Full suite `.venv/bin/python -m pytest -q --asyncio-mode=auto`:
-  **8,718 passed, 27 skipped** in **204.78s** (exit 0).
-- `.venv/bin/python -m compileall -q backend tests`: exit 0.
-- `git diff --check`: exit 0.
-
-### G.4 Limits / unverified live behavior
-
-- No real Telegram session, Helper Bot startup, group/supergroup permission
-  check, message deletion, or Render deployment was run. Tests use fake
-  self/Helper clients, in-memory `bot_settings` documents, and a fake engine.
-- A real Helper Bot needs the owner to have started it for private chats and
-  needs membership/send/edit/delete rights in groups; it cannot delete or edit
-  Self-Bot messages, so original deletion relies on the self account's rights.
-- The Notion design page named in the task was not available; requirements were
-taken from the user task and verified source behavior.
-
-## H. AI Replace mode presentation fix (2026-12-25)
-
-### H.1 Observed problem and root causes
-
-Live Telegram showed the Helper message still at "Working..." with a vertical
-keyboard while the actual search answer appeared as a separate message.
-Source inspection found the causes:
-
-The merged baseline (`origin/main` `a133a75`, following `cc38d4c`) already
-sent the Working message through `inline_engine.trigger` and edited it through
-the self client. The remaining causes of the observed live behavior were:
-
-- `ReplaceRequestHandle.deliver_success` called
-  `render_replace_answer_chunks(user_message, response_text)` and
-  `_deliver_texts` edited only `chunks[0]` into the inline message while
-  sending every `chunk in chunks[1:]` through `_send_self_fallback` as NEW
-  self-client messages. A long search answer therefore left the Working inline
-  message on the first part (or "Working..." when the in-place edit failed) and
-  posted the remaining result separately. If the final in-place self edit
-  failed, `_send_self_fallback` also sent the answer as a separate message and
-  left the Working message untouched.
-- Sources were never part of the final Replace message body; only a separate
-  Sources view listed them, and the main keyboard tried to expose source URLs
-  directly.
-- `reply_answer_rows` called `builder.add_url(...)` for each source and
-  `builder.add_row(...)` for every control; `InlinePanelBuilder.add_url` and
-  `add_row` each append a one-button row, producing a stack of full-width
-  buttons.
-- `deliver_success` had no single-message fitting path, so there was no way to
-  keep an oversized answer plus source references inside one Telegram message.
-
-### H.2 Fix (merged with `origin/main` `a133a75`)
-
-- Kept the existing `ai_replace` inline builder and inline-query flow
-  (`inline_engine.trigger(self_client, chat_id, "ai_replace:<request_id>")`).
-  The Working inline result already carries the final compact keyboard; the
-  SAME inline message (same chat/message id) is edited in place through the
-  self client `edit_message(chat_id, message_id, text)` without buttons so
-  Telegram keeps the Helper inline keyboard.
-- `ReplaceRequestHandle._deliver_texts` now edits exactly ONE final text into
-  the Working message and has no chunk loop or extra-message delivery. Sources
-  are included in the final message body alongside the answer.
-- `delivery.render_answer_message(..., replace=True)` renders the final Replace
-  text with the EXACT existing Replace quoted-question connector layout
-  (`_replace_question_block` / `_replace_connector` / `_replace_answer_block`:
-  ZWNJ+RLM isolation, directional `┘─`/`└─` elbow, `└`/`┘` marks, shared
-  normalization and durable provenance) without splitting. The Working state
-  keeps `format_replace_status`; Edit/standard presentation is unchanged.
-- `chat_interaction.build_single_message_text` fits answer + appended
-  `Sources` block inside `delivery.SAFE_LIMIT` (4000 UTF-16 units). If too long
-  it first asks the active provider (`engine.provider_manager.chat`) for a
-  summary preserving the main answer and important findings, keeps the source
-  block, then falls back to deterministic whole-line/sentence extractive
-  summarization (first units = main answer, bullets prioritized, `…` marker);
-  it never splits into extra messages or blindly cuts characters.
-- `reply_answer_rows` now emits two compact rows: row 1
-  `[Sources] [Continue Search] [Answer Is Wrong]`, row 2
-  `[Chat mode] [Dismiss]`. Continue Search / Answer Is Wrong views also use one
-  compact 3-button row. Main answer rows carry no URL buttons; the paginated
-  Sources view exposes real stored `web_search`/`web_fetch` URLs.
-- Existing callback behavior is preserved: `ai_reply_sources`,
-  `ai_reply_view`, `ai_reply_set_mode`, `ai_reply_close`, `ai_reply_continue`,
-  `ai_reply_wrong` still validate owner, click chat, request id, final message
-  id and closed state and edit the same message through the callback event's
-  inline edit path. Direct fallback without an event edits Replace inline
-  messages through the self client and Hybrid companion messages through the
-  Helper Bot. Dismiss/failed-handoff cleanup uses the matching owner principal.
-- Hybrid companion keeps the compact keyboard and records the actual delivered
-  reply message id in `answer_message_id` (passed by `ai_unified.py`);
-  `deliver_success` receives `engine=engine` for provider summarization.
-- Fallbacks preserved: registration/inline-send failure keeps the original and
-  falls back to Edit; handoff write failure deletes the Working inline message
-  and keeps the original; only an in-place final edit failure uses the
-  failure-only self-client fallback send, with the prompt kept in the registry.
-- Merge preserved unrelated remote work unchanged (`backend/ai/content_language.py`,
-  `backend/bot/handlers/ai.py`, `backend/db/client.py`,
-  `backend/runtime/supervisor.py` and the Helper peer resolution/logging
-  fixes); no history rewrite.
-
-### H.3 Validation
-
-- `tests/test_chat_interaction_modes.py`: **43 passed** (covers the merged
-  remote suite plus new tests for compact 3+2 keyboard rows, single in-place
-  edit path with no separate final message, exact RTL layout + sources,
-  provider-summarized and deterministic-fallback long answers within one
-  message, callbacks/reload/Hybrid integration).
-- Focused/regression batch (6 files: chat interaction, AI presentation
-  redesign, save reply panel edit, save success panel, delete panel ownership,
-  task wizard bridge): **192 passed**.
-- Full suite `.venv/bin/python -m pytest -q --asyncio-mode=auto`: **8,735
-  passed, 27 skipped** in **204.09s** (exit 0).
-- `compileall` and `git diff --check`: verified after final edits; no live
-  Telegram verification was performed.
-
-## I. Live Replace-mode edit failure: Helper inline identity (2026-12-25 follow-up)
-
-### I.1 Cause proven from API/code
-
-- The Working Replace message is sent through `sendInlineBotResult` by the self
-  client, so it is a via-bot inline message. Telethon's `types.Message` has no
-  `inline_message_id`; chat + message id are not the bot's edit handle. The
-  self-client `edit_message(chat_id, message_id, text)` path therefore failed
-  (Telegram `messages.editMessage` error list includes `403 INLINE_BOT_REQUIRED`;
-  Telethon maps it to `InlineBotRequiredError`), and the old failure-only
-  fallback sent the final answer separately while the Working message stayed.
-- The Helper Bot must use `messages.editInlineBotMessage` with the
-  `InputBotInlineMessageID` Telegram issues. That id arrives in
-  `updateBotInlineSend.msg_id` (only because the result has an inline keyboard;
-  requires `/setinlinefeedback` for the bot) and in inline callback queries.
-- No live Telegram session was available in this environment, so the exact RPC
-  error text from the user's deployment was not captured; new logging records
-  the RPC code/error on any next live failure.
-
-### I.2 Implementation
-
-- `backend/helper/inline_engine.py`: raw `UpdateBotInlineSend` handler on the
-  Helper Bot; exact query + owner waiters registered before the click;
-  validation of `user_id`, query and present `msg_id`; pack/unpack for legacy
-  `InputBotInlineMessageID` and `InputBotInlineMessageID64`; message-id helper.
-- `backend/ai/chat_interaction.py`: capture/validate the inline id against the
-  sent message id; persist `inline_message_id` on the request record; status,
-  final and failure edits use `helper.edit_message(inline_id, ...)` with no
-  buttons on status/final to keep the 3+2 keyboard; direct callback views also
-  edit through the Helper inline id; callback queries refresh/persist the id
-  when it names the exact message. Missing/mismatched id deletes the Working
-  inline message, keeps the original and falls back to Edit. No self-client
-  edit and no separate final-message fallback remain; a failed Helper edit
-  keeps the answer in the registry and the Working keyboard callbacks can still
-  surface it. RPCError logging adds actual RPC code/error.
-
-### I.3 Validation
-
-- `tests/test_chat_interaction_modes.py`: **52 passed**.
-- Full suite `.venv/bin/python -m pytest -q --asyncio-mode=auto`: **8,744
-  passed, 27 skipped** in **222.62s** (exit 0).
-- `compileall -q backend tests` and `git diff --check`: exit 0.
-- Live Telegram verification (including Helper inline feedback setting and a
-  real `editInlineBotMessage`) was not possible here.
-
-## J. Replace inline keyboard disappearing after first tool call (2026-12-25 follow-up)
-
-### J.1 Which edit removed it and why
-
-- Tool execution calls `status_callback(label)` (`backend/ai/tools/executor.py`);
-  in Replace mode this calls `ReplaceRequestHandle.status()`.
-- `status()` called `_edit_inline_message` without rows, which sent
-  `buttons=_built_buttons([]) or None` = `None`. Telethon's inline-message edit
-  calls `build_reply_markup(None)` -> `None` and builds
-  `EditInlineBotMessageRequest` with `reply_markup=None` (no markup flag).
-  Telegram removes the inline keyboard when the edit carries no reply_markup.
-- The final/failure edit in `_deliver_texts` also omitted rows (previous
-  commit had dropped `reply_answer_rows`), so it would also lose the keyboard.
-  Callback views via `event.edit` passed explicit buttons.
-- Verified with Telethon: `build_reply_markup(None)` returns `None`, while
-  `build_reply_markup(_built_buttons(reply_answer_rows(record)))` returns a
-  `ReplyInlineMarkup` with rows `[3, 2]`.
-
-### J.2 Fix
-
-- `backend/ai/chat_interaction.py`: `_edit_inline_message` now requires explicit
-  `rows` and sends the built buttons (`ReplyInlineMarkup` from Telethon) on
-  every edit; an empty keyboard is refused and logged (`exc=EmptyInlineKeyboard`)
-  rather than sent without markup. `ReplaceRequestHandle.status()` passes
-  `reply_answer_rows(current record)` for every progress/search/summarization
-  status edit; `_deliver_texts` passes `reply_answer_rows(record)` for final and
-  failure edits; direct callback edits pass the view's own rows; event callback
-  views and Dismiss deletion are unchanged. Same inline ID, RTL layout, sources
-  and ownership validation are preserved.
-
-### J.3 Validation
-
-- `tests/test_chat_interaction_modes.py`: **54 passed** (new tests cover three
-  consecutive progress edits plus final delivery with keyboard checks and
-  callbacks, and a full `_execute_ai` run with four progress edits followed by
-  a summarized long answer on the same message).
-- Full suite `.venv/bin/python -m pytest -q --asyncio-mode=auto`: **8,746
-  passed, 27 skipped** in **207.09s** (exit 0).
-- `compileall -q backend tests` and `git diff --check`: exit 0.
-- Live Telegram verification was not possible here.
-
-## K. Continue Search / Answer Is Wrong callback failure (2026-12-25)
-
-### K.1 Button trace and proven root cause
-
-- **Continue Search**: final keyboard data is
-  `action:ai_reply_continue:<rid>` (`reply_answer_rows`). Router
-  `_handle_action` passes `extra="<rid>"` to `_ai_reply_continue_action`.
-  That handler called `_parse_request_extra(extra, with_value=True)`; the helper
-  requires `request_id:value` and returned `(None, "")` for a lone request id.
-  The handler returned before request lookup/ownership validation, status edit,
-  AI execution and final inline edit. Even with parsing fixed, the old
-  `continue_reply_search` only called `reply_continue_view`, which asked the
-  user to send a new message and never invoked the AI engine.
-- **Answer Is Wrong**: final keyboard data is
-  `action:ai_reply_wrong:<rid>`. It failed at the same payload parser and had
-  the same early return. Its old `mark_reply_wrong` only rendered
-  `reply_wrong_view` asking for a new correction message; no correction request
-  or in-place answer replacement existed.
-- **Evidence gap in old tests**: callback tests called the action handlers with
-  `f"{rid}:"` (trailing colon), a payload the real keyboard never emits. The new
-  regressions read the actual button data from the delivered final keyboard and
-  send it through the registered callback router.
-- **Related finding**: `ai_reply_close` also used the value-requiring parser for
-  `action:ai_reply_close:<rid>`; fixed with the same one-argument request-id
-  parsing so Dismiss remains functional.
-
-### K.2 Fix behavior
-
-- `ai_chat_mode.py` one-argument actions accept the actual `<rid>` payload and
-  pass the existing engine; the callback gate still acknowledges first.
-- `chat_interaction.py` runs Continue Search and Answer Is Wrong through the
-  existing `engine.execute` pipeline (Dispatcher, ToolRegistry, ToolExecutor,
-  config restore, concurrency limiter) in a guarded background task. Prompts
-  include original question, previous answer and stored source URLs. Progress
-  and final edits keep the same inline message and 3+2 keyboard; final text
-  uses the shared Replace RTL renderer and preserves/merges real sources.
-  Duplicate in-flight clicks are ignored with a log; closed/missing/expired
-  requests show a safe notice with keyboard intact and never run AI. Failures
-  restore the previous answer and log request/action/stage with exception type
-  and sanitized trace only.
-- Regression coverage in `tests/test_chat_interaction_modes.py` clicks the
-  actual payloads through the real callback router and asserts acknowledgment
-  order, AI request contents, same-message edit, keyboard, sources, no extra
-  messages, duplicate/expired handling and safe failure logs.
-
-### K.3 Verification limits
-
-- No live Telegram callback click, Helper inline edit, or production
-  provider/tool execution was verified. Focused tests prove application
-  behavior against fakes only; remote live behavior remains unverified.
-
-## M. Duplicate source removal and compact Sources separator (2026-12-25)
-
-- **Root cause**: the model sometimes generated its own trailing source
-  section (`Sources`, `منابع`, `منابع برای جزئیات بیشتر`) in the answer text.
-  The renderer only controlled its own appended source block, so Default/Edit
-  showed the model's raw list plus the compact source block, and Replace
-  passed the model's list through in the answer body because only the old
-  renderer source block was removed.
-- **Fix**: `delivery.strip_source_sections` removes only a trailing section
-  under a recognized source heading while keeping inline answer URLs and
-  citations. Default/Edit calls it before normalization and appends the
-  compact stored-source block with a visible `─────────` separator; with no
-  stored sources neither separator nor section is added. Replace calls it in
-  `build_single_message_text` for initial answers and both follow-ups, so no
-  source section/list or “more in Sources” text appears in the body while
-  stored records stay available through the Sources button.
-- **Tests**: new regressions cover model-generated Persian and English source
-  sections, inline URL preservation, Default/Edit separator and compact links,
-  Replace initial and both follow-ups, same message and 3+2 keyboard, and
-  Sources button retrieval.
-- **Live gap**: no live Telegram verification of model output rendering or
-  the separator/entities; fake events validate the emitted text, entities and
-  offsets only.
-
-## L. Source presentation by AI interaction mode (2026-12-25)
-
-- **Inspected**: Replace's `_source_block` appended `Sources` and raw
-  `title — URL` lines (with `+N more in Sources`) in
-  `build_single_message_text`; Edit delivered only the answer text; Hybrid's
-  companion carried the Sources button.
-- **Replace fix**: source block removed from `build_single_message_text`;
-  records stay on the request for the Sources view and follow-up prompts.
-  Inline edits send `link_preview=False`/`no_webpage=True`; same message, RTL
-  layout and 3+2 keyboard preserved.
-- **Edit fix**: `_execute_ai` passes `extract_sources(result)` into
-  `deliver_response`; delivery appends a compact Sources list of short
-  title/domain labels with `MessageEntityTextUrl` links, hides raw URLs,
-  suppresses previews and computes UTF-16 offsets on the final rendered text.
-  Existing normalization/chunking is preserved; a near-limit answer gets one
-  compact source message instead of truncation.
-- **Hybrid**: inspected and intentionally left unchanged; sources remain in
-  the companion Sources button.
-- **Tests**: focused batch **395 passed**; full tracked suite **8,755 passed,
-  27 skipped**; compileall and `git diff --check` exit 0.
-- **Live gap**: no live Telegram client verified the rendered text links or
-  preview suppression; fake events validate the emitted entities/offsets and
-  `link_preview=False` flags only.
+# Investigation — Supabase outbound-bandwidth hotspots (2026-12-28)
+
+## 1. Scope, evidence baseline and canonical state
+
+This investigation started from repository `main` at
+`e4a03e09dd0d90a058788e525ecd08ce40dbb039`. Three pre-existing unstaged
+Appearance edits (`backend/services/appearance_service.py`,
+`backend/helper/inline_engine.py`, `backend/helper/panels.py`) were present and
+preserved; they are not part of this task and are not staged in its commit.
+
+The production figures below were **supplied with the task**. No Render,
+Supabase, live-log or production-metric access was used, and no live write or
+deployment was performed. They are logged HTTP body sizes for approximately
+2026-12-27 22:34 UTC to 2026-12-28 22:34 UTC, not wire-level captures:
+
+- `bot_settings` PATCH: 1,943 requests, 92,330,415 request-body bytes
+  (~92.33 MB), average ~47.5 KB; 1,461 bodies ~42–74 KB and 482 bodies ~318 B.
+- Other high-frequency endpoints: 5,606 `POST /rpc/api_credential_pool`,
+  5,240 `GET /ai_tasks`, 3,548 `PATCH /ai_task_occurrences`, 2,721
+  `GET /bot_settings`, 1,977 `GET /ai_task_occurrences`, 1,796
+  `GET /panel_settings`, 1,459 `GET /bio_state`, 1,443
+  `GET /username_state`.
+- Overall logged traffic: 32,155 requests, 107,345,051 request-body bytes and
+  33,197,208 response-body bytes.
+
+The canonical reports recorded the low-priority database request work as B6
+(R1–R3 and the 2026-12-02 recurring hot-path follow-up, plus the event-task
+negative cache and Supabase quota-restriction breaker). This task is the next
+targeted Supabase traffic investigation on top of that state. No existing stage
+was skipped, and no schema, migration, `DATABASE_ARCHITECTURE.md`, scheduler
+count or polling cadence was changed.
+
+## 2. Priority A — why `bot_settings` PATCH carries large bodies
+
+### 2.1 Call path and document model
+
+`backend/ai/chat_interaction.py` stores every AI interaction request in one
+`bot_settings` row, key `ai_chat_interaction_requests:v1`. The whole document
+is a JSON object with up to 100 request records
+(`MAX_STORED_REQUESTS`). Every `register_request`, `update_request`, and
+delivery/lifecycle transition under the module lock serializes that entire
+document and calls `db_client.settings_document_write`, which reaches
+`backend/db/client.py::_bot_settings_put_sync` and issues a PostgREST PATCH or
+INSERT against `bot_settings`.
+
+There is no partial update of one request inside the JSON value: a write always
+sends the full current document string. Because the supplied PATCH average is
+~47.5 KB and 1,461 bodies are ~42–74 KB, the large traffic is therefore
+explained by the size of that full document combined with the number of
+lifecycle writes per request, not by a single settings-object update for
+unrelated settings.
+
+### 2.2 The duplicated payload fields
+
+Before this change, each stored record serialized redundant copies of the same
+large user-visible text:
+
+- `display_prompt` duplicated `prompt` when both were identical.
+- `response_text` duplicated the concatenated `rendered_chunks` for Replace
+  results.
+- `rendered_chunks` duplicated `[companion_text]` for Edit-mode companion
+  results.
+
+A real response can be tens of kilobytes (the UI's Replace answer and the
+stored response are bounded separately from the 4 KB prompt). Every later
+lifecycle write re-sent all of those duplicate bytes again. A single
+interaction also performs several full-document writes:
+
+- Replace: register, Helper/placeholder sent, running, delivering and completed
+  updates (plus delivery/failure transitions as applicable).
+- Edit attach: `attach_edit_interaction` previously called
+  `register_request` (full write), then `update_request(... edit_ready ...
+  response_text ...)` (a second full write carrying the large answer), then
+  `completed` after the Helper send (a third full write).
+
+The Edit attach path alone therefore sent the large answer-bearing document
+more than necessary, and subsequent status updates kept re-sending the
+duplicate aliases for every retained request in the document.
+
+### 2.3 Small PATCH bodies and exact limits of attribution
+
+The same table also holds independent small documents with separate keys
+(`ai_chat_interaction_mode:v1`, `ai_content_language:v1`,
+`ai_automatic_fallback:v1`, `ai_model_maintenance:v1`,
+`optional_traffic_controls`, candidate-pool and Anti-Edit documents). Their
+values are small and do not contain the interaction list. A short interaction
+record/update also produces a small body. The supplied logs do not carry the
+`bot_settings.key` or response body for each PATCH, so the exact split of the
+482 ~318 B requests between these small documents and small interaction states
+cannot be proven from source alone. What is proven is that they cannot be
+explained by resending the 42–74 KB interaction document.
+
+### 2.4 Concurrency and persistence properties
+
+The document service keeps a process-local lock/cache and serializes read-modify-
+write transitions before writing; this is unchanged. `_bot_settings_put_sync`
+previously did a `SELECT key` followed by `UPDATE` or `INSERT`. That extra read
+was visible as part of the high `GET /bot_settings` count and left a
+row-existence race between the two HTTP requests. The new atomic
+`.upsert(..., on_conflict="key")` keeps one request for both the insert and
+update cases while preserving synchronous durable-write semantics. A fake
+client without `upsert` still follows the original select-then-insert/update
+fallback, so existing test doubles and error paths remain compatible. No
+partial-document cache or distributed lock was introduced.
+
+## 3. Priority B — other high-frequency endpoints
+
+### 3.1 `POST /rpc/api_credential_pool` — 5,606 requests (unchanged)
+
+Source inspection finds the RPC at exactly one boundary:
+`backend/ai/credential_source.py::_vault_rows_sync` calls
+`db.rpc("api_credential_pool", ...)`. Its callers are the STT/TTS credential
+pools' `prepare()` calls from startup/settings-apply paths and credential
+management, plus explicit credential-management refresh paths. No per-message,
+per-media-request or polling call site was found. `credential_source.load()`
+also returns the environment credential and falls back without raising when
+the RPC is missing or fails.
+
+The supplied 5,606 count therefore cannot be fully attributed to a proven source
+call pattern from this tree; repeated settings-apply/credential-management
+invocations or runtime deployment behavior not visible in source could account
+for it. Changing or caching this path without that evidence would risk stale
+credentials or change the documented pool refresh/fallback contract, so it was
+left unchanged. Regression coverage confirms one lookup and correct fallback on
+failure.
+
+### 3.2 `GET /ai_tasks` — 5,240 requests (partially optimized)
+
+`TaskScheduler.run_once` always processes due retries, then reads the advisory
+`next_run_hint` and previously always ran `list_due_tasks` as well. For a future
+boundary or an empty active-task set, that due query was redundant but the
+scheduler could not distinguish “known no active task” from “hint read failed”.
+`SupabaseTaskRepository.next_run_hint_state()` now returns `(None, True)` for a
+successful empty result, `(None, False)` on read failure, and the existing
+`next_run_hint()` remains advisory and never degrades the repository.
+
+The scheduler skips the due sweep only when the task hint is known and either
+empty or in the future. A failed/unknown hint still runs the due sweep, retries
+are never skipped, and due boundaries execute and refresh as before. The
+source-derived idle/future wake cost falls from three repository reads
+(retries + hint + due) to two (retries + hint). Remaining `ai_tasks` reads are
+required hint/due, recovery/list and task UI/creation reads; no polling cadence
+or task semantics were changed.
+
+### 3.3 `PATCH /ai_task_occurrences` — 3,548 and `GET /ai_task_occurrences` — 1,977 (unchanged)
+
+These are occurrence state transitions (claim/transition retries, CAS updates,
+waiting-answer/result persistence) and reads needed for occurrence idempotency,
+recovery, history and scheduler execution. The existing R1–R6 optimizations
+already pass the current task/occurrence snapshots through execution to avoid
+redundant reads. Source review found no safe, general removal of the remaining
+calls without weakening CAS, retry or recovery guarantees, so they are left
+unchanged. The task/occurrence regression suites pass.
+
+### 3.4 `GET /bot_settings` — 2,721 requests (partially optimized)
+
+These reads are document loads for the various `bot_settings` JSON keys, plus
+the pre-write `SELECT key` in `_bot_settings_put_sync`. The latter is removed by
+the atomic upsert. Remaining reads are required to load documents into their
+caches (startup, cache misses/explicit reloads) and to support the existing
+readable/error distinction; no stale-cache bypass or removal of necessary reads
+was introduced.
+
+### 3.5 `GET /panel_settings` — 1,796 requests (unchanged)
+
+`panel_settings_repository.load()` is used by `settings_service` startup/
+write-through reloads and by the fail-closed outbound-bandwidth accounting path
+(read-before-reserve/confirm). These reads are required for the documented
+cache consistency and bandwidth governor guarantees. Skipping or caching them
+would change persistence/fail-closed behavior without proof that the calls are
+redundant; they were left unchanged.
+
+### 3.6 `GET /bio_state` — 1,459 and `GET /username_state` — 1,443 (unchanged)
+
+The Bio and Username `ProfileEngine` updaters call their per-field state read
+once per shared Profile Scheduler minute tick (plus startup/resume/web uses).
+That cadence is owner-facing behavior and the reads are required to detect
+inactive state and deduplicate unchanged rendered values. No polling or profile
+behavior was changed.
+
+## 4. Implemented fixes and source-level effects
+
+1. `backend/ai/chat_interaction.py`
+   - `_storage_record()` omits only byte-identical duplicate fields before JSON
+     serialization: `display_prompt == prompt`, `response_text ==
+     "".join(rendered_chunks)`, and `rendered_chunks == [companion_text]`.
+   - `_sanitize_record()` reconstructs omitted aliases on read, preserving old
+     document compatibility and existing callers.
+   - `register_request()` accepts initial fields; `attach_edit_interaction()`
+     now performs one register+`edit_ready` write before the Helper send and the
+     completion write after it (two writes instead of three).
+   - `update_request()` returns success with no database write when no field
+     except `updated_at` changed.
+2. `backend/db/client.py::_bot_settings_put_sync`
+   - Uses one atomic Supabase upsert on `key` when the client supports it;
+     falls back to the original select+insert/update path for clients without
+     `upsert`.
+3. `backend/ai/database/task_repository.py`
+   - Adds `next_run_hint_state()` for base/in-memory and Supabase repositories;
+     Supabase distinguishes an empty successful read from a failed read.
+4. `backend/ai/task_scheduler.py`
+   - Uses the known/unknown hint state so an idle or future wake skips the
+     redundant due-task query, while a failed hint still falls back to it.
+5. Tests
+   - New `tests/test_supabase_bandwidth_hotspots.py` (14 tests).
+   - Updated the existing Anti-Edit fake upsert shape and scheduler idle-wake
+     expectations to match the intended new behavior.
+
+No workaround touches Saved Messages, introduces another client/loop/scheduler,
+changes schema/SQL/migrations, or accesses production accounts.
+
+## 5. Reproducible test evidence
+
+The new tests drive the real application paths with transport doubles. They
+measured these exact payload sizes (UTF-8 bytes of the serialized document and
+of the wrapped `{"value": ...}` HTTP body shape; the test helper is reproducible
+in `tests/test_supabase_bandwidth_hotspots.py`):
+
+| Scenario | Legacy full record | Optimized stored record | Reduction |
+|---|---:|---:|---:|
+| Replace: 4,096-char prompt + 20,000-char answer (`display_prompt == prompt`, `response_text == rendered_chunks[0]`) | 48,822 B document / 48,918 B body | 24,694 B document / 24,782 B body | 49.3% body |
+| Edit companion: 4,096-char prompt + 12,000-char distinct answer + short companion body (`rendered_chunks == [companion_text]`) | 20,917 B document / 21,019 B body | 16,736 B document / 16,827 B body | 19.9% body |
+
+A later small status update (`closed`) on the Replace document sent a 24,779 B
+body, confirming the large duplicate fields are not reintroduced. Edit attach
+writes dropped from three document writes to two, with the first write before
+the Helper send and the second after it. A no-op `update_request` performs zero
+writes; reopening a callback view performs zero writes.
+
+Other test-verified counts:
+
+- `_bot_settings_put_sync`: 1 upsert per write with no pre-write select (was
+  1 select + 1 insert/update); fallback still uses select then insert/update;
+  one failed upsert is reported once without a second write attempt.
+- Idle scheduler wake with no active task: 2 repository reads (`retries` 1,
+  `hint` 1, `due` 0), down from 3 (the previous due query is skipped).
+- A failed hint read still runs the due query; a known future hint also keeps
+  its existing skip behavior.
+- Credential lookup on an RPC failure records one attempt and returns the
+  environment credential.
+- Concurrent updates to two interaction records preserve both records; a
+  failed write leaves the cache unchanged and one later retry succeeds without
+  a duplicate write.
+- A small `content_language` setting write sends a small isolated document and
+  leaves the large interaction document byte-for-byte unchanged.
+
+## 6. Verification results and limits
+
+- Focused new + scheduler tests: 23 passed.
+- Broader relevant suite (chat interaction, Anti-Edit, scheduler/task
+  efficiency/optimizations/reliability, Todo lifecycle, STT credential pool,
+  credential vault): 464 passed.
+- Full suite: 9,023 passed, 27 skipped, 11 failed. The 11 failures are in the
+  pre-existing unstaged Appearance/history-panel area (`test_appearance_video.py`
+  9, `test_history_panel.py` 1, `test_panel_update_delivery.py` 1); no
+  task-related test failed.
+- `python3 -m compileall -q backend tests` and `git diff --check` passed.
+
+These are offline source/test results only. No live Render/Supabase measurement
+was available, so no production bandwidth decrease is claimed. The supplied
+92.33 MB PATCH-window figure is evidence of the problem, not a post-fix
+measurement.
+
+## 7. Remaining uncertainty and production verification
+
+- Exact per-key/per-reason attribution of all 1,943 PATCH bodies (especially
+  the 482 small bodies) requires production request logs with keys or payload
+  samples; it cannot be derived from source alone.
+- The 5,606 `POST /rpc/api_credential_pool` calls have no proven per-request
+  source trigger in this tree; production call-stack/runtime instrumentation is
+  needed before any further change.
+- After a separate deployment, production logs should compare `bot_settings`
+  PATCH counts and body bytes, `GET /bot_settings`, `GET /ai_tasks` idle-wake
+  `list_due_tasks` attempts, and overall Supabase/request-body totals over
+  comparable windows. Only that comparison can confirm a bandwidth change.
+- Existing production settings, task scheduling, credential fallback and retry
+  behavior should be spot-checked after deployment; offline tests preserve them
+  but are not live verification.

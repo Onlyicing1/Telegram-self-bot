@@ -457,9 +457,17 @@ def _sanitize_record(raw: Any) -> dict[str, Any] | None:
                 helper_ids.append(msg_id)
             if len(helper_ids) >= MAX_HELPER_MESSAGES:
                 break
+    prompt = _bounded_text(raw.get("prompt"), PROMPT_LIMIT)
+    display_prompt = (
+        _bounded_text(raw.get("display_prompt"), PROMPT_LIMIT)
+        if "display_prompt" in raw else prompt
+    )
+    companion = _bounded_text(raw.get("companion_text"), 4096)
     rendered_chunks: list[str] = []
     total = 0
     raw_chunks = raw.get("rendered_chunks")
+    if "rendered_chunks" not in raw and "companion_text" in raw:
+        raw_chunks = [companion] if companion else []
     if isinstance(raw_chunks, list):
         for item in raw_chunks:
             if not isinstance(item, str):
@@ -470,14 +478,18 @@ def _sanitize_record(raw: Any) -> dict[str, Any] | None:
             chunk = item[:remaining]
             rendered_chunks.append(chunk)
             total += len(chunk)
+    response_text = (
+        _bounded_text(raw.get("response_text"), MAX_RESPONSE_CHARS)
+        if "response_text" in raw else "".join(rendered_chunks)
+    )
     return {
         "id": request_id,
         "owner_id": _safe_int(raw.get("owner_id")),
         "chat_id": _safe_int(raw.get("chat_id")),
         "message_id": _safe_int(raw.get("message_id")),
         "mode": mode,
-        "prompt": _bounded_text(raw.get("prompt"), PROMPT_LIMIT),
-        "display_prompt": _bounded_text(raw.get("display_prompt"), PROMPT_LIMIT),
+        "prompt": prompt,
+        "display_prompt": display_prompt,
         "show_question": bool(raw.get("show_question", False)),
         "status": _bounded_text(str(raw.get("status") or "registered"), 32) or "registered",
         "original_deleted": bool(raw.get("original_deleted", False)),
@@ -487,8 +499,8 @@ def _sanitize_record(raw: Any) -> dict[str, Any] | None:
         "final_message_id": _safe_int(raw.get("final_message_id")),
         "answer_message_id": _safe_int(raw.get("answer_message_id")),
         "rendered_chunks": rendered_chunks,
-        "response_text": _bounded_text(raw.get("response_text"), MAX_RESPONSE_CHARS),
-        "companion_text": _bounded_text(raw.get("companion_text"), 4096),
+        "response_text": response_text,
+        "companion_text": companion,
         "sources": normalize_sources(raw.get("sources")),
         "capabilities": _sanitize_capabilities(raw.get("capabilities")),
         "closed": bool(raw.get("closed", False)),
@@ -538,11 +550,50 @@ def _prune(requests: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return kept
 
 
+def _storage_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Drop only byte-identical duplicates from one persisted record.
+
+    A request carries both the raw ``response_text`` and the rendered
+    ``rendered_chunks`` / ``companion_text`` used by the Telegram surface, and
+    both ``prompt`` and ``display_prompt``. They are frequently identical. The
+    naive document reserialization turned those copies into tens of kilobytes
+    on every small lifecycle update, so the stored JSON keeps one copy and
+    ``_sanitize_record`` reconstructs the missing alias on read. Old documents
+    with both fields remain fully readable.
+    """
+    stored = dict(record)
+    prompt = stored.get("prompt")
+    if isinstance(prompt, str) and stored.get("display_prompt") == prompt:
+        stored.pop("display_prompt", None)
+    chunks = stored.get("rendered_chunks")
+    response = stored.get("response_text")
+    if (
+        isinstance(response, str)
+        and isinstance(chunks, list)
+        and chunks
+        and all(isinstance(item, str) for item in chunks)
+        and "".join(chunks) == response
+    ):
+        stored.pop("response_text", None)
+    companion = stored.get("companion_text")
+    if (
+        isinstance(companion, str)
+        and companion
+        and isinstance(chunks, list)
+        and chunks == [companion]
+    ):
+        stored.pop("rendered_chunks", None)
+    return stored
+
+
 def _render_document(requests: dict[str, dict[str, Any]]) -> str:
     return json.dumps(
         {
             "schema_version": SCHEMA_VERSION,
-            "requests": requests,
+            "requests": {
+                request_id: _storage_record(record)
+                for request_id, record in requests.items()
+            },
             "updated_at": _now(),
         },
         separators=(",", ":"),
@@ -606,6 +657,7 @@ async def register_request(
     display_prompt: str,
     show_question: bool,
     capabilities: dict[str, Any] | None = None,
+    initial: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """Persist one request record BEFORE any original-message deletion."""
     global _loaded, _readable, _cache
@@ -645,6 +697,8 @@ async def register_request(
             "created_at": now,
             "updated_at": now,
         }
+        if initial:
+            _apply_updates(record, initial)
         updated[request_id] = record
         updated = _prune(updated)
         if request_id not in updated:
@@ -738,7 +792,14 @@ async def update_request(request_id: str, **fields: Any) -> bool:
         record = updated.get(request_id)
         if not isinstance(record, dict):
             return False
+        before = deepcopy(record)
         _apply_updates(record, fields)
+        if all(
+            record.get(key) == before.get(key)
+            for key in set(record) | set(before)
+            if key != "updated_at"
+        ):
+            return True
         written = await db_client.settings_document_write(
             DOCUMENT_KEY, _render_document(updated)
         )
@@ -2048,6 +2109,8 @@ async def attach_edit_interaction(
     capabilities = interaction_capabilities(
         result, sources=source_list, mode=chat_modes.MODE_EDIT,
     )
+    info = chat_modes.resolve_cached(chat_id)
+    body = companion_text(prompt, chat_modes.mode_label(info["mode"]))
     record, error = await register_request(
         owner_id=owner_id,
         chat_id=chat_id,
@@ -2057,22 +2120,18 @@ async def attach_edit_interaction(
         display_prompt=display_prompt,
         show_question=show_question,
         capabilities=capabilities,
+        initial={
+            "status": "edit_ready",
+            "sources": source_list,
+            "companion_text": body,
+            "rendered_chunks": [body],
+            "response_text": _bounded_text(response_text, MAX_RESPONSE_CHARS),
+            "answer_message_id": _safe_int(answer_message_id) or _safe_int(message_id),
+        },
     )
     if record is None:
         logger.warning("[AI_INTERACTION] edit interaction skipped: %s", error)
         return None
-    info = chat_modes.resolve_cached(chat_id)
-    body = companion_text(prompt, chat_modes.mode_label(info["mode"]))
-    await update_request(
-        record["id"],
-        status="edit_ready",
-        sources=source_list,
-        capabilities=capabilities,
-        companion_text=body,
-        rendered_chunks=[body],
-        response_text=_bounded_text(response_text, MAX_RESPONSE_CHARS),
-        answer_message_id=_safe_int(answer_message_id) or _safe_int(message_id),
-    )
     updated = await get_request(record["id"]) or record
     rows = reply_answer_rows(updated)
     sent = await _send_helper_message(

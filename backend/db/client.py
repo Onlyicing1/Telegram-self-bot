@@ -2914,13 +2914,19 @@ def _bot_settings_put_sync(key: str, value: str) -> bool:
         _fallback["bot_settings"][key] = value
         return True
     try:
-        existing = db.table("bot_settings").select("key").eq("key", key).limit(1).execute()
-        if getattr(existing, "data", None):
-            db.table("bot_settings").update({"value": value}).eq("key", key).execute()
+        table = db.table("bot_settings")
+        payload = {"key": key, "value": value, "value_type": "str"}
+        upsert = getattr(table, "upsert", None)
+        if callable(upsert):
+            # Atomic INSERT-or-UPDATE on the primary key: one PATCH instead of
+            # a pre-write SELECT plus INSERT/UPDATE for every document write.
+            upsert(payload, on_conflict="key").execute()
         else:
-            db.table("bot_settings").insert(
-                {"key": key, "value": value, "value_type": "str"}
-            ).execute()
+            existing = table.select("key").eq("key", key).limit(1).execute()
+            if getattr(existing, "data", None):
+                db.table("bot_settings").update({"value": value}).eq("key", key).execute()
+            else:
+                db.table("bot_settings").insert(payload).execute()
         return True
     except Exception as exc:
         logger.error("[AED_DB] write %s FAILED: %s", key, exc)

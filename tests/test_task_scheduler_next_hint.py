@@ -9,7 +9,7 @@ Contract under test:
 
 - a future boundary skips the query and does not execute anything;
 - the skipped wake reuses its hint for the sleep (no second read);
-- an idle wake (no active task) reads the hint once, not twice;
+- an idle wake (no active task) reads the hint once and skips the due query;
 - a due boundary still runs the query and executes the task at its boundary;
 - a due wake that advanced a boundary refreshes the hint before the sleep;
 - retry processing is never skipped, even while the boundary is ahead;
@@ -198,13 +198,13 @@ async def test_a_future_boundary_wake_costs_two_reads():
 
 
 @pytest.mark.asyncio
-async def test_an_idle_wake_with_no_task_costs_three_reads():
+async def test_an_idle_wake_with_no_task_costs_two_reads():
     repo = _CountingRepo()
     scheduler = TaskScheduler(repo, OWNER)
 
     reads = await _wake_reads(scheduler, repo, BASE)
-    assert reads == {"retries": 1, "hint": 1, "due": 1}
-    assert repo.total == 3, "an idle wake must not read the same hint twice"
+    assert reads == {"retries": 1, "hint": 1, "due": 0}
+    assert repo.total == 2, "an idle wake must not re-read the hint or query due tasks"
     assert await scheduler._sleep_seconds() == WAKE_INTERVAL_SECONDS
 
 

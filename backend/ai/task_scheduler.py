@@ -496,15 +496,28 @@ class TaskScheduler:
         self._maintenance_tasks.add(task)
         task.add_done_callback(self._maintenance_tasks.discard)
 
-    async def _next_hint(self) -> datetime | None:
-        """Nearest advisory boundary (Taskloom or Model Maintenance)."""
-        hint: datetime | None = None
+    async def _task_hint_state(self) -> tuple[datetime | None, bool]:
+        """``(hint, known)`` for the Taskloom boundary.
+
+        ``known=False`` means the advisory read failed; the caller must still
+        query due tasks. ``known=True`` with ``hint=None`` proves no active
+        scheduled task exists.
+        """
         try:
+            getter = getattr(self.repository, "next_run_hint_state", None)
+            if callable(getter):
+                hint, known = await getter(self.owner_id)
+                return hint, bool(known)
             hint = await self.repository.next_run_hint(self.owner_id)
+            return hint, hint is not None
         except asyncio.CancelledError:
             raise
         except Exception:
-            hint = None
+            return None, False
+
+    async def _next_hint_from_task(self, task_hint: datetime | None) -> datetime | None:
+        """Combine the task hint with the maintenance hint for the sleep."""
+        hint = task_hint
         if self.maintenance is not None:
             try:
                 maintenance_hint = self.maintenance.next_due()
@@ -514,6 +527,11 @@ class TaskScheduler:
                 hint = maintenance_hint
         return hint
 
+    async def _next_hint(self) -> datetime | None:
+        """Nearest advisory boundary (Taskloom or Model Maintenance)."""
+        task_hint, _known = await self._task_hint_state()
+        return await self._next_hint_from_task(task_hint)
+
     async def run_once(self, now: datetime | None = None) -> int:
         reference = now or datetime.now(timezone.utc)
         # A hint belongs to the wake that read it; never let an earlier one
@@ -522,15 +540,19 @@ class TaskScheduler:
         self._wake_hint_known = False
         await self._start_maintenance(reference)
         processed = await self._run_due_retries(reference)
-        hint = await self._next_hint()
+        task_hint, task_known = await self._task_hint_state()
+        hint = await self._next_hint_from_task(task_hint)
         try:
-            boundary_ahead = hint is not None and hint > reference
+            boundary_ahead = task_known and (
+                task_hint is None or task_hint > reference
+            )
         except TypeError:
             boundary_ahead = False
         if boundary_ahead:
-            # No task boundary has arrived, so the due-task query cannot match
-            # a row. The hint was read at this wake, so the following sleep is
-            # unchanged — it just no longer costs a second read.
+            # No task boundary has arrived (or no active scheduled task
+            # exists), so the due-task query cannot match a row. The hint was
+            # read at this wake, so the following sleep is unchanged — it just
+            # no longer costs a second read.
             self._wake_hint = hint
             self._wake_hint_known = True
             return processed

@@ -687,6 +687,14 @@ class TaskRepository:
     async def claim_occurrence(self, owner_id, task_id, occurrence_key, *, occurrence=None): raise NotImplementedError
     async def transition_occurrence(self, owner_id, task_id, occurrence_key, status, *, current=None, **updates): raise NotImplementedError
     async def next_run_hint(self, owner_id): raise NotImplementedError
+    async def next_run_hint_state(self, owner_id):
+        """``(hint, known)`` for repositories without a state-aware read.
+
+        A non-None boundary preserves the old skip behavior; ``None`` stays
+        unknown so the scheduler still queries due tasks.
+        """
+        hint = await self.next_run_hint(owner_id)
+        return hint, hint is not None
     async def discard_unstarted_occurrences(self, owner_id, task_id, reference): raise NotImplementedError
     # Todo steps: the ordered children of ONE todo. ``create_steps`` appends the
     # whole list or nothing, and every mutation is owner-scoped and CAS-guarded
@@ -733,6 +741,8 @@ class InMemoryTaskRepository(TaskRepository):
         """
         upcoming=[r.next_run_at for r in self._tasks.values() if r.owner_id==owner_id and r.status=="active" and r.next_run_at is not None]
         return min(upcoming) if upcoming else None
+    async def next_run_hint_state(self, owner_id):
+        return await self.next_run_hint(owner_id), True
     async def discard_unstarted_occurrences(self, owner_id, task_id, reference):
         """Remove the task's FUTURE, never-started occurrences.
 
@@ -1438,19 +1448,28 @@ class SupabaseTaskRepository(TaskRepository):
             return await self._fallback.list_due_tasks(owner_id,now,limit)
         self._mark_supabase_ok()
         return _map_rows(getattr(result,"data",None),_task_from_row,"list_due_tasks")
+    async def next_run_hint_state(self, owner_id):
+        """Earliest boundary plus whether the read was trustworthy.
+
+        An empty result is a REAL answer (no active scheduled task exists);
+        a failed read is reported as unknown so the scheduler still runs the
+        due-task query instead of hiding work behind a transient error.
+        """
+        try:
+            result=await self._run(lambda:self._client.table("ai_tasks").select("next_run_at").eq("owner_id",owner_id).eq("status","active").order("next_run_at").limit(1).execute(),label="scheduler_wake")
+        except asyncio.CancelledError:raise
+        except Exception:return None,False
+        rows=getattr(result,"data",None) or []
+        if not rows:return None,True
+        return _parse_dt(rows[0].get("next_run_at")),True
     async def next_run_hint(self, owner_id):
         """Earliest active boundary (advisory). Never degrades the store.
 
         A boundary already due is returned too — the hint must never hide a
         due task.
         """
-        try:
-            result=await self._run(lambda:self._client.table("ai_tasks").select("next_run_at").eq("owner_id",owner_id).eq("status","active").order("next_run_at").limit(1).execute(),label="scheduler_wake")
-        except asyncio.CancelledError:raise
-        except Exception:return None
-        rows=getattr(result,"data",None) or []
-        if not rows:return None
-        return _parse_dt(rows[0].get("next_run_at"))
+        hint,_known=await self.next_run_hint_state(owner_id)
+        return hint
     async def discard_unstarted_occurrences(self, owner_id, task_id, reference):
         """Delete the task's future, never-started occurrences (edit path)."""
         try:

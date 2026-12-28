@@ -74,8 +74,9 @@ TRANSPORT ATTRIBUTION IMPLEMENTED 2026-12-01; B3–B5 remain planned.** The
 bounded attribution instrumentation and both existing protection layers were
 delivered earlier in this same bandwidth workstream. **Egress Guard v1
 (recorded 2026-11-29) is the active, urgent deployment-protection stage** below.
-The one completed optimization item in this area is the low-priority database
-request-count work recorded in B6.
+The completed optimization items in this area are the low-priority database
+request-count work recorded in B6 and the 2026-12-28 Supabase
+outbound-bandwidth hotspot pass recorded below.
 
 Standing rules for every stage below:
 
@@ -340,6 +341,36 @@ environment change. Source-derived bound for the observed 145-minute window: at
 most 16 Supabase requests (up to four in flight at detection plus 12 probes)
 instead of 59,275 attempts; no bandwidth measurement was made. Detail:
 `INVESTIGATION.md` Part 5 and `IMPLEMENTATION_REPORT.md`.
+
+### Supabase outbound-bandwidth hotspot pass (2026-12-28)
+
+**Status:** **IMPLEMENTED · TESTED OFFLINE · NOT LIVE VERIFIED.**
+
+Starting from the supplied production evidence (`bot_settings` PATCH 1,943
+requests / 92,330,415 body bytes; other high-frequency endpoints listed in
+`INVESTIGATION.md`), source tracing proved that the large PATCH bodies come
+from repeated full-document writes of `ai_chat_interaction_requests:v1`, whose
+records duplicated identical prompt/display and response/rendered fields.
+The fixes omit only byte-identical duplicate fields on serialization while
+reconstructing them on read, combine Edit attach's register+`edit_ready` write
+so attach uses two full writes instead of three, skip no-op interaction
+updates, replace the pre-write `bot_settings` select with one atomic upsert
+(with the legacy fallback retained), and let the scheduler skip its due-task
+query only when a known-empty/future task hint proves no boundary is due (a
+failed hint still queries due tasks).
+
+Transport-double evidence: a 4,096-char prompt + 20,000-char Replace record
+falls from 48,822 B document / 48,918 B wrapped body to 24,694 B / 24,782 B
+(49.3% smaller); an Edit companion case falls 19.9%. Idle scheduler wakes fall
+from three repository reads to two (one fewer `GET /ai_tasks`). Credential-pool
+RPC frequency, task occurrence traffic, `panel_settings` reads and Profile
+Engine minute reads were left unchanged because they are required or lack
+proven redundant source paths. No bandwidth decrease or production effect is
+claimed; live deployment and measurement comparison remain separate. Focused
+new/scheduler tests: 23 passed; broader relevant suite: 464 passed; full suite:
+9,023 passed, 27 skipped, 11 unrelated Appearance/history-panel failures
+in appearance/history-panel tests outside this task. Detail: `INVESTIGATION.md` and
+`IMPLEMENTATION_REPORT.md`.
 
 ## Current delivery: G4-A / F1 — Single-source evidence foundation
 
