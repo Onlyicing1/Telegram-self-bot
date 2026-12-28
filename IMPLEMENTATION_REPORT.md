@@ -1,168 +1,124 @@
-# Implementation Report — Appearance Video HTTP Delivery Bandwidth Fix
+# Implementation Report — Appearance Video Inline Result Rejection
 
 Date: 2026-12-28
 
 Repository: `Onlyicing1/Telegram-self-bot` (LifeOS)
 
-Baseline: `origin/main` `971df53ace8717f1d94c3b9f60575851b955e20a`
-(forward work only; no history rewrite, merge, reset or force push).
+Baseline: `origin/main` `b515bf1d9d4d0b4b5b813ad72b029b3854fe980c`
+(forward work only; no reset, clean, force push or history rewrite).
 
-Status: Implemented and verified with local tests. Not yet verified on live
-Telegram, Render production traffic or deployment.
+Status: Implemented and verified with local tests. NOT verified against live
+Telegram or a deployment.
 
-## 1. Diagnosis
+## 1. Proven root cause
 
-Production evidence supplied for the live deployment:
+1. `backend/services/appearance_service.py::_as_video_result` declared the
+   real byte length of the selected MP4 and its JPEG thumbnail in
+   `InputWebDocument.size`. Telegram's `messages.setInlineBotResults` validates
+   the declared web-document size and rejected the answer with
+   `400 WEBDOCUMENT_SIZE_TOO_BIG` (`WebdocumentSizeTooBigError`) before fetching
+   any URL. Telegram's official Bot API/TDLib implementation always sends
+   `size=0` for inline web documents, and this repository's existing photo
+   result already did the same.
+2. `backend/helper/inline_engine.py` did not classify `WebdocumentSizeTooBigError`
+   as a media-result rejection, and the generic text-token check did not match
+   its message. The exception was re-raised, the router answered `event.answer([])`,
+   and `PanelLifecycleManager.create_panel` returned `success=False, msg_id=0`.
 
-- Selected Appearance MP4 size: 2,484,935 bytes.
-- First five-minute window after deployment: `other_http_out_bytes=3487163`,
-  `telegram_self_out_bytes=101904`, `telegram_helper_out_bytes=7864`,
-  `telegram_self_in_bytes=2346928`, `telegram_media_payload_out_bytes=0`,
-  `telegram_download_payload_in_bytes=0`, method
-  `telethon_transport+http_body`, coverage partial (excludes TCP/TLS/DNS
-  retransmissions).
-- `telegram_self_in_bytes` is inbound and does not explain outbound bytes.
-- Render request logs queried for `/appearance/video/*` returned no entries.
-- The daily bandwidth metric includes pre-deployment traffic.
-
-The exact production route was not directly identified by the supplied
-telemetry. The existing egress classifier maps all Appearance media paths to
-the generic `spa` label, so the five-minute report could not show route,
-method, status, partial/full response or 304 cache outcomes.
-
-Confirmed code findings at the live baseline:
-
-- The video URL is stable and versioned:
-  `{base}/appearance/video/{<uuid-token>}/file.mp4`; the token changes only
-  when a new video is uploaded/selected. There are no timestamps, random
-  query parameters or cache-busting values.
-- Repeated Menu/category opens reuse the existing Helper inline message and do
-  not upload or re-read Storage.
-- The video route already handled `HEAD` correctly (empty body) and `Range`
-  correctly (`206` only requested bytes, `416` for invalid ranges).
-- The video route lacked `ETag` and `Last-Modified` and ignored
-  `If-None-Match` / `If-Modified-Since`. A revalidation request therefore
-  always returned the complete MP4 (`200`) or a requested range (`206`), never
-  `304` without a body.
-- A new inline video result (after close/reopen, selection change, or first
-  open after restart) reuses the same stable URL, so Telegram could only avoid
-  a full transfer through HTTP caching/conditional requests; the server
-  supplied no validators for that.
-- `backend/runtime/supervisor.py` still called the removed
-  `appearance_service.load_video_refs()`, producing the reported
-  `Appearance video reference restore failed: AttributeError` warning. It was
-  obsolete direct-Telegram-reference code and not a bandwidth cause.
+This matches the supplied production traceback (`await event.answer(built)`),
+the two failed `Menu` attempts, the zero-result lifecycle report, and the live
+`READY` heartbeat.
 
 ## 2. Implementation
 
-### HTTP caching and validators (`backend/web/app.py`)
+### Video web document metadata (`backend/services/appearance_service.py`)
 
-- Added strong immutable validators per version and kind:
-  `ETag: "appearance-video-<version>"` and
-  `ETag: "appearance-thumb-<version>"`.
-- Added `Last-Modified` from the stored object's `created_at`, stable across
-  restarts for the same immutable object.
-- Added conditional request handling before Range evaluation:
-  - `If-None-Match`: exact, weak (`W/`), comma-separated list and `*`.
-  - `If-Modified-Since`: used only when `If-None-Match` is absent; invalid
-    dates are ignored.
-  - Matching requests return `304` with validators and cache headers, zero
-    body bytes, no egress reservation and no admission slot.
-- `HEAD` returns headers/validators with an empty body and no egress
-  reservation.
-- `GET` Range still returns `206` with exact bytes, `Content-Range`,
-  `Content-Length`, `ETag`, `Last-Modified` and immutable cache headers.
-- Invalid or unsupported Range still returns `416` with
-  `Content-Range: bytes */<size>` and now also includes the validators.
-- Thumbnail route supports the same validators and conditional `304`.
-- Existing outbound policy/admission and bounded RAM cache remain unchanged.
+- `_as_video_result` now sends `size=0` for both the `content` MP4
+  `InputWebDocument` and the `thumb` JPEG `InputWebDocument`. This matches the
+  existing `_as_photo_result` and TDLib's official inline-result construction,
+  and stops declaring an unverified full byte count at
+  `messages.setInlineBotResults` time.
+- MIME types remain `video/mp4` and `image/jpeg`. The video attributes still
+  come from the sniffed MP4 (`DocumentAttributeVideo(duration, w, h,
+  supports_streaming=True)`). The caption and inline keyboard still ride on the
+  same `InputBotInlineMessageMediaAuto` result.
+- Video size bounds (`MAX_VIDEO_BYTES = 20 MB`), original-byte preservation,
+  private Storage boundaries, versioned URLs, RAM cache behavior and HTTP
+  routes/validators are unchanged.
+- The real byte length is still enforced by the HTTP route and by the existing
+  20 MB upload/prepare checks; it is simply no longer declared to Telegram.
 
-### Stable metadata (`backend/services/appearance_service.py`)
+### Media rejection fallback (`backend/helper/inline_engine.py`)
 
-- The bounded video cache entry now keeps the Storage object's `created_at`
-  so `Last-Modified` is stable without re-listing Storage on every request.
-- No URL construction, preparation, selection, panel lifecycle or upload
-  logic changed.
+- Added `WebdocumentSizeTooBigError`, `WebdocumentInvalidError`,
+  `WebdocumentMimeInvalidError`, `WebdocumentUrlEmptyError` and
+  `WebdocumentUrlInvalidError` to `_MEDIA_RESULT_ERRORS`.
+- A rejected video result now takes the existing bounded fallback path: the
+  Helper answers with the preserved text panel carrying a clear
+  `Video preview failed: ...` notice (bounded to 240 characters) and the
+  original inline keyboard, records `ok=False`, and the panel lifecycle
+  succeeds instead of returning zero results.
 
-### Bounded route diagnostics (`backend/services/appearance_service.py`)
+### Constraints preserved
 
-- Added fixed-vocabulary aggregate counters flushed at most once per 300 s
-  window on request activity (no new timer, task or scheduler):
-  route (`video`/`thumb`/`other`), method, status, response bytes, response
-  kind (`full`/`partial`/`none`), cache outcome (`200`/`206`/`304`/`error`)
-  and request count.
-- Keys are bounded (at most 64 combinations). No URL, version token, query
-  parameter, credential or per-request log line is emitted.
+- No Saved Messages usage, messages, forwarding, relaying or reference
+  extraction.
+- No `messages.uploadMedia`, `InputDocument`, File ID or direct Telegram
+  upload path restored.
+- Video is not sent as a separate message; one inline result carries media and
+  keyboard.
+- No second Telegram client, update loop, scheduler, executor or listener.
+- Self remains coordinator of the selection; Helper remains owner/sender of its
+  inline panel.
+- No Supabase access/schema/SQL change, no `DATABASE_ARCHITECTURE.md` change,
+  no Render configuration change, no deployment.
 
-### Obsolete startup call (`backend/runtime/supervisor.py`)
+## 3. Tests
 
-- Removed the `appearance_service.load_video_refs()` block and its warning
-  path. The valid `restore_video_selection_at_startup()` call remains.
+Added/updated in `tests/test_appearance_video.py`:
 
-### Unchanged constraints
+- Video result metadata now asserts `content.size == 0`, `thumb.size == 0` and
+  that the declared size is not the MP4 length.
+- New TL-shape test serializes a real
+  `functions.messages.SetInlineBotResultsRequest` with the built result and
+  checks URL, MIME types, video attributes, single result with keyboard and no
+  direct Telegram upload.
+- New large-MP4 test (5.4 MB, under 20 MB) verifies `size=0`, stable URL,
+  single upload/Storage read, no new upload/read on repeated Menu opens.
+- New `WebdocumentSizeTooBigError` test verifies classification, bounded text
+  fallback with keyboard, no URLs in text, `ok=False` recorded, Helper/self
+  never upload/send media, and full panel lifecycle success with inline
+  identity.
+- Selection-change test also asserts `size=0` on the new version result.
+- Existing image preview suites remain unchanged and pass.
 
-- No Saved Messages send/forward/relay/repair path.
-- No direct Telegram `uploadMedia` / `InputDocument` / File ID path restored.
-- No second Telegram client, update loop, scheduler, executor or supervisor.
-- No Telegram update-type disabling.
-- No Supabase schema change, SQL execution,
-  `DATABASE_ARCHITECTURE.md` modification or Render configuration change.
-- No unrelated AI, Save or media-analysis behavior changed.
+Commands run locally with installed Telethon 1.43.0 from `/tmp/pydeps`:
 
-## 3. HTTP behavior before and after
+- `PYTHONPATH=/tmp/pydeps:. python3 -m pytest -q tests/test_appearance_video.py`
+  → 30 passed.
+- `PYTHONPATH=/tmp/pydeps:. python3 -m pytest -q tests/test_appearance_video.py tests/test_appearance_ui.py tests/test_appearance_image_cache.py tests/test_appearance_gallery.py tests/test_appearance_delivery.py`
+  → 172 passed.
+- Broader panel/media tests, full suite, `compileall` and `git diff --check`
+  results are recorded in the delivery summary below/final report.
 
-| Request | Before | After |
-|---|---|---|
-| `GET` unchanged video | `200`, full 2.48 MB body, no validators | `200`, full body with `ETag`, `Last-Modified`, immutable `Cache-Control` |
-| `GET` with matching `If-None-Match` | `200`, full body | `304`, no body, no egress reservation |
-| `GET` with matching `If-Modified-Since` | `200`, full body | `304`, no body |
-| `HEAD` | headers, no body | headers + validators, no body |
-| `GET` Range | `206`, requested bytes | `206`, requested bytes + validators |
-| Invalid Range | `416` | `416` + validators |
-| Matching conditional + Range | Range ignored, `200`/`206` body | `304`, no body (conditional evaluated first) |
+## 4. Unverified limitations
 
-## 4. Tests and actual results
+- No live Supabase Storage or Telegram access was available. The selected MP4
+  at the exact failure timestamps, Telegram's acceptance of the corrected
+  result, and the server-side numeric threshold for the declared size check are
+  unverified.
+- No deployment was performed. Production acceptance can only be confirmed
+  after a deployed `Menu` open with the real Telegram account and Helper Bot.
 
-Added focused regression tests in `tests/test_appearance_video.py`:
+## 5. Preserved documented AI latency example
 
-- repeated panel opens with the same selected video reuse the same stable
-  video/thumbnail URLs, with no extra upload or Storage download; close/reopen
-  also reuses the same URLs;
-- changing the selected video produces a different versioned URL and the old
-  route returns `404` (existing test retained);
-- `HEAD` returns headers without a video body and without egress reservation;
-- valid Range returns `206` with only requested bytes; invalid/unsupported
-  Range returns `416`;
-- matching `If-None-Match` (exact, weak, list, `*`) and `If-Modified-Since`
-  return `304` without body or egress reservation; non-matching conditional
-  returns full body; `If-None-Match` takes precedence;
-- validators and immutable cache headers are present on `200`, `206` and
-  `304`;
-- existing panel composition and inline keyboard tests remain green;
-- existing source-wide test confirms no Saved Messages or direct Telegram
-  upload/reference path is present;
-- new test confirms the obsolete `load_video_refs` startup call is absent;
-- bounded diagnostics test confirms route/method/status/bytes/kind/cache
-  counters and absence of URL/token data.
+This example predates this task (commit `5c22f99`) and is kept because
+`tests/test_ai_latency_instrumentation.py` parses this exact line:
 
-Actual results:
+```
+AI_LATENCY_TRACE id=9f3a1c7d2e40 outcome=success total_ms=1619.8 stage_count=11 dropped=0 skipped=0 provider=gemini model=gemini-2.5-flash provider_calls=2 provider_retries=0 tool_calls=0 db_calls=6 db_ms=48.2 stages=telegram_update:1.8:ok,semaphore_wait:0.3:ok,config_load:12.4:ok,telegram_context:41.6:ok(messages=10),ai_history_restore:26.7:ok(depth=1,count=50),context_build:1.2:ok(depth=1),prompt_build:8.9:ok(depth=1),provider_request:1498.3:ok(depth=1,attempt=1,call=primary),conversation_update:0.6:ok(depth=1),ai_engine:1536.9:ok,telegram_delivery:26.8:ok(chunks=1)
+```
 
-- Focused Appearance/egress suites: **203 passed**.
-- Broader Appearance, panel, media, egress and bandwidth suites: **396 passed**.
-- Full suite `python3 -m pytest -q`: **9015 passed, 27 skipped** (196 s).
-- `python3 -m compileall -q backend tests`: exit 0.
-- `git diff --check`: exit 0.
-
-## 5. Limitations and remaining verification
-
-- No live Telegram verification: it is NOT proven that Telegram sends
-  conditional headers or reuses its HTTP cache across inline movie deliveries.
-  The server now supports conditional revalidation correctly; actual
-  Telegram-side caching/revalidation behavior remains unverified.
-- No live Render deployment or request-log inspection from this workspace, so
-  the exact field cause of the 3,487,163 outbound bytes and post-fix bandwidth
-  are not measured. After deployment, inspect `[APPEARANCE_HTTP]` aggregate
-  lines and Render request metrics for `/appearance/video/*`.
-- The diagnostics counters are process-local and reset on restart, matching
-  the existing attribution model.
-- No bandwidth reduction is claimed from local tests alone.
+Top-level stages: 1.8 + 0.3 + 12.4 + 41.6 + 1536.9 + 26.8 = 1619.8 =
+`total_ms`. Nested stages are inside `ai_engine`:
+26.7 + 1.2 + 8.9 + 1498.3 + 0.6 = 1535.7 <= 1536.9.

@@ -124,6 +124,11 @@ _MEDIA_RESULT_ERRORS = frozenset({
     "MediaInvalidError",
     "WebpageMediaEmptyError",
     "MediaCaptionTooLongError",
+    "WebdocumentSizeTooBigError",
+    "WebdocumentInvalidError",
+    "WebdocumentMimeInvalidError",
+    "WebdocumentUrlEmptyError",
+    "WebdocumentUrlInvalidError",
 })
 
 

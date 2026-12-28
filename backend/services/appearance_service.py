@@ -636,6 +636,13 @@ def _as_video_result(result, caption: str, delivery):
     carrying ``DocumentAttributeVideo`` and a SEPARATE JPEG ``thumb`` document;
     ``InputBotInlineMessageMediaAuto`` carries the caption and keyboard so all of
     them belong to the same via-bot message.
+
+    Both web documents declare ``size=0`` (unknown), like Telegram's own Bot API
+    server (TDLib) and the existing photo result. Telegram validates the
+    declared size at ``messages.setInlineBotResults`` time and refuses an
+    oversized declaration with ``WEBDOCUMENT_SIZE_TOO_BIG`` before fetching the
+    URL; the real byte length is enforced by the HTTP route and Telegram's URL
+    fetch limit instead.
     """
     from telethon.tl import types
 
@@ -647,7 +654,7 @@ def _as_video_result(result, caption: str, delivery):
         title=str(getattr(result, "title", "") or "LifeOS")[:255],
         content=types.InputWebDocument(
             url=delivery.video_url,
-            size=int(delivery.size or 0),
+            size=0,
             mime_type="video/mp4",
             attributes=[
                 types.DocumentAttributeVideo(
@@ -660,7 +667,7 @@ def _as_video_result(result, caption: str, delivery):
         ),
         thumb=types.InputWebDocument(
             url=delivery.thumb_url,
-            size=int(delivery.thumb_size or 0),
+            size=0,
             mime_type="image/jpeg",
             attributes=[],
         ),
