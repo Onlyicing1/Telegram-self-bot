@@ -186,3 +186,95 @@ AI_LATENCY_TRACE id=9f3a1c7d2e40 outcome=success total_ms=1619.8 stage_count=11 
   verifies that remote `main` contains this commit and preserves both
   `0ae2f74` and the fetched `84c2b97` ancestry. The exact merge commit SHA is
   reported in the task response and in `git log origin/main`.
+
+## 9. Model Maintenance recovery fix (2026-12-29)
+
+**Commit:** `8845054f07371247e9b4228121b71c2824104252` (`fix: honor model
+quarantine and bound maintenance recovery`) on `main`; parent
+`b2da0822a52a36d2a35dcfb557ecdcccd4a44988`. This is a follow-up to the Model
+availability maintenance workstream delivered 2026-12-25.
+
+### 9.1 Root cause
+
+After a model test received HTTP 429 with `Retry-After: 5`, Maintenance stored
+a 5-second `model_waits` entry and set `recovery_due_at` about 5 seconds ahead.
+The 60-second scheduler wake then ran Recovery (`_do_combined`: provider update,
+model refresh, model testing, pool update) every minute. `_active_skip_pairs`
+checked only Maintenance state, not ProviderManager's live 600-second model
+quarantine. Maintenance also did not persist the longer ProviderManager
+deadline. The model tester calls `ProviderFactory` directly, so quarantined
+models were retested and each recovery test run could write a large test
+snapshot and Maintenance state document.
+
+### 9.2 Implementation
+
+- `backend/ai/providers/manager/health.py`: added read-only `model_snapshot()`
+  and expired-wait helpers `take_expired_provider_waits()` and
+  `take_expired_model_waits()`.
+- `backend/ai/providers/manager/manager.py`: added `model_health_state()`,
+  `active_model_waits()` and `take_expired_waits()`. Provider-wide
+  `RATE_LIMITED` failures now use the existing `record_failure` streak so
+  repeated provider-level 429 responses escalate to quarantine.
+- `backend/ai/model_maintenance.py`: `_active_skip_pairs()` now combines
+  Maintenance waits with live ProviderManager model cooldown/quarantine state.
+  `_apply_test_results()` keeps the later of the failure wait and the
+  remaining ProviderManager quarantine/cooldown deadline.
+  `_waiting_cooldown_entries()` reports active ProviderManager waits.
+  `_recompute_recovery_due_locked()` merges Maintenance and ProviderManager
+  deadlines, uses the maximum deadline per provider/model pair and ignores
+  expired deadlines. `_due_recovery_providers()` detects newly expired
+  ProviderManager waits.
+- Recovery now calls `_do_combined(..., recovery=True)`, which passes
+  `skip_if_no_eligible=True` to `_do_model_testing()`. When no eligible model
+  remains, Recovery returns a `skipped_no_eligible` result with
+  `snapshot_saved=False`, does not call `model_tester.test_all_models()` and
+  does not write a test snapshot. Healthy eligible models are still tested.
+- The daily scheduled full model test, single-flight claims, targeted Recovery
+  provider refresh, Recovery failure handling and scheduler wake loop remain
+  intact. A Recovery failure does not disable future scheduled tests. Existing
+  Maintenance state and legacy `model_waits` entries remain readable. No
+  schema change or migration was made.
+- `tests/test_model_maintenance.py`: added 9 regression tests for Retry-After
+  and ISO quarantine timestamps, provider-level quarantine escalation,
+  quarantine skip/expiry, repeated 429 escalation without minute retests,
+  Recovery with no eligible models, Recovery with one eligible healthy model,
+  daily scheduled testing, Recovery failure preserving scheduled tests, and
+  legacy state compatibility.
+
+### 9.3 Tests and actual results
+
+- Focused: `pytest tests/test_model_maintenance.py -q` → **29 passed**.
+- Related suites (model tester/result/snapshot, automatic fallback/contract,
+  task routing shared fallback, provider mesh, reset cooldown, task
+  scheduler/next hint, candidate pool and large-context processing):
+  **259 passed**.
+- Full suite: `.venv/bin/python -m pytest -q` → **9,041 passed, 27 skipped,
+  5 warnings in 178.26 s**, exit 0.
+- `.venv/bin/python -m compileall -q backend tests` → exit 0.
+- `git diff --check` → exit 0.
+
+These tests use mocked clocks, providers and testers. They are offline
+evidence, not live production measurements.
+
+### 9.4 Deployment, bandwidth verification and preserved work
+
+- **Deployment status: NOT deployed to Render.** No deployment or live
+  Telegram/provider/Render verification was performed.
+- **Bandwidth reduction is not yet verified.** Stopping the once-per-minute
+  Recovery/test loop is expected to reduce recurring Supabase writes and
+  outbound bandwidth, but no post-deployment Render or Supabase metric has
+  confirmed a reduction. A before/after comparison is still required.
+- The fix does not remove all writes: legitimate scheduled tests, provider and
+  model refreshes, and retests after a quarantine expires still persist state
+  or snapshots when they run.
+- Remaining limitation: `model_tester` still uses direct `ProviderFactory`
+  construction. A model quarantined between candidate selection and its test
+  request could still receive one diagnostic request. A persistent 429 can be
+  retried after quarantine expiry and then enter quarantine again.
+- Preserved WIP branch: local and remote branch
+  `wip/panel-resilience-e4a03e0` at
+  `a8f1e0bc732d1aafa0b1a3a366b3f9da0675647c` contains the prior 12-file
+  panel/Appearance work. It is based on
+  `e4a03e09dd0d90a058788e525ecd08ce40dbb039`, has no file overlap with the
+  Recovery fix, and was pushed as a new remote branch on 2026-12-29 without
+  overwriting an existing branch.

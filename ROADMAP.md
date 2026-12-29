@@ -1734,8 +1734,10 @@ it does not depend on or redefine any other UI delivery.
 
 ## Model availability maintenance — DELIVERED 2026-12-25
 
-Status: **IMPLEMENTED AND TESTED** (details and validation in
-`IMPLEMENTATION_REPORT.md` section 7). This workstream is separate from the
+Status: **IMPLEMENTED AND TESTED** (initial delivery 2026-12-25; Recovery and
+quarantine follow-up delivered 2026-12-29 at
+`8845054f07371247e9b4228121b71c2824104252`, documented in
+`IMPLEMENTATION_REPORT.md` section 9). This workstream is separate from the
 deferred large-context distribution/chunk scheduling/synthesis work, which was
 not modified.
 
@@ -1766,6 +1768,29 @@ Delivered:
 
 Remaining: live Telegram/provider/Render verification; large-context
 chunking/synthesis changes remain deferred and untouched.
+
+### Recovery/quarantine follow-up — 2026-12-29
+
+Status: **IMPLEMENTED · TESTED OFFLINE · NOT DEPLOYED.** Commit
+`8845054f07371247e9b4228121b71c2824104252` on `main`.
+
+- Recovery now honors live ProviderManager model cooldown/quarantine state, in
+  addition to Maintenance waits, when it chooses models to skip and when it
+  calculates the next recovery deadline.
+- Retry-After and longer provider quarantine deadlines persist. Repeated 429
+  failures escalate through the existing failure-streak quarantine.
+- Recovery keeps targeted provider/model refresh, but skips the full model test
+  and snapshot write when no eligible model exists. Healthy eligible models are
+  still tested. The daily scheduled full test and Recovery failure handling
+  remain unchanged. No schema or migration change.
+- Focused Model Maintenance tests: 29 passed. Related suites: 259 passed. Full
+  suite: 9,041 passed, 27 skipped, 5 warnings. Compilation and
+  `git diff --check` passed.
+- **Render deployment: NOT deployed.** Live Telegram/provider/Render
+  verification was not performed.
+- **Bandwidth reduction: NOT yet verified.** The expected reduction in
+  recurring Supabase writes and outbound bandwidth requires post-deployment
+  Render/Supabase metrics. Detail: `IMPLEMENTATION_REPORT.md` section 9.
 
 ## Open items carried over (untouched by this delivery)
 
