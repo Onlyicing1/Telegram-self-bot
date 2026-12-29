@@ -152,10 +152,31 @@ async def _heartbeat_loop() -> None:
         last_command_age = f"{now - last_command:.0f}s" if last_command > 0 else "never"
         last_callback_age = f"{now - last_callback:.0f}s" if last_callback > 0 else "never"
 
+        sup = _supervisor_ref
+        helper_enabled = bool(getattr(sup, "helper_enabled", False))
+        if helper_enabled and sup is not None:
+            try:
+                helper_connected = bool(sup._helper_healthy())
+            except Exception:
+                helper_connected = False
+        else:
+            helper_connected = bool(_state_ref.get("helper_connected", False))
+        if helper_enabled and not helper_connected and _state_ref.get("helper_connected"):
+            update_state(helper_connected=False)
+            try:
+                from backend.health import set_helper_connected
+
+                set_helper_connected(False)
+            except Exception:
+                pass
+            logger.error(
+                "HELPER_DISCONNECTED — Helper Bot client/loop is not healthy"
+            )
+
         trace(
             "RUNTIME_HEARTBEAT",
             self_connected=_state_ref.get("self_connected", False),
-            helper_connected=_state_ref.get("helper_connected", False),
+            helper_connected=helper_connected,
             pending_tasks=pending,
             permanent_tasks=permanent_count,
             bounded_tasks=(pending - permanent_count) if pending >= 0 and permanent_count >= 0 else -1,
@@ -212,8 +233,6 @@ async def _heartbeat_loop() -> None:
         # valid state and must NOT trigger recovery on its own.
         current_state = _state_ref.get("runtime_state", "unknown")
         self_connected = _state_ref.get("self_connected", False)
-        helper_connected = _state_ref.get("helper_connected", False)
-        helper_enabled = bool(getattr(_supervisor_ref, "helper_enabled", False))
         if current_state == "READY" and (
             not self_connected or (helper_enabled and not helper_connected)
         ):

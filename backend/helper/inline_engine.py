@@ -33,6 +33,14 @@ _owner_id: int = 0
 #: can tell an empty answer apart from a failed query WITHOUT matching prose.
 INLINE_ZERO_RESULTS_REASON = "the helper returned zero results for this query"
 
+#: Bounded RPC waits for the two self-client halves of an inline panel send.
+#: A dead Helper Bot must not leave Menu waiting until the outer command timeout.
+INLINE_QUERY_TIMEOUT_S = 8.0
+INLINE_CLICK_TIMEOUT_S = 8.0
+#: The Helper Bot's own answer RPC is bounded too, so its update task cannot be
+#: stuck forever on a broken connection.
+INLINE_ANSWER_TIMEOUT_S = 8.0
+
 
 def set_self_client(client) -> None:
     global _self_client
@@ -289,7 +297,18 @@ async def query_results(self_client, chat_id: int, query: str) -> tuple[Any, str
             logger.error("[PANEL] trigger: cannot start inline — %s", reason)
         return None, reason
     try:
-        results = await self_client.inline_query(_helper_username, query, entity=chat_id)
+        results = await asyncio.wait_for(
+            self_client.inline_query(_helper_username, query, entity=chat_id),
+            timeout=INLINE_QUERY_TIMEOUT_S,
+        )
+    except asyncio.TimeoutError:
+        logger.error(
+            "trigger: inline query timed out after %.1fs for query '%s'",
+            INLINE_QUERY_TIMEOUT_S, query,
+        )
+        return None, f"the inline query timed out after {INLINE_QUERY_TIMEOUT_S:.1f}s"
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
         logger.error("trigger: exception for query '%s': %s", query, exc)
         return None, f"the inline query raised {type(exc).__name__}: {exc}"
@@ -307,7 +326,16 @@ async def click_result(self_client, chat_id: int, result) -> tuple[Any, str]:
     ``(None, honest_reason)``.
     """
     try:
-        msg = await result.click(chat_id)
+        msg = await asyncio.wait_for(
+            result.click(chat_id), timeout=INLINE_CLICK_TIMEOUT_S
+        )
+    except asyncio.TimeoutError:
+        logger.error(
+            "trigger: inline send timed out after %.1fs", INLINE_CLICK_TIMEOUT_S
+        )
+        return None, f"the inline send timed out after {INLINE_CLICK_TIMEOUT_S:.1f}s"
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
         logger.error("trigger: exception for click: %s", exc)
         return None, f"the inline send raised {type(exc).__name__}: {exc}"
@@ -501,11 +529,26 @@ def register_inline_handler(helper_client, owner_id: int) -> None:
         except Exception:
             logger.exception("[INLINE_SEND] capture failed")
 
+    async def _answer(event, results) -> None:
+        await asyncio.wait_for(
+            event.answer(results), timeout=INLINE_ANSWER_TIMEOUT_S
+        )
+
+    def _allow_retry_answer(event) -> None:
+        # Telethon marks an inline query answered before the RPC. When Telegram
+        # refuses a media result the query stored nothing, so the preserved
+        # text answer must actually be sent instead of becoming a local no-op.
+        try:
+            if getattr(event, "_answered", False):
+                event._answered = False
+        except Exception:
+            pass
+
     @helper_client.on(events.InlineQuery())
     async def _inline_router(event):
         if not is_owner(event, owner_id):
             try:
-                await event.answer([])
+                await _answer(event, [])
             except Exception:
                 pass
             return
@@ -513,7 +556,7 @@ def register_inline_handler(helper_client, owner_id: int) -> None:
         raw_query = event.text.strip()
         if not raw_query:
             try:
-                await event.answer([])
+                await _answer(event, [])
             except Exception:
                 pass
             return
@@ -525,7 +568,7 @@ def register_inline_handler(helper_client, owner_id: int) -> None:
         builder = get_inline_builder(panel_id)
         if builder is None:
             try:
-                await event.answer([])
+                await _answer(event, [])
             except Exception:
                 pass
             return
@@ -547,7 +590,7 @@ def register_inline_handler(helper_client, owner_id: int) -> None:
                 from backend.services import appearance_service
 
                 composed = await appearance_service.apply_to_inline_results(
-                    panel_id, extra, built
+                    panel_id, extra, built, allow_video_prepare=False
                 )
                 media_attempted = appearance_service.contains_media_result(composed)
                 built = composed
@@ -557,7 +600,7 @@ def register_inline_handler(helper_client, owner_id: int) -> None:
                 built = text_results
             built = _sanitize_results(built)
             try:
-                await event.answer(built)
+                await _answer(event, built)
             except Exception as exc:
                 if not media_attempted or not is_media_result_rejection(exc):
                     raise
@@ -580,7 +623,8 @@ def register_inline_handler(helper_client, owner_id: int) -> None:
                 except Exception:  # noqa: BLE001 — fallback must still answer
                     pass
                 fallback = text_fallback_results(text_results)
-                await event.answer(fallback)
+                _allow_retry_answer(event)
+                await _answer(event, fallback)
                 record_inline_answer(
                     panel_id,
                     fallback,
@@ -601,7 +645,7 @@ def register_inline_handler(helper_client, owner_id: int) -> None:
                 error=f"the answer raised {type(exc).__name__}: {exc}",
             )
             try:
-                await event.answer([])
+                await _answer(event, [])
             except Exception:
                 pass
 

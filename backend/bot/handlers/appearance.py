@@ -283,6 +283,10 @@ def _preview_view(
             f"{sym.STATE_WARNING} PUBLIC_BASE_URL is not set, so Telegram cannot "
             "load an image preview."
         )
+    if state.get("kind") == "video":
+        failure_notice = appearance_service.video_delivery_failure_notice()
+        if failure_notice and failure_notice not in notice:
+            warnings.append(failure_notice)
     if warnings:
         lines.extend(["", *warnings])
 
@@ -352,6 +356,31 @@ async def _preview_after(notice: str = "") -> tuple[str, str, list]:
     return _preview_view(await appearance_service.gallery(), notice=notice)
 
 
+def _schedule_video_preparation() -> bool:
+    """Start Telegram video delivery without blocking the panel response."""
+    from backend.runtime.task_guard import guarded_create_task
+
+    try:
+        guarded_create_task(
+            appearance_service.prepare_video_delivery(),
+            name="lifeos-appearance-video-prepare",
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001 — scheduling failure is reported
+        logger.warning(
+            "[APPEARANCE] could not schedule video preparation: %s",
+            type(exc).__name__,
+        )
+        return False
+
+
+def _video_preparing_notice() -> str:
+    return (
+        f"{sym.STATE_WARNING} Telegram video delivery is being prepared in the "
+        "background; panels stay text-only until it is ready."
+    )
+
+
 async def _preview_panel(event, extra: str) -> tuple[str, str, list] | None:
     return await _preview_after()
 
@@ -370,10 +399,12 @@ async def _toggle_preview(event, extra: str, chat_id: int) -> tuple[str, str, li
             "when it is still stored."
         )
         if appearance_service.selected_media_kind() == "video":
-            if not await appearance_service.prepare_video_delivery():
-                notice += (
-                    f" {sym.STATE_WARNING} Telegram video delivery is not ready; "
-                    "panels stay text-only until it can be prepared."
+            if _schedule_video_preparation():
+                notice += " " + _video_preparing_notice()
+            else:
+                notice += " " + (
+                    appearance_service.video_delivery_failure_notice()
+                    or ""
                 )
         return await _preview_after(notice=notice)
     return await _preview_after(
@@ -385,11 +416,11 @@ async def _toggle_preview(event, extra: str, chat_id: int) -> tuple[str, str, li
 async def _select_image(event, extra: str, chat_id: int) -> tuple[str, str, list] | None:
     _ok, notice = await appearance_service.select_image((extra or "").strip())
     if _ok and appearance_service.selected_media_kind() == "video":
-        if not await appearance_service.prepare_video_delivery():
-            notice += (
-                f" {sym.STATE_WARNING} Telegram video delivery is not ready; "
-                "panels stay text-only until it can be prepared."
-            )
+        notice += " " + (
+            _video_preparing_notice()
+            if _schedule_video_preparation()
+            else (appearance_service.video_delivery_failure_notice() or "")
+        )
     return await _preview_after(notice=notice)
 
 
@@ -619,11 +650,11 @@ async def _video_input(
             data, _declared_mime(event)
         )
         if _ok and appearance_service.selected_media_kind() == "video":
-            if not await appearance_service.prepare_video_delivery():
-                notice += (
-                    f" {sym.STATE_WARNING} Telegram video delivery is not ready; "
-                    "panels stay text-only until it can be prepared."
-                )
+            notice += " " + (
+                _video_preparing_notice()
+                if _schedule_video_preparation()
+                else (appearance_service.video_delivery_failure_notice() or "")
+            )
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 — a bad upload is reported, never fatal

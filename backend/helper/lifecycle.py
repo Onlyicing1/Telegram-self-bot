@@ -25,6 +25,10 @@ from enum import Enum, auto
 from backend.helper import symbols as sym
 from typing import Any
 
+#: A panel create waits at most this long for the Helper Bot inline round trip.
+#: The inline_engine RPCs are individually bounded; this is the whole-create cap.
+_PANEL_CREATE_TIMEOUT_S = 15.0
+
 from backend.helper.input_state import clear_pending, clear_all as clear_all_pending
 from backend.helper.session_manager import (
     SessionManager,
@@ -65,6 +69,7 @@ class PanelLifecycleManager:
 
     __slots__ = (
         "_lock",
+        "_create_locks",
         "_sessions",
         "_timers",
         "_renders",
@@ -75,12 +80,19 @@ class PanelLifecycleManager:
 
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
+        self._create_locks: dict[int, asyncio.Lock] = {}
         self._sessions = SessionManager()
         self._timers = PanelTimerManager(self)
         self._renders: dict[tuple[int, int], tuple[str, tuple]] = {}
         self._states: dict[tuple[int, int], PanelState] = {}
         self._self_client: Any = None
         self._owner_id: int = 0
+
+    def _create_lock_for(self, chat_id: int) -> asyncio.Lock:
+        lock = self._create_locks.get(chat_id)
+        if lock is None:
+            lock = self._create_locks[chat_id] = asyncio.Lock()
+        return lock
 
     def configure(self, self_client: Any, owner_id: int) -> None:
         self._self_client = self_client
@@ -127,63 +139,80 @@ class PanelLifecycleManager:
 
         Returns (success, msg_chat_id, msg_id).
         """
-        async with self._lock:
-            await self._destroy_all_for_chat_locked(chat_id)
+        from backend.helper import inline_engine
+        from backend.services import settings_service
 
-            self._set_state(chat_id, 0, PanelState.CREATING)
+        query = f"{panel_id}:{extra}" if extra else panel_id
+        # Serialize creates for the SAME chat, but never hold the global
+        # lifecycle lock across the Helper Bot inline round trip: a slow or
+        # dead helper must not block unrelated panels' create/close operations.
+        async with self._create_lock_for(chat_id):
+            async with self._lock:
+                await self._destroy_all_for_chat_locked(chat_id)
+                self._set_state(chat_id, 0, PanelState.CREATING)
 
-            from backend.helper import inline_engine
-            from backend.services import settings_service
-
-            query = f"{panel_id}:{extra}" if extra else panel_id
             try:
-                success, msg_chat_id, msg_id, inline_msg_id = await inline_engine.trigger(
-                    self._self_client, chat_id, query
+                success, msg_chat_id, msg_id, inline_msg_id = await asyncio.wait_for(
+                    inline_engine.trigger(self._self_client, chat_id, query),
+                    timeout=_PANEL_CREATE_TIMEOUT_S,
                 )
+            except asyncio.CancelledError:
+                self._set_state(chat_id, 0, PanelState.IDLE)
+                raise
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "[LIFECYCLE] create_panel: trigger timed out after %.1fs "
+                    "for panel='%s' chat=%s",
+                    _PANEL_CREATE_TIMEOUT_S, panel_id, chat_id,
+                )
+                self._set_state(chat_id, 0, PanelState.IDLE)
+                return False, chat_id, 0
             except Exception:
                 logger.exception("[LIFECYCLE] create_panel: trigger failed")
                 self._set_state(chat_id, 0, PanelState.IDLE)
                 return False, chat_id, 0
 
-            if not success or not msg_id:
-                logger.warning(
-                    "[LIFECYCLE] create_panel: trigger returned success=%s msg_id=%s",
-                    success, msg_id,
-                )
+            async with self._lock:
+                if not success or not msg_id:
+                    logger.warning(
+                        "[LIFECYCLE] create_panel: trigger returned success=%s msg_id=%s",
+                        success, msg_id,
+                    )
+                    self._set_state(chat_id, 0, PanelState.IDLE)
+                    return False, chat_id, 0
+
                 self._set_state(chat_id, 0, PanelState.IDLE)
-                return False, chat_id, 0
-
-            self._sessions.create(
-                msg_chat_id, msg_id,
-                panel_type=panel_id,
-                extra=extra,
-                inline_message_id=inline_msg_id or inline_msg_id,
-            )
-
-            # The inline builder knows what it actually produced (a photo or
-            # video result, or a text one); record it against the message that
-            # now exists so later paints know whether media is already on screen.
-            try:
-                from backend.services import appearance_service
-
-                built = appearance_service.claim_built(panel_id)
-                if built is not None:
-                    appearance_service.note_delivered(msg_chat_id, msg_id, built)
-            except Exception:  # noqa: BLE001 — bookkeeping never breaks a panel
-                logger.debug("[LIFECYCLE] appearance delivery state not recorded")
-
-            if settings_service.is_auto_close_enabled():
-                self._timers.start(
-                    self._self_client, msg_chat_id, msg_id,
-                    owner_id=self._owner_id,
+                self._sessions.create(
+                    msg_chat_id, msg_id,
+                    panel_type=panel_id,
+                    extra=extra,
+                    inline_message_id=inline_msg_id or "",
                 )
 
-            self._set_state(msg_chat_id, msg_id, PanelState.ACTIVE)
-            logger.info(
-                "[LIFECYCLE] CREATE panel='%s' chat=%s msg=%s",
-                panel_id, msg_chat_id, msg_id,
-            )
-            return True, msg_chat_id, msg_id
+                # The inline builder knows what it actually produced (a photo or
+                # video result, or a text one); record it against the message that
+                # now exists so later paints know whether media is already on screen.
+                try:
+                    from backend.services import appearance_service
+
+                    built = appearance_service.claim_built(panel_id)
+                    if built is not None:
+                        appearance_service.note_delivered(msg_chat_id, msg_id, built)
+                except Exception:  # noqa: BLE001 — bookkeeping never breaks a panel
+                    logger.debug("[LIFECYCLE] appearance delivery state not recorded")
+
+                if settings_service.is_auto_close_enabled():
+                    self._timers.start(
+                        self._self_client, msg_chat_id, msg_id,
+                        owner_id=self._owner_id,
+                    )
+
+                self._set_state(msg_chat_id, msg_id, PanelState.ACTIVE)
+                logger.info(
+                    "[LIFECYCLE] CREATE panel='%s' chat=%s msg=%s",
+                    panel_id, msg_chat_id, msg_id,
+                )
+                return True, msg_chat_id, msg_id
 
     async def try_reuse_panel(
         self,
@@ -207,53 +236,60 @@ class PanelLifecycleManager:
             sessions = self._sessions.find_all_by_chat(chat_id)
             if len(sessions) != 1:
                 return False
+            old_chat = sessions[0].chat_id
+            old_msg = sessions[0].msg_id
 
-            session = sessions[0]
-            old_chat = session.chat_id
-            old_msg = session.msg_id
+        from backend.helper.panels import _finalize_panel, _extract_render_result, get_panel
+        from backend.helper.panel_render import render_edit
 
-            from backend.helper.panels import _finalize_panel, _extract_render_result, get_panel
-            from backend.helper.panel_render import render_edit
+        handler = get_panel(panel_id)
+        if handler is None:
+            return False
 
-            handler = get_panel(panel_id)
-            if handler is None:
+        try:
+            result = await handler(None, extra)
+            title, body, buttons = _extract_render_result(result)
+            if not title and not body and not buttons:
                 return False
 
+            title, body, buttons = _finalize_panel(
+                title, body, buttons, panel_id, old_chat, old_msg
+            )
+            text, built_buttons = render_edit(title, body, buttons)
+            if self._self_client is None:
+                return False
             try:
-                result = await handler(None, extra)
-                title, body, buttons = _extract_render_result(result)
-                if not title and not body and not buttons:
-                    return False
-
-                title, body, buttons = _finalize_panel(
-                    title, body, buttons, panel_id, old_chat, old_msg
-                )
-                text, built_buttons = render_edit(title, body, buttons)
-                self._timers.set_content(old_chat, old_msg, title, body, buttons)
-
-                try:
-                    await self._self_client.edit_message(
+                await asyncio.wait_for(
+                    self._self_client.edit_message(
                         old_chat, old_msg,
                         message=text,
                         buttons=built_buttons if built_buttons else [],
-                    )
-                except Exception as exc:
-                    if "not modified" in str(exc).lower():
-                        pass
-                    else:
-                        logger.warning("[LIFECYCLE] reuse edit failed: %s", exc)
-                        return False
-
-                self._sessions.push_nav(old_chat, old_msg, panel_id, extra)
-                self._set_state(old_chat, old_msg, PanelState.ACTIVE)
-                logger.info(
-                    "[LIFECYCLE] REUSE panel='%s' chat=%s msg=%s",
-                    panel_id, old_chat, old_msg,
+                    ),
+                    timeout=_PANEL_CREATE_TIMEOUT_S,
                 )
-                return True
-            except Exception:
-                logger.warning("[LIFECYCLE] reuse failed — will create new")
+            except Exception as exc:
+                if "not modified" in str(exc).lower():
+                    pass
+                else:
+                    logger.warning("[LIFECYCLE] reuse edit failed: %s", exc)
+                    return False
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("[LIFECYCLE] reuse failed — will create new")
+            return False
+
+        async with self._lock:
+            if self._sessions.get(old_chat, old_msg) is None:
                 return False
+            self._timers.set_content(old_chat, old_msg, title, body, buttons)
+            self._sessions.push_nav(old_chat, old_msg, panel_id, extra)
+            self._set_state(old_chat, old_msg, PanelState.ACTIVE)
+        logger.info(
+            "[LIFECYCLE] REUSE panel='%s' chat=%s msg=%s",
+            panel_id, old_chat, old_msg,
+        )
+        return True
 
     async def replace_panel(
         self,

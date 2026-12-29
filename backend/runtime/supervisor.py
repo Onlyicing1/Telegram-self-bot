@@ -587,6 +587,19 @@ class RuntimeSupervisor:
             set_helper_connected(False)
             update_heartbeat_state(helper_connected=False)
 
+    def _helper_healthy(self) -> bool:
+        """Whether the enabled Helper Bot has a live client and update loop."""
+        if not self.helper_enabled:
+            return True
+        helper = self.helper_client
+        task = self._helper_task
+        if helper is None or task is None or task.done():
+            return False
+        try:
+            return bool(helper.is_connected())
+        except Exception:
+            return False
+
     def _start_helper_loop(self, helper) -> None:
         if self._helper_task is not None and not self._helper_task.done():
             trace("HELPER_LOOP_ALREADY_RUNNING")
@@ -812,13 +825,10 @@ class RuntimeSupervisor:
                 # A lightweight reconnect only heals the self client — if the
                 # helper bot is enabled but dead, restart it in place so the
                 # READY_BUT_DISCONNECTED invariant can resolve.
-                if self.helper_enabled and (
-                    self.helper_client is None
-                    or not self.helper_client.is_connected()
-                ):
+                if self.helper_enabled and not self._helper_healthy():
                     logger.warning(
                         "SELF_RECONNECTED — helper %s, restarting helper bot",
-                        "missing" if self.helper_client is None else "disconnected",
+                        "missing" if self.helper_client is None else "unhealthy",
                     )
                     await self._stop_helper_loop()
                     await self._stop_helper()

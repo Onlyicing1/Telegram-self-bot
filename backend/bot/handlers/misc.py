@@ -1000,6 +1000,23 @@ def register(client, owner_id: int):
     # (INVESTIGATION.md §24.10.1). Only the literal word opens the panel; the
     # decorative Glass UI font is render-time only and can never influence
     # the match.
+    async def _menu_fallback(event, reason: str) -> None:
+        notice = (
+            f"{sym.STATE_WARNING} Helper panel could not be opened ({reason}); "
+            "showing the text panel."
+        )
+        text, _ = render_edit(
+            "LifeOS", f"Choose a category:\n\n{notice}", _build_menu_buttons()
+        )
+        try:
+            await rpc_await(
+                event.edit(text), timeout=_RPC_T, label="menu.fallback_edit"
+            )
+        except Exception as exc:
+            logger.error(
+                "menu fallback edit failed: %s", type(exc).__name__
+            )
+
     @client.on(events.NewMessage(outgoing=True))
     async def menu_cmd(event):
         if not is_owner(event, owner_id):
@@ -1008,18 +1025,41 @@ def register(client, owner_id: int):
             return
 
         helper = get_client()
-        if helper is None:
-            text, _ = render_edit("LifeOS", "Choose a category:", _build_menu_buttons())
-            await rpc_await(event.edit(text), timeout=_RPC_T, label="menu.no_helper_edit")
+        helper_connected = helper is not None
+        if helper_connected:
+            try:
+                helper_connected = bool(helper.is_connected())
+            except Exception:
+                helper_connected = False
+        if not helper_connected:
+            logger.warning("menu: Helper Bot is unavailable — using text panel")
+            await _menu_fallback(event, "Helper Bot unavailable")
             return
 
+        inline_ok = False
+        try:
+            inline_ok = bool(
+                await rpc_await(
+                    send_inline_panel(client, event.chat_id, "menu"),
+                    timeout=_RPC_T,
+                    label="menu.send_inline",
+                )
+            )
+        except Exception as exc:
+            logger.warning(
+                "menu inline send failed: %s", type(exc).__name__
+            )
+
+        if not inline_ok:
+            logger.warning("menu: Helper inline panel failed — using text panel")
+            await _menu_fallback(event, "Helper inline query failed")
+            return
+
+        # The trigger is deleted only AFTER the panel exists, so a failed inline
+        # query can always fall back to editing the message the owner typed.
         try:
             await rpc_await(event.delete(), timeout=_RPC_T, label="menu.delete")
-            await rpc_await(send_inline_panel(client, event.chat_id, "menu"), timeout=_RPC_T, label="menu.send_inline")
         except Exception as exc:
-            logger.warning("menu inline send failed: %s", exc)
-            try:
-                text, _ = render_edit("LifeOS", "Choose a category:", _build_menu_buttons())
-                await rpc_await(event.edit(text), timeout=_RPC_T, label="menu.fallback_edit")
-            except Exception:
-                pass
+            logger.warning(
+                "menu trigger cleanup failed: %s", type(exc).__name__
+            )

@@ -311,7 +311,7 @@ def get_input(panel_id: str, input_id: str) -> InputConfig | None:
 
 async def _safe_answer(event) -> None:
     try:
-        await event.answer()
+        await asyncio.wait_for(event.answer(), timeout=callback_gate.ACK_TIMEOUT_S)
     except Exception:
         pass
 
@@ -374,6 +374,25 @@ async def _render_and_edit(
         panel_id, title, body, chat_id, msg_id, home_view=home_view
     ):
         return
+    if home_view:
+        # A genuine transition to the newly selected media was required but
+        # could not be made. The previous media message is still on screen, so
+        # never paint it as though the new selection succeeded: say so.
+        try:
+            from backend.services import appearance_service
+
+            if appearance_service.is_eligible(panel_id):
+                caption_fits = appearance_service.fits_as_caption(title, body)
+                if appearance_service.needs_new_message(
+                    chat_id, msg_id, caption_fits=caption_fits
+                ):
+                    notice = appearance_service.delivery_transition_notice()
+                    body = f"{body}\n\n{notice}" if body else notice
+        except Exception as exc:  # noqa: BLE001 — notice failure keeps the panel
+            logger.warning(
+                "[APPEARANCE] delivery failure notice skipped for panel '%s': %s",
+                panel_id, type(exc).__name__,
+            )
     title, body, buttons = _finalize_panel(title, body, buttons, panel_id, chat_id, msg_id)
     from backend.helper.panel_render import render_edit
     text, built_buttons = render_edit(title, body, buttons)

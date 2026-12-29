@@ -77,6 +77,11 @@ DEFAULT_TURN_WAIT_S = 20.0
 PER_PENDING_WAIT_S = 2.0
 MAX_TURN_WAIT_S = 120.0
 
+#: How long the answer RPC may take before the click proceeds anyway. Telegram
+#: expires an unanswered callback query quickly; a dead/stalled Helper Bot RPC
+#: must not also freeze the handler that can still apply the click.
+ACK_TIMEOUT_S = 3.0
+
 #: Duplicate-delivery memory. Telegram query ids are unique per query, so 128
 #: entries are far more than a burst of clicks needs while staying bounded.
 _RECENT_QUERY_LIMIT = 128
@@ -372,7 +377,14 @@ async def ack(event, admission: CallbackAdmission) -> None:
     error = ""
     started = time.monotonic()
     try:
-        await event.answer()
+        await asyncio.wait_for(event.answer(), timeout=ACK_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        error = f"TimeoutError: ack RPC exceeded {ACK_TIMEOUT_S:.1f}s"
+        logger.warning(
+            "[CALLBACK] ack timed out data='%s' query_id=%s after %.1fs — "
+            "continuing the click",
+            _short(admission.data), admission.query_id, ACK_TIMEOUT_S,
+        )
     except Exception as exc:  # noqa: BLE001 — an unanswered click still runs
         error = f"{type(exc).__name__}: {exc}"
         logger.info(

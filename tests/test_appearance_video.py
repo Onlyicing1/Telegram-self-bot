@@ -7,12 +7,14 @@ lifecycle. They never contact Telegram, Supabase or any provider.
 from __future__ import annotations
 
 import asyncio
+import logging
 import struct
+import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from telethon.tl import types
+from telethon.tl import functions, types
 
 from backend.bot.handlers import appearance
 from backend.helper import client as helper_client_mod
@@ -240,11 +242,28 @@ def store(monkeypatch):
 
 
 class _FakeHelper:
-    def __init__(self, *, fail_upload: bool = False):
+    def __init__(
+        self,
+        *,
+        fail_upload: bool = False,
+        resolved_peer=None,
+        peer_error: Exception | None = None,
+        request_error: Exception | None = None,
+        fetch_error: Exception | None = None,
+    ):
         self.fail_upload = fail_upload
         self.uploaded: list[tuple[str | None, bytes]] = []
+        self.upload_attempts = 0
         self.requests: list = []
-        self.fetched: list[tuple[int, list[int]]] = []
+        self.fetched: list[tuple[object, list[int]]] = []
+        self.peer_lookups: list[object] = []
+        self.resolved_peer = (
+            resolved_peer if resolved_peer is not None else types.InputPeerSelf()
+        )
+        self.peer_error = peer_error
+        self.request_error = request_error
+        self.fetch_error = fetch_error
+        self.dynamic_documents = False
         self.bot_document = SimpleNamespace(
             id=9001, access_hash=111, file_reference=b"bot-server-ref"
         )
@@ -252,8 +271,16 @@ class _FakeHelper:
             id=9002, access_hash=333, file_reference=b"bot-relay-ref"
         )
 
+    async def get_input_entity(self, entity):
+        await asyncio.sleep(0)
+        self.peer_lookups.append(entity)
+        if self.peer_error is not None:
+            raise self.peer_error
+        return self.resolved_peer
+
     async def upload_file(self, file, file_name=None, **kwargs):
         await asyncio.sleep(0)
+        self.upload_attempts += 1
         if self.fail_upload:
             raise RuntimeError("upload refused")
         self.uploaded.append((file_name, file.read()))
@@ -262,11 +289,22 @@ class _FakeHelper:
     async def __call__(self, request):
         await asyncio.sleep(0)
         self.requests.append(request)
+        if self.request_error is not None:
+            raise self.request_error
+        if self.dynamic_documents:
+            number = len(self.requests)
+            return SimpleNamespace(document=SimpleNamespace(
+                id=9000 + number,
+                access_hash=111,
+                file_reference=f"bot-server-ref-{number}".encode(),
+            ))
         return SimpleNamespace(document=self.bot_document)
 
     async def get_messages(self, entity, ids):
         await asyncio.sleep(0)
         self.fetched.append((entity, list(ids)))
+        if self.fetch_error is not None:
+            raise self.fetch_error
         return [SimpleNamespace(
             id=ids[0],
             media=SimpleNamespace(document=self.relay_document),
@@ -512,7 +550,7 @@ async def test_telegram_file_id_method_uses_bot_scoped_document_and_reuses_it(
     assert sent_bytes == data
     assert kwargs["mime_type"] == "video/mp4"
     assert self_client.forwards == [("TestHelperBot", 555)]
-    assert helper.fetched == [(OWNER, [777])]
+    assert helper.fetched == [(None, [777])]
     assert ("TestHelperBot", [777]) in self_client.deletes
     assert ("TestHelperBot", [555]) not in self_client.deletes
 
@@ -767,6 +805,340 @@ async def test_video_select_action_edits_same_panel_without_replacing_message(
     assert client.deleted == []
     assert manager.sessions.get(CHAT, MSG) is not None
     assert manager.sessions.get(CHAT, NEW_MSG) is None
+
+
+# ── second selection, resolved peer, diagnostics and stale-preview rules ───
+
+@pytest.mark.asyncio
+async def test_two_distinct_media_objects_have_distinct_tokens_and_keep_selection(store):
+    ok, notice = await appearance_service.install_image(png_bytes(3, 3))
+    assert ok is True, notice
+    image_key = settings_service.appearance_preview_image_key()
+    ok, notice = await appearance_service.install_video(mp4_bytes())
+    assert ok is True, notice
+    video_key = settings_service.appearance_preview_image_key()
+    assert image_key != video_key
+
+    state = await appearance_service.gallery()
+    assert state["count"] == 2
+    by_kind = {item["kind"]: item for item in state["items"]}
+    assert set(by_kind) == {"image", "video"}
+    assert by_kind["image"]["key"] == image_key
+    assert by_kind["video"]["key"] == video_key
+    assert by_kind["image"]["token"] != by_kind["video"]["token"]
+
+    ok, notice = await appearance_service.select_image(by_kind["image"]["token"])
+    assert ok is True, notice
+    assert settings_service.appearance_preview_image_key() == image_key
+    ok, notice = await appearance_service.select_image(by_kind["video"]["token"])
+    assert ok is True, notice
+    assert settings_service.appearance_preview_image_key() == video_key
+    refreshed = await appearance_service.gallery()
+    active = [item for item in refreshed["items"] if item["active"]]
+    assert [item["key"] for item in active] == [video_key]
+
+
+@pytest.mark.asyncio
+async def test_server_cache_resolves_valid_peer_and_delivers_selected_video(
+    store, clients,
+):
+    helper, _self = clients
+    await _install_video(store)
+    version = appearance_service.preview_version()
+
+    built = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [])]
+    )
+
+    assert helper.peer_lookups == ["me"]
+    request = helper.requests[0]
+    assert isinstance(request, functions.messages.UploadMediaRequest)
+    assert isinstance(request.peer, types.InputPeerSelf)
+    assert not isinstance(request.peer, types.InputPeerEmpty)
+    assert built[0].type == "video"
+    assert built[0].id == f"video:{version}:0"
+
+
+@pytest.mark.asyncio
+async def test_invalid_peer_and_delivery_errors_fall_back_promptly(
+    store, clients, monkeypatch, caplog,
+):
+    helper, self_client = clients
+    helper.resolved_peer = types.InputPeerEmpty()
+    helper.fetch_error = ValueError("owner entity missing")
+    monkeypatch.setattr(appearance_service, "_VIDEO_UPLOAD_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(appearance_service, "_VIDEO_RPC_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(appearance_service, "_VIDEO_DELIVERY_BUDGET_S", 0.2)
+    await _install_video(store)
+
+    start = time.monotonic()
+    with caplog.at_level(
+        logging.WARNING, logger="backend.services.appearance_service"
+    ):
+        built = await appearance_service.apply_to_inline_results(
+            "menu", "", [render("LifeOS", "Choose a category:", [])]
+        )
+    elapsed = time.monotonic() - start
+
+    assert elapsed < 0.5
+    message = built[0].send_message
+    assert isinstance(message, types.InputBotInlineMessageText)
+    assert "Video preview delivery failed" in message.message
+    assert helper.uploaded == []  # invalid peer failed before any byte upload
+    assert self_client.sends  # file-id fallback sent, then its fetch failed
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "method=server_cache" in logs
+    assert "stage=resolve_peer" in logs
+    assert "InvalidResolvedPeer" in logs
+    assert "method=telegram_file_id" in logs
+    assert "stage=relay_fetch" in logs
+    assert "error=ValueError" in logs
+    assert appearance_service.video_delivery_blocked() is True
+    assert appearance_service.desired_state() == ("text", "")
+
+
+@pytest.mark.asyncio
+async def test_file_id_failure_exposes_exact_stage_without_leaking_message(
+    store, clients, monkeypatch, caplog,
+):
+    helper, _self = clients
+    monkeypatch.setenv(
+        "APPEARANCE_VIDEO_DELIVERY",
+        appearance_service.VIDEO_DELIVERY_TELEGRAM_FILE_ID,
+    )
+    helper.fetch_error = ValueError(
+        "SECRET token=https://private.example/session?key=abc"
+    )
+    helper.request_error = RuntimeError("server cache refused SECRET")
+    await _install_video(store)
+
+    with caplog.at_level(
+        logging.WARNING, logger="backend.services.appearance_service"
+    ):
+        built = await appearance_service.apply_to_inline_results(
+            "menu", "", [render("LifeOS", "Choose a category:", [])]
+        )
+
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "method=telegram_file_id" in logs
+    assert "stage=relay_fetch" in logs
+    assert "error=ValueError" in logs
+    assert "traceback=" in logs and "get_messages" in logs
+    assert "method=server_cache" in logs
+    assert "stage=upload_media" in logs
+    assert "SECRET" not in logs
+    assert "private.example" not in logs
+    assert isinstance(built[0].send_message, types.InputBotInlineMessageText)
+    assert "SECRET" not in built[0].send_message.message
+    assert helper.fetched == [(None, [777])]
+
+
+@pytest.mark.asyncio
+async def test_second_selected_video_delivers_its_own_media_and_result_id(
+    store, clients,
+):
+    helper, _self = clients
+    helper.dynamic_documents = True
+    first_data = mp4_bytes(pad=16)
+    second_data = mp4_bytes(width=1920, height=1080, pad=64)
+    first = await _install_video(store, first_data)
+    first_built = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [])]
+    )
+    first_document_id = first_built[0].document.id
+
+    second = await _install_video(store, second_data)
+    assert second != first
+    second_built = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [])]
+    )
+
+    assert helper.uploaded[-1][1] == second_data  # second object's exact bytes
+    assert helper.uploaded[-1][0].endswith(f"{second}.mp4")
+    assert second_built[0].type == "video"
+    assert second_built[0].document.id != first_document_id
+    assert second_built[0].id != first_built[0].id
+    assert second in second_built[0].id and first not in second_built[0].id
+
+
+@pytest.mark.asyncio
+async def test_different_selected_images_have_distinct_photo_result_ids_and_urls(
+    store, monkeypatch,
+):
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://lifeos.example")
+    ok, _ = await appearance_service.install_image(png_bytes(2, 2))
+    assert ok is True
+    assert settings_service.set_appearance_preview_enabled(True) is True
+    appearance_service.reset_delivery_state()
+    first = appearance_service.preview_version()
+    first_built = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [])]
+    )
+
+    ok, _ = await appearance_service.install_image(png_bytes(4, 3))
+    assert ok is True
+    appearance_service.reset_delivery_state()
+    second = appearance_service.preview_version()
+    second_built = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [])]
+    )
+
+    assert first != second
+    assert first_built[0].type == "photo" and second_built[0].type == "photo"
+    assert first_built[0].id != second_built[0].id
+    assert first in first_built[0].id and second in second_built[0].id
+    assert first in first_built[0].content.url
+    assert second in second_built[0].content.url
+    assert first not in second_built[0].content.url
+
+
+@pytest.mark.asyncio
+async def test_failed_video_cannot_leave_old_image_presented_as_new_selection(
+    store, monkeypatch,
+):
+    helper = _FakeHelper(fail_upload=True)
+    self_client = _FakeSelf(fail_send=True)
+    monkeypatch.setattr(helper_client_mod, "is_available", lambda: True)
+    monkeypatch.setattr(helper_client_mod, "get_client", lambda: helper)
+    monkeypatch.setattr(inline_engine, "get_self_client", lambda: self_client)
+    monkeypatch.setattr(inline_engine, "get_helper_username", lambda: "TestHelperBot")
+    monkeypatch.setattr(inline_engine, "get_owner_id", lambda: OWNER)
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://lifeos.example")
+
+    ok, notice = await appearance_service.install_image(png_bytes(3, 3))
+    assert ok is True, notice
+    assert settings_service.set_appearance_preview_enabled(True) is True
+    old_image = appearance_service.preview_version()
+    assert await appearance_service.delivery_ready() is True
+    appearance_service.note_delivered(CHAT, MSG, ("media", old_image))
+
+    ok, notice = await appearance_service.install_video(mp4_bytes())
+    assert ok is True, notice
+    assert await appearance_service.prepare_video_delivery() is False
+    assert appearance_service.needs_new_message(CHAT, MSG) is True
+
+    # The replacement build is text (never a video result claiming success),
+    # and it visibly states that delivery failed.
+    built = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [])]
+    )
+    message = built[0].send_message
+    assert isinstance(message, types.InputBotInlineMessageText)
+    assert "Choose a category:" in message.message
+    assert "Video preview delivery failed" in message.message
+    assert "https://" not in message.message
+    assert appearance_service.claim_built("menu") == ("text", "")
+
+    # If the replacement itself fails, the OLD image text must carry an explicit
+    # failure notice instead of looking like the new selection succeeded.
+    class _FailedLifecycle:
+        sessions = type(
+            "S",
+            (),
+            {
+                "current_nav": lambda _self, c, m: ("menu", ""),
+                "is_root_view": lambda _self, c, m: True,
+            },
+        )()
+
+        async def replace_panel(self, *args):
+            return False
+
+        def get_render(self, chat_id, msg_id):
+            return None
+
+        def set_render(self, chat_id, msg_id, text, new_repr):
+            return None
+
+    monkeypatch.setattr(panels, "get_lifecycle", lambda: _FailedLifecycle())
+    edits: list = []
+
+    class _Event:
+        async def edit(self, text, **kwargs):
+            edits.append((text, kwargs))
+
+    await panels._render_and_edit(
+        _Event(), ("LifeOS", "Choose a category:", []), "menu",
+        CHAT, MSG, home_view=True,
+    )
+    assert edits
+    text = edits[-1][0]
+    assert "Choose a category:" in text
+    assert "Video preview could not be delivered" in text
+    assert "not the newly selected video" in text
+    assert appearance_service.delivered_state(CHAT, MSG) == (
+        "media", old_image
+    )
+
+
+@pytest.mark.asyncio
+async def test_failed_video_repaint_is_prompt_and_prepare_retries(
+    store, clients,
+):
+    helper, self_client = clients
+    helper.fail_upload = True
+    self_client.fail_send = True
+    await _install_video(store)
+
+    first = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [])]
+    )
+    assert isinstance(first[0].send_message, types.InputBotInlineMessageText)
+    attempts = helper.upload_attempts
+    assert attempts == 1
+
+    second = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [])]
+    )
+    assert isinstance(second[0].send_message, types.InputBotInlineMessageText)
+    assert helper.upload_attempts == attempts  # cooldown: no repaint retry storm
+
+    helper.fail_upload = False
+    self_client.fail_send = False
+    assert await appearance_service.prepare_video_delivery() is True
+    assert appearance_service.video_delivery_blocked() is False
+    third = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [])]
+    )
+    assert third[0].type == "video"
+
+
+@pytest.mark.asyncio
+async def test_hanging_video_delivery_times_out_promptly_and_falls_back(
+    store, clients, monkeypatch,
+):
+    helper, self_client = clients
+
+    async def _hang(*args, **kwargs):
+        await asyncio.sleep(5)
+
+    helper.upload_file = _hang
+    self_client.send_file = _hang
+    monkeypatch.setattr(appearance_service, "_VIDEO_UPLOAD_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(appearance_service, "_VIDEO_RPC_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(appearance_service, "_VIDEO_DELIVERY_BUDGET_S", 0.15)
+    await _install_video(store)
+
+    start = time.monotonic()
+    built = await appearance_service.apply_to_inline_results(
+        "menu", "", [render("LifeOS", "Choose a category:", [])]
+    )
+    elapsed = time.monotonic() - start
+
+    assert elapsed < 0.5
+    message = built[0].send_message
+    assert isinstance(message, types.InputBotInlineMessageText)
+    assert "Video preview delivery failed" in message.message
+    failure = appearance_service.video_delivery_failure()
+    assert failure is not None
+    assert "Timeout" in failure["error_type"]
+
+
+def test_video_delivery_timeouts_are_bounded_below_one_minute():
+    assert 0 < appearance_service._VIDEO_UPLOAD_TIMEOUT_S < 60
+    assert 0 < appearance_service._VIDEO_RPC_TIMEOUT_S < 60
+    assert 0 < appearance_service._VIDEO_DELIVERY_BUDGET_S < 60
+    assert appearance_service._VIDEO_FAILURE_TTL_S > 0
 
 
 # ── Appearance staged-bandwidth exception (90% tier) ────────────────────────

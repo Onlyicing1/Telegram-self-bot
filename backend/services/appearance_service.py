@@ -49,9 +49,10 @@ import os
 import re
 import struct
 import time
+import traceback
 import uuid
 import zlib
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from backend.helper import symbols as sym
 from backend.observability import egress_attribution as egress
@@ -162,7 +163,15 @@ VIDEO_CACHE_BUDGET_BYTES = 128 * 1024 * 1024
 MAX_VIDEO_DOCUMENTS = 8
 VIDEO_DELIVERY_SERVER_CACHE = "server_cache"
 VIDEO_DELIVERY_TELEGRAM_FILE_ID = "telegram_file_id"
-_VIDEO_UPLOAD_TIMEOUT_S = 1800.0
+#: Delivery attempts must never pin a panel for minutes. A single byte upload
+#: may take this long, while every quick RPC has a shorter bound; the whole
+#: failed-delivery fallback across BOTH methods is capped below one minute.
+_VIDEO_UPLOAD_TIMEOUT_S = 30.0
+_VIDEO_RPC_TIMEOUT_S = 10.0
+_VIDEO_DELIVERY_BUDGET_S = 45.0
+#: A failed video build is not retried on every repaint inside this window; an
+#: explicit re-selection retries immediately.
+_VIDEO_FAILURE_TTL_S = 30.0
 
 #: Telegram's media-caption ceiling. A composed panel above it is delivered as
 #: TEXT instead, so the owner's full text is never truncated.
@@ -444,7 +453,9 @@ def with_preview(panel_id: str, extra: str, title: str, body: str) -> tuple[str,
     return compose_text(panel_id, extra, title, body)
 
 
-async def apply_to_inline_results(panel_id: str, extra: str, results: list) -> list:
+async def apply_to_inline_results(
+    panel_id: str, extra: str, results: list, *, allow_video_prepare: bool = True
+) -> list:
     """Apply the appearance layer to freshly built inline results.
 
     The initial panel is an inline result, so it never passes through
@@ -462,6 +473,12 @@ async def apply_to_inline_results(panel_id: str, extra: str, results: list) -> l
     selected object unreadable, or a caption above Telegram's limit) falls back
     to the plain TEXT result with web-page previews suppressed — never to a URL
     in the message.
+
+    ``allow_video_prepare=False`` is the Helper Bot inline-query path: Telegram
+    gives an inline query a short answer window, so that path only reuses an
+    already prepared video document and otherwise returns the text panel. The
+    video is prepared by the Appearance selection action instead of blocking
+    panel opening.
     """
     if not is_eligible(panel_id) or extra or not results:
         return results
@@ -486,24 +503,46 @@ async def apply_to_inline_results(panel_id: str, extra: str, results: list) -> l
         caption = caption_for(composed)
         version = preview_version()
         kind = selected_media_kind()
+        video_not_prepared = False
         if preview_active() and ready and caption and version:
             if kind == "image":
                 photo_url = telegram_photo_url()
                 thumb_url = telegram_thumb_url()
                 if photo_url and thumb_url:
                     output.append(
-                        _as_photo_result(result, caption, photo_url, thumb_url)
+                        _as_photo_result(
+                            result, caption, photo_url, thumb_url, version
+                        )
                     )
                     built_state = ("media", version)
                     continue
-            elif kind == "video":
-                video_result = await _as_video_result(
-                    result, caption, version, panel_id
-                )
+            elif kind == "video" and not video_delivery_blocked(version):
+                if allow_video_prepare:
+                    video_result = await _as_video_result(
+                        result, caption, version, panel_id
+                    )
+                else:
+                    cached = cached_video_document(version)
+                    video_result = (
+                        _video_inline_result(result, caption, cached, version)
+                        if cached is not None else None
+                    )
+                    video_not_prepared = video_result is None
                 if video_result is not None:
                     output.append(video_result)
                     built_state = ("video", version)
                     continue
+        notice = ""
+        if kind == "video" and preview_active() and ready and version:
+            if video_delivery_blocked(version):
+                notice = video_delivery_failure_notice(version)
+            elif video_not_prepared:
+                notice = (
+                    f"{sym.STATE_WARNING} Video preview is not ready yet; "
+                    "showing the text panel. Select the video again to retry."
+                )
+        if notice:
+            composed = f"{composed}\n\n{notice}" if composed else notice
         message.message = composed
         if hasattr(message, "no_webpage"):
             message.no_webpage = True
@@ -516,7 +555,23 @@ async def apply_to_inline_results(panel_id: str, extra: str, results: list) -> l
     return output
 
 
-def _as_photo_result(result, caption: str, image_url: str, thumb_url: str):
+def _media_result_id(result, version: str, kind: str) -> str:
+    """A result id unique to this media kind and selected object version.
+
+    The panel builder always starts from ``id="0"``; handing Telegram the same
+    inline result identifier for a DIFFERENT selected object lets its result
+    cache identify the new answer with the previous media. The version token is
+    therefore part of the id, bounded to Telegram's 64-byte limit.
+    """
+    base = str(getattr(result, "id", "0") or "0")
+    if version:
+        return f"{kind}:{version}:{base}"[:64]
+    return base[:64]
+
+
+def _as_photo_result(
+    result, caption: str, image_url: str, thumb_url: str, version: str = ""
+):
     """Rebuild one inline result as a PHOTO result carrying ``caption``.
 
     ``InputBotInlineResult`` with ``type="photo"``, an ``InputWebDocument``
@@ -536,7 +591,7 @@ def _as_photo_result(result, caption: str, image_url: str, thumb_url: str):
     message = getattr(result, "send_message", None)
     markup = getattr(message, "reply_markup", None)
     return types.InputBotInlineResult(
-        id=str(getattr(result, "id", "0") or "0"),
+        id=_media_result_id(result, version, "photo"),
         type="photo",
         title=str(getattr(result, "title", "") or "LifeOS")[:255],
         content=types.InputWebDocument(
@@ -733,6 +788,7 @@ _BUILT: dict[str, tuple[str, str]] = {}
 
 _READY_AT: float = 0.0
 _READY_VALUE: bool = False
+_READY_KEY: str = ""
 #: The last readiness probe FAILED (no verdict) instead of answering "no".
 _READY_ERROR: bool = False
 
@@ -776,15 +832,20 @@ async def delivery_ready(force: bool = False) -> bool:
     fetch a 404 as the message's photo. The answer is cached briefly: panel
     renders are frequent and the gallery changes rarely.
     """
-    global _READY_AT, _READY_VALUE, _READY_ERROR
+    global _READY_AT, _READY_VALUE, _READY_KEY, _READY_ERROR
     now = time.monotonic()
-    if not force and _READY_AT and (now - _READY_AT) < _DELIVERY_READY_TTL:
+    key = settings_service.appearance_preview_image_key()
+    if (
+        not force
+        and _READY_AT
+        and _READY_KEY == key
+        and (now - _READY_AT) < _DELIVERY_READY_TTL
+    ):
         return _READY_VALUE
 
     ready = False
     error = False
     if preview_active() and storage_available():
-        key = settings_service.appearance_preview_image_key()
         try:
             entries = await asyncio.to_thread(_list_sync)
             ready = any(entry["key"] == key for entry in entries)
@@ -796,8 +857,18 @@ async def delivery_ready(force: bool = False) -> bool:
             error = True
     _READY_AT = now
     _READY_VALUE = ready
+    _READY_KEY = key
     _READY_ERROR = error
     return ready
+
+
+def _invalidate_delivery_ready() -> None:
+    """Drop the cached readiness verdict after the selection changes."""
+    global _READY_AT, _READY_VALUE, _READY_KEY, _READY_ERROR
+    _READY_AT = 0.0
+    _READY_VALUE = False
+    _READY_KEY = ""
+    _READY_ERROR = False
 
 
 def delivery_unknown() -> bool:
@@ -859,6 +930,8 @@ def desired_state(*, caption_fits: bool = True) -> tuple[str, str]:
     kind = selected_media_kind()
     if caption_fits and preview_active() and _READY_VALUE and version:
         if kind == "video":
+            if video_delivery_blocked(version):
+                return ("text", "")
             return ("video", version)
         if kind == "image":
             return ("media", version)
@@ -884,12 +957,9 @@ def needs_new_message(
 
 def reset_delivery_state() -> None:
     """Forget every recorded state (process start, and isolated tests)."""
-    global _READY_AT, _READY_VALUE, _READY_ERROR
     _DELIVERED.clear()
     _BUILT.clear()
-    _READY_AT = 0.0
-    _READY_VALUE = False
-    _READY_ERROR = False
+    _invalidate_delivery_ready()
     forget_image_cache()
 
 
@@ -1406,6 +1476,7 @@ async def select_image(token: str) -> tuple[bool, str]:
             "was changed."
         )
     forget_image_cache()
+    _invalidate_delivery_ready()
     return True, f"{sym.OP_SAVE} Preview image selected. Existing images were kept."
 
 
@@ -1437,6 +1508,7 @@ async def delete_image(token: str) -> tuple[bool, str]:
                 "the image was not deleted."
             )
         forget_image_cache()
+        _invalidate_delivery_ready()
 
     removed = await asyncio.to_thread(_delete_sync, entry["key"])
     # Deleted bytes are neither served nor retained in RAM.
@@ -1471,6 +1543,7 @@ async def clear_selection() -> tuple[bool, str]:
             "was changed."
         )
     forget_image_cache()
+    _invalidate_delivery_ready()
     return True, (
         f"{sym.OP_DELETE} Selection cleared. Every stored image is still in the "
         "gallery; the panels stay text-only until another is selected."
@@ -1539,6 +1612,7 @@ async def install_image(data: bytes, declared_mime: str = "") -> tuple[bool, str
         # A new selection is a new delivery identity: the previous image's
         # bytes and renditions must not survive in RAM.
         forget_image_cache()
+        _invalidate_delivery_ready()
 
     return True, (
         f"{sym.OP_SAVE} Image uploaded and selected ({width}x{height}, "
@@ -2125,6 +2199,7 @@ async def install_video(data: bytes, declared_mime: str = "") -> tuple[bool, str
                 "so the uploaded copy was discarded."
             )
         forget_image_cache()
+        _invalidate_delivery_ready()
 
     if width and height:
         details = f"{width}x{height}, {duration_ms / 1000:.1f}s"
@@ -2161,6 +2236,184 @@ _VIDEO_BYTES: dict[str, bytes] = {}
 _VIDEO_DOCUMENTS: dict[tuple[str, str], dict[str, Any]] = {}
 _VIDEO_LOCKS: dict[str, asyncio.Lock] = {}
 _SAVED_VIDEO_MESSAGES: dict[str, dict[str, Any]] = {}
+_VIDEO_FAILURES: dict[str, dict[str, Any]] = {}
+
+
+class VideoDeliveryFailure(Exception):
+    """A video delivery attempt failed at one named step.
+
+    Carries only the method, stage and exception CLASS. The original exception
+    message is never retained or logged because it can contain private entity
+    identifiers or URLs.
+    """
+
+    def __init__(
+        self, method: str, stage: str, error_type: str, context: str = ""
+    ) -> None:
+        super().__init__(f"{method}/{stage}: {error_type}")
+        self.method = method
+        self.stage = stage
+        self.error_type = error_type
+        self.context = context
+
+
+def _safe_traceback_frames(exc: BaseException) -> str:
+    """A bounded stack trace with NO exception message (no secrets/URLs)."""
+    frames = traceback.extract_tb(exc.__traceback__)
+    if not frames:
+        return "-"
+    return " <-".join(
+        f"{os.path.basename(frame.filename)}:{frame.lineno}:{frame.name}"
+        for frame in frames[-8:]
+    )
+
+
+def _log_video_stage_failure(
+    method: str,
+    stage: str,
+    version: str,
+    error_type: str,
+    context: str = "",
+    exc: BaseException | None = None,
+) -> None:
+    """Safe, stage-specific diagnostics with stack frames but no message text."""
+    logger.warning(
+        "appearance: video delivery failed method=%s stage=%s version=%s "
+        "error=%s context=%s traceback=%s",
+        method,
+        stage,
+        version or "-",
+        error_type,
+        context or "-",
+        _safe_traceback_frames(exc) if exc is not None else "-",
+    )
+
+
+def _raise_video_failure(
+    method: str,
+    stage: str,
+    error_type: str,
+    version: str,
+    context: str = "",
+    exc: BaseException | None = None,
+) -> None:
+    _log_video_stage_failure(
+        method, stage, version, error_type, context=context, exc=exc
+    )
+    raise VideoDeliveryFailure(method, stage, error_type, context)
+
+
+async def _video_step(
+    make_coro: Callable[[], Awaitable[Any]],
+    *,
+    method: str,
+    version: str,
+    stage: str,
+    timeout: float,
+    deadline: float,
+    context: str = "",
+) -> Any:
+    """Run one delivery RPC inside the shared optimistic deadline."""
+    from backend.runtime.operation_watchdog import guarded_await
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        _raise_video_failure(
+            method,
+            stage,
+            "DeliveryDeadlineExceeded",
+            version,
+            context=context or "deadline",
+        )
+    try:
+        return await guarded_await(
+            make_coro(),
+            name=f"appearance:video:{method}:{stage}",
+            timeout=min(timeout, remaining),
+        )
+    except asyncio.CancelledError:
+        raise
+    except VideoDeliveryFailure:
+        raise
+    except Exception as exc:  # noqa: BLE001 — every stage is diagnosed then fallback
+        _raise_video_failure(
+            method,
+            stage,
+            type(exc).__name__,
+            version,
+            context=context,
+            exc=exc,
+        )
+
+
+def _record_video_failure(
+    version: str, method: str, stage: str, error_type: str
+) -> None:
+    _VIDEO_FAILURES[version] = {
+        "method": method,
+        "stage": stage,
+        "error_type": error_type,
+        "at": time.monotonic(),
+    }
+    while len(_VIDEO_FAILURES) > MAX_VIDEO_DOCUMENTS:
+        _VIDEO_FAILURES.pop(next(iter(_VIDEO_FAILURES)))
+
+
+def _clear_video_failure(version: str = "") -> None:
+    if version:
+        _VIDEO_FAILURES.pop(version, None)
+        return
+    _VIDEO_FAILURES.clear()
+
+
+def video_delivery_failure(version: str | None = None) -> dict[str, Any] | None:
+    """The active, bounded failure for ``version`` (a safe copy), or ``None``."""
+    version = version or preview_version()
+    entry = _VIDEO_FAILURES.get(version)
+    if not entry:
+        return None
+    if (time.monotonic() - float(entry.get("at") or 0.0)) > _VIDEO_FAILURE_TTL_S:
+        _VIDEO_FAILURES.pop(version, None)
+        return None
+    return {key: entry.get(key) for key in ("method", "stage", "error_type")}
+
+
+def video_delivery_blocked(version: str | None = None) -> bool:
+    version = version or preview_version()
+    if not version or version != preview_version():
+        return False
+    return video_delivery_failure(version) is not None
+
+
+def video_delivery_failure_notice(version: str | None = None) -> str:
+    """Owner-facing failure notice; never carries an exception message/URL."""
+    version = version or preview_version()
+    failure = video_delivery_failure(version)
+    if not failure:
+        return ""
+    return (
+        f"{sym.STATE_FAILED} Video preview delivery failed "
+        f"({failure['method']}/{failure['stage']}: {failure['error_type']}); "
+        "showing the text-only fallback. Select the video again to retry."
+    )
+
+
+def delivery_transition_notice() -> str:
+    """Failure notice when a panel could not be replaced for a new selection."""
+    version = preview_version()
+    failure = video_delivery_failure(version)
+    if selected_media_kind() == "video" and failure:
+        return (
+            f"{sym.STATE_FAILED} Video preview could not be delivered "
+            f"({failure['method']}/{failure['stage']}: {failure['error_type']}). "
+            "The panel could not be replaced, so the previous preview was left "
+            "unchanged and is not the newly selected video."
+        )
+    return (
+        f"{sym.STATE_FAILED} The newly selected preview could not be applied "
+        "because the panel could not be replaced. The previous message was "
+        "left unchanged."
+    )
 
 
 def _video_lock(version: str) -> asyncio.Lock:
@@ -2178,11 +2431,13 @@ def _forget_video_state(version: str = "") -> None:
         for key in [key for key in _VIDEO_DOCUMENTS if key[0] == version]:
             _VIDEO_DOCUMENTS.pop(key, None)
         _SAVED_VIDEO_MESSAGES.pop(version, None)
+        _VIDEO_FAILURES.pop(version, None)
         return
     _VIDEO_BYTES.clear()
     _VIDEO_DOCUMENTS.clear()
     _VIDEO_LOCKS.clear()
     _SAVED_VIDEO_MESSAGES.clear()
+    _VIDEO_FAILURES.clear()
 
 
 def cached_video_bytes() -> int:
@@ -2375,123 +2630,239 @@ async def _reserve_and_admit_video_upload(version: str, data: bytes):
     return admission
 
 
+async def _resolve_video_upload_peer(
+    helper, *, version: str, deadline: float,
+):
+    """Resolve the Helper Bot's own destination peer for uploadMedia.
+
+    ``InputPeerEmpty`` is documented as acceptable for bots, but production
+    logs proved Telegram answering ``PeerIdInvalidError`` for it. The Helper
+    Bot's own entity is a resolved, valid InputPeer (Telethon maps ``'me'`` to
+    ``InputPeerSelf``) and is accepted for this account-scoped upload.
+    """
+    from telethon.tl import types
+
+    method = VIDEO_DELIVERY_SERVER_CACHE
+    peer = await _video_step(
+        lambda: helper.get_input_entity("me"),
+        method=method,
+        version=version,
+        stage="resolve_peer",
+        timeout=_VIDEO_RPC_TIMEOUT_S,
+        deadline=deadline,
+        context="entity=self",
+    )
+    if (
+        not isinstance(peer, types.TypeInputPeer)
+        or isinstance(peer, types.InputPeerEmpty)
+    ):
+        _raise_video_failure(
+            method,
+            "resolve_peer",
+            "InvalidResolvedPeer",
+            version,
+            context=f"resolved_type={type(peer).__name__}",
+        )
+    return peer
+
+
 async def _prepare_video_server_cache(
     version: str, data: bytes, meta: tuple[str, int, int, int],
-    helper, self_client, username: str,
+    helper, self_client, username: str, *, deadline: float | None = None,
 ) -> dict[str, Any] | None:
     """Method 1: upload from the server-side cache through the Helper Bot."""
+    method = VIDEO_DELIVERY_SERVER_CACHE
+    deadline = deadline if deadline is not None else time.monotonic() + _VIDEO_DELIVERY_BUDGET_S
     if helper is None:
-        return None
+        _raise_video_failure(
+            method, "precondition", "HelperUnavailable", version,
+            context="helper_missing",
+        )
     from telethon.tl import functions, types
-    from backend.runtime.operation_watchdog import guarded_await
 
     mime, width, height, duration_ms = meta
     filename = f"LifeOS-preview-{version}.{_video_mime_ext(mime)}"
     attrs = _video_document_attributes(mime, width, height, duration_ms, filename)
-    admission = await _reserve_and_admit_video_upload(version, data)
+    # Resolve BEFORE spending bandwidth on the upload bytes.
+    peer = await _resolve_video_upload_peer(helper, version=version, deadline=deadline)
+    admission = None
+    try:
+        admission = await _reserve_and_admit_video_upload(version, data)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — bandwidth refusal is diagnosed
+        _raise_video_failure(
+            method, "upload_admission", type(exc).__name__, version,
+            context="bandwidth_or_egress_admission", exc=exc,
+        )
     if admission is None:
-        return None
+        _raise_video_failure(
+            method, "upload_admission", "AdmissionRefused", version,
+            context="bandwidth_or_egress_admission",
+        )
     from backend.services import outbound_bandwidth_service as governor
 
     try:
-        with governor.large_transfer_slot("telegram_media", len(data)):
-            buffer = io.BytesIO(data)
-            try:
-                buffer.name = filename
-            except Exception:  # noqa: BLE001
-                pass
-            handle = await guarded_await(
-                helper.upload_file(buffer, file_name=filename),
-                name="appearance:video_upload",
-                timeout=_VIDEO_UPLOAD_TIMEOUT_S,
-            )
-            media = types.InputMediaUploadedDocument(
-                file=handle,
-                mime_type=mime,
-                attributes=attrs,
-                force_file=False,
-            )
-            uploaded = await guarded_await(
-                helper(functions.messages.UploadMediaRequest(
-                    peer=types.InputPeerEmpty(),
-                    media=media,
-                )),
-                name="appearance:video_upload_media",
-                timeout=_VIDEO_UPLOAD_TIMEOUT_S,
+        try:
+            with governor.large_transfer_slot("telegram_media", len(data)):
+                buffer = io.BytesIO(data)
+                try:
+                    buffer.name = filename
+                except Exception:  # noqa: BLE001
+                    pass
+                handle = await _video_step(
+                    lambda: helper.upload_file(buffer, file_name=filename),
+                    method=method,
+                    version=version,
+                    stage="upload_file",
+                    timeout=_VIDEO_UPLOAD_TIMEOUT_S,
+                    deadline=deadline,
+                    context="bytes_uploaded_to_helper",
+                )
+                media = types.InputMediaUploadedDocument(
+                    file=handle,
+                    mime_type=mime,
+                    attributes=attrs,
+                    force_file=False,
+                )
+                uploaded = await _video_step(
+                    lambda: helper(functions.messages.UploadMediaRequest(
+                        peer=peer,
+                        media=media,
+                    )),
+                    method=method,
+                    version=version,
+                    stage="upload_media",
+                    timeout=_VIDEO_RPC_TIMEOUT_S,
+                    deadline=deadline,
+                    context=f"peer_type={type(peer).__name__}",
+                )
+        except VideoDeliveryFailure:
+            raise
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — slot/prepare failure
+            _raise_video_failure(
+                method, "upload_prepare", type(exc).__name__, version,
+                context="large_transfer_slot_or_media", exc=exc,
             )
         document = _document_from_media(uploaded)
         if document is None:
-            return None
+            _raise_video_failure(
+                method, "document_extract", "MissingDocument", version,
+                context="upload_media_response",
+            )
         return {
-            "method": VIDEO_DELIVERY_SERVER_CACHE,
+            "method": method,
             "version": version,
             "document": document,
         }
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:  # noqa: BLE001 — fall back to the other method/text
-        logger.warning(
-            "appearance: server-cache video delivery failed version=%s kind=%s",
-            version, type(exc).__name__,
-        )
-        return None
     finally:
         admission.release()
 
 
 async def _await_relay_document(
     saved_message_id: int, username: str, helper, self_client, owner_id: int,
+    *, version: str = "", deadline: float | None = None,
 ):
     """Forward a Saved Messages video to the Helper Bot and read its document."""
-    from backend.runtime.operation_watchdog import guarded_await
-
+    method = VIDEO_DELIVERY_TELEGRAM_FILE_ID
+    deadline = deadline if deadline is not None else time.monotonic() + _VIDEO_DELIVERY_BUDGET_S
     if not username or helper is None or self_client is None or not saved_message_id:
-        return None
+        _raise_video_failure(
+            method, "relay_precondition", "MissingRelayDependency", version,
+            context=(
+                f"username={'set' if username else 'empty'} "
+                f"helper={'set' if helper is not None else 'missing'} "
+                f"self={'set' if self_client is not None else 'missing'} "
+                f"saved_message_id={int(saved_message_id or 0)}"
+            ),
+        )
     relay_id = 0
     try:
-        forwarded = await guarded_await(
-            self_client.forward_messages(username, saved_message_id),
-            name="appearance:video_relay",
-            timeout=_VIDEO_UPLOAD_TIMEOUT_S,
+        forwarded = await _video_step(
+            lambda: self_client.forward_messages(username, saved_message_id),
+            method=method,
+            version=version,
+            stage="relay_forward",
+            timeout=_VIDEO_RPC_TIMEOUT_S,
+            deadline=deadline,
+            context=f"saved_message_id={int(saved_message_id)}",
         )
         if isinstance(forwarded, (list, tuple)):
             forwarded = forwarded[0] if forwarded else None
-        relay_id = int(getattr(forwarded, "id", 0) or 0)
+        try:
+            relay_id = int(getattr(forwarded, "id", 0) or 0)
+        except (TypeError, ValueError):
+            relay_id = 0
         if not relay_id:
-            return None
-        fetched = await guarded_await(
-            helper.get_messages(owner_id, ids=[relay_id]),
-            name="appearance:video_bot_fetch",
-            timeout=_VIDEO_UPLOAD_TIMEOUT_S,
+            _raise_video_failure(
+                method, "relay_forward_result", "MissingRelayMessageId", version,
+                context=f"saved_message_id={int(saved_message_id)}",
+            )
+        # Telethon's _IDsIter resolves any truthy ``entity`` with
+        # get_input_entity(); passing the bare owner id therefore raised
+        # ValueError before the lookup when that entity was not cached. An
+        # ID lookup needs no entity at all, so None is the correct input here.
+        fetched = await _video_step(
+            lambda: helper.get_messages(None, ids=[relay_id]),
+            method=method,
+            version=version,
+            stage="relay_fetch",
+            timeout=_VIDEO_RPC_TIMEOUT_S,
+            deadline=deadline,
+            context=(
+                f"relay_id={relay_id} owner_id={int(owner_id or 0)} entity=None"
+            ),
         )
         if isinstance(fetched, (list, tuple)):
             fetched = fetched[0] if fetched else None
         if fetched is None:
-            return None
-        return _document_from_media(fetched)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:  # noqa: BLE001 — fall back without leaking content
-        logger.warning(
-            "appearance: file-id relay failed kind=%s", type(exc).__name__,
-        )
-        return None
+            _raise_video_failure(
+                method, "relay_fetch_result", "EmptyMessageLookup", version,
+                context=f"relay_id={relay_id}",
+            )
+        document = _document_from_media(fetched)
+        if document is None:
+            _raise_video_failure(
+                method, "relay_document_extract", "MissingDocument", version,
+                context=f"relay_id={relay_id}",
+            )
+        return document
     finally:
         if relay_id and username and self_client is not None:
             try:
-                await self_client.delete_messages(username, [relay_id])
+                await asyncio.wait_for(
+                    self_client.delete_messages(username, [relay_id]),
+                    timeout=max(
+                        0.1,
+                        min(
+                            _VIDEO_RPC_TIMEOUT_S,
+                            deadline - time.monotonic(),
+                        ),
+                    ),
+                )
+            except asyncio.CancelledError:
+                raise
             except Exception:  # noqa: BLE001 — best-effort cleanup only
                 pass
 
 
 async def _prepare_video_telegram_file_id(
     version: str, data: bytes, meta: tuple[str, int, int, int],
-    helper, self_client, username: str,
+    helper, self_client, username: str, *, deadline: float | None = None,
 ) -> dict[str, Any] | None:
     """Method 2: save to Saved Messages, relay to the Helper Bot, reuse its doc."""
+    method = VIDEO_DELIVERY_TELEGRAM_FILE_ID
+    deadline = deadline if deadline is not None else time.monotonic() + _VIDEO_DELIVERY_BUDGET_S
     if helper is None or self_client is None:
-        return None
-    from backend.runtime.operation_watchdog import guarded_await
+        _raise_video_failure(
+            method, "precondition", "MissingClient", version,
+            context=(
+                f"helper={'set' if helper is not None else 'missing'} "
+                f"self={'set' if self_client is not None else 'missing'}"
+            ),
+        )
 
     owner_id = 0
     try:
@@ -2505,60 +2876,101 @@ async def _prepare_video_telegram_file_id(
     # Document WITHOUT uploading the same bytes again.
     existing = _SAVED_VIDEO_MESSAGES.get(version)
     if existing and existing.get("message_id"):
-        document = await _await_relay_document(
-            int(existing["message_id"]), username, helper, self_client, owner_id,
-        )
+        existing_failure: VideoDeliveryFailure | None = None
+        try:
+            document = await _await_relay_document(
+                int(existing["message_id"]), username, helper, self_client,
+                owner_id, version=version, deadline=deadline,
+            )
+        except VideoDeliveryFailure as exc:
+            existing_failure = exc
+            document = None
         if document is not None:
             return {
-                "method": VIDEO_DELIVERY_TELEGRAM_FILE_ID,
+                "method": method,
                 "version": version,
                 "document": document,
                 "saved_message_id": int(existing["message_id"]),
             }
-        # The saved message is gone, or the relay is unavailable: upload anew.
+        # The saved message is gone, or the relay is unavailable: upload anew
+        # only while this delivery attempt still has time left.
         _SAVED_VIDEO_MESSAGES.pop(version, None)
+        if time.monotonic() >= deadline:
+            if existing_failure is not None:
+                raise existing_failure
+            _raise_video_failure(
+                method, "relay_retry", "DeliveryDeadlineExceeded", version,
+                context="existing_saved_message_relay_failed",
+            )
 
     if not username:
-        return None
+        _raise_video_failure(
+            method, "precondition", "MissingHelperUsername", version,
+            context="username=empty",
+        )
     mime, width, height, duration_ms = meta
     filename = f"LifeOS-preview-{version}.{_video_mime_ext(mime)}"
     attrs = _video_document_attributes(mime, width, height, duration_ms, filename)
-    admission = await _reserve_and_admit_video_upload(version, data)
+    admission = None
+    try:
+        admission = await _reserve_and_admit_video_upload(version, data)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — bandwidth refusal is diagnosed
+        _raise_video_failure(
+            method, "upload_admission", type(exc).__name__, version,
+            context="bandwidth_or_egress_admission", exc=exc,
+        )
     if admission is None:
-        return None
+        _raise_video_failure(
+            method, "upload_admission", "AdmissionRefused", version,
+            context="bandwidth_or_egress_admission",
+        )
     from backend.services import outbound_bandwidth_service as governor
 
     try:
-        with governor.large_transfer_slot("telegram_media", len(data)):
-            buffer = io.BytesIO(data)
-            try:
-                buffer.name = filename
-            except Exception:  # noqa: BLE001
-                pass
-            saved = await guarded_await(
-                self_client.send_file(
-                    "me",
-                    buffer,
-                    mime_type=mime,
-                    attributes=attrs,
-                    force_document=False,
-                    supports_streaming=True,
-                ),
-                name="appearance:video_saved_messages",
-                timeout=_VIDEO_UPLOAD_TIMEOUT_S,
+        try:
+            with governor.large_transfer_slot("telegram_media", len(data)):
+                buffer = io.BytesIO(data)
+                try:
+                    buffer.name = filename
+                except Exception:  # noqa: BLE001
+                    pass
+                saved = await _video_step(
+                    lambda: self_client.send_file(
+                        "me",
+                        buffer,
+                        mime_type=mime,
+                        attributes=attrs,
+                        force_document=False,
+                        supports_streaming=True,
+                    ),
+                    method=method,
+                    version=version,
+                    stage="saved_messages_send",
+                    timeout=_VIDEO_UPLOAD_TIMEOUT_S,
+                    deadline=deadline,
+                    context="entity=me",
+                )
+        except VideoDeliveryFailure:
+            raise
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — slot/prepare failure
+            _raise_video_failure(
+                method, "saved_messages_prepare", type(exc).__name__, version,
+                context="large_transfer_slot_or_media", exc=exc,
             )
-        saved_id = int(getattr(saved, "id", 0) or 0)
+        try:
+            saved_id = int(getattr(saved, "id", 0) or 0)
+        except (TypeError, ValueError):
+            saved_id = 0
         owner_document = _document_from_media(saved)
         if not saved_id or owner_document is None:
-            return None
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:  # noqa: BLE001 — fall back to server-cache upload
-        logger.warning(
-            "appearance: Saved Messages video save failed version=%s kind=%s",
-            version, type(exc).__name__,
-        )
-        return None
+            _raise_video_failure(
+                method, "saved_messages_result", "MissingSavedMessage", version,
+                context=f"saved_message_id={saved_id}",
+            )
     finally:
         admission.release()
 
@@ -2570,11 +2982,10 @@ async def _prepare_video_telegram_file_id(
     # message and read the Helper Bot's own Document for the inline result.
     document = await _await_relay_document(
         saved_id, username, helper, self_client, owner_id,
+        version=version, deadline=deadline,
     )
-    if document is None:
-        return None
     return {
-        "method": VIDEO_DELIVERY_TELEGRAM_FILE_ID,
+        "method": method,
         "version": version,
         "document": document,
         "saved_message_id": saved_id,
@@ -2586,8 +2997,9 @@ async def ensure_video_document(version: str | None = None):
 
     Single-flight per selected version: concurrent panel renders cannot upload
     the same video twice. Both methods are tried in preference order with
-    fallback, and every failure returns ``None`` so the caller can deliver the
-    text panel instead of leaving the owner without a working panel.
+    fallback inside a shared deadline, and every failure returns ``None`` so
+    the caller can deliver the text panel instead of leaving the owner without
+    a working panel.
     """
     version = version or preview_version()
     if (
@@ -2597,16 +3009,29 @@ async def ensure_video_document(version: str | None = None):
         or not preview_active()
     ):
         return None
+    if video_delivery_blocked(version):
+        return None
     for method in video_delivery_order():
         entry = _VIDEO_DOCUMENTS.get((version, method))
         if entry and entry.get("document") is not None:
             return entry["document"]
 
-    async with _video_lock(version):
+    lock = _video_lock(version)
+    try:
+        await asyncio.wait_for(lock.acquire(), timeout=_VIDEO_DELIVERY_BUDGET_S)
+    except asyncio.TimeoutError:
+        _log_video_stage_failure(
+            "video", "lock_wait", version, "LockWaitTimeout", "version_lock_busy"
+        )
+        return None
+    except asyncio.CancelledError:
+        raise
+    try:
         if (
             version != preview_version()
             or selected_media_kind() != "video"
             or not preview_active()
+            or video_delivery_blocked(version)
         ):
             return None
         for method in video_delivery_order():
@@ -2616,40 +3041,100 @@ async def ensure_video_document(version: str | None = None):
 
         data = await _selected_video_bytes(version)
         if not data:
+            _log_video_stage_failure(
+                "video", "selected_bytes", version, "MissingVideoBytes",
+                "server_cache_or_memory",
+            )
+            if version == preview_version():
+                _record_video_failure(
+                    version, "video", "selected_bytes", "MissingVideoBytes"
+                )
             return None
         meta = sniff_video(data)
         if meta is None:
-            logger.warning("appearance: cached video is no longer readable")
+            _log_video_stage_failure(
+                "video", "video_metadata", version, "UnreadableVideo",
+                "sniff_video",
+            )
+            if version == preview_version():
+                _record_video_failure(
+                    version, "video", "video_metadata", "UnreadableVideo"
+                )
             return None
         helper, self_client, username = _helper_and_self_clients()
+        deadline = time.monotonic() + _VIDEO_DELIVERY_BUDGET_S
+        failure: VideoDeliveryFailure | None = None
         for method in video_delivery_order():
+            if version != preview_version():
+                return None
+            if time.monotonic() >= deadline:
+                if failure is None:
+                    _log_video_stage_failure(
+                        method, "deadline", version, "DeliveryDeadlineExceeded",
+                        "overall_budget",
+                    )
+                    failure = VideoDeliveryFailure(
+                        method, "deadline", "DeliveryDeadlineExceeded"
+                    )
+                break
             try:
                 if method == VIDEO_DELIVERY_TELEGRAM_FILE_ID:
                     entry = await _prepare_video_telegram_file_id(
                         version, data, meta, helper, self_client, username,
+                        deadline=deadline,
                     )
                 else:
                     entry = await _prepare_video_server_cache(
                         version, data, meta, helper, self_client, username,
+                        deadline=deadline,
                     )
             except asyncio.CancelledError:
                 raise
+            except VideoDeliveryFailure as exc:
+                failure = exc
+                continue
             except Exception as exc:  # noqa: BLE001 — never break a panel render
-                logger.warning(
-                    "appearance: video delivery method=%s failed kind=%s",
-                    method, type(exc).__name__,
+                failure = VideoDeliveryFailure(
+                    method, "unexpected", type(exc).__name__
                 )
-                entry = None
+                _log_video_stage_failure(
+                    method, "unexpected", version, type(exc).__name__,
+                    "method_exception", exc=exc,
+                )
+                continue
             if entry and entry.get("document") is not None:
                 if version != preview_version():
                     return None
                 _remember_video_document(version, method, entry)
+                _clear_video_failure(version)
                 return entry["document"]
-    return None
+            _log_video_stage_failure(
+                method, "method_result", version, "NoDocument",
+                "method_returned_none",
+            )
+            failure = VideoDeliveryFailure(method, "method_result", "NoDocument")
+        if failure is None:
+            failure = VideoDeliveryFailure("video", "unavailable", "NoDocument")
+        if version == preview_version():
+            _record_video_failure(
+                version, failure.method, failure.stage, failure.error_type
+            )
+        return None
+    finally:
+        lock.release()
 
 
 async def prepare_video_delivery(version: str | None = None) -> bool:
-    """Best-effort preparation on install/select; never raises."""
+    """Best-effort preparation on install/select; never raises.
+
+    An explicit preparation is also the immediate retry: it clears this
+    version's short failure cooldown before calling the single-flight builder.
+    """
+    version = version or preview_version()
+    if not version:
+        return False
+    if version == preview_version():
+        _clear_video_failure(version)
     try:
         return await ensure_video_document(version) is not None
     except asyncio.CancelledError:
@@ -2658,14 +3143,16 @@ async def prepare_video_delivery(version: str | None = None) -> bool:
         return False
 
 
-def _video_inline_result(result, caption: str, document):
+def _video_inline_result(
+    result, caption: str, document, version: str = ""
+):
     """Build the inline VIDEO document result, preserving the keyboard."""
     from telethon.tl import types
 
     message = getattr(result, "send_message", None)
     markup = getattr(message, "reply_markup", None)
     return types.InputBotInlineResultDocument(
-        id=str(getattr(result, "id", "0") or "0"),
+        id=_media_result_id(result, version, "video"),
         type="video",
         document=document,
         title=str(getattr(result, "title", "") or "LifeOS")[:255],
@@ -2690,4 +3177,4 @@ async def _as_video_result(result, caption: str, version: str, panel_id: str):
         return None
     if document is None:
         return None
-    return _video_inline_result(result, caption, document)
+    return _video_inline_result(result, caption, document, version)

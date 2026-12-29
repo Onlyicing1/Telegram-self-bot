@@ -21,15 +21,18 @@ logger = logging.getLogger(__name__)
 
 
 async def send_inline_panel(self_client, chat_id: int, query: str) -> bool:
+    from backend.helper import client as helper_client_mod
+
+    if not helper_client_mod.is_available():
+        logger.error(
+            "[PANEL] send_inline_panel: helper bot is not connected — "
+            "cannot use inline mode"
+        )
+        return False
+
     helper_username = inline_engine.get_helper_username()
     if not helper_username:
-        from backend.helper import client as helper_client_mod
-        if not helper_client_mod.is_available():
-            logger.error(
-                "[PANEL] send_inline_panel: helper bot is not connected — "
-                "cannot use inline mode"
-            )
-        elif not inline_engine.get_helper_id():
+        if not inline_engine.get_helper_id():
             logger.error(
                 "[PANEL] send_inline_panel: helper username is empty and "
                 "helper id is 0 — GetMe likely failed during helper startup"
