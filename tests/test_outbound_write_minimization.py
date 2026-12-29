@@ -771,3 +771,108 @@ async def test_maintenance_runtime_bounds_embedded_cooldown_snapshots(monkeypatc
         )
     finally:
         mm.reset_for_tests()
+
+
+@pytest.mark.parametrize("wait_count", [60, 100])
+@pytest.mark.asyncio
+async def test_maintenance_recovery_summary_is_not_duplicated_in_runtime_write(
+    monkeypatch, wait_count
+):
+    store = _store_fixture(monkeypatch)
+    clock_now = datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(mm, "_now", lambda: clock_now)
+    monkeypatch.setattr(mm, "_pm", lambda: None)
+    mm.reset_for_tests()
+    try:
+        service = mm.get_service()
+        await service.ensure_loaded()
+        until = (clock_now + timedelta(seconds=600)).isoformat()
+        waiting = [
+            {
+                "provider": "openrouter",
+                "model": f"vendor/model-name-{index:03d}",
+                "until": until,
+                "reason": "rate_limited",
+            }
+            for index in range(wait_count)
+        ]
+        auth_failures = [
+            {"provider": "openrouter", "model": f"bad-{index:03d}", "reason": "auth_failed"}
+            for index in range(45)
+        ]
+        async with service._lock:
+            service._state["model_waits"]["openrouter"] = {
+                item["model"]: {"until": until, "reason": "rate_limited"}
+                for item in waiting
+            }
+        result = {
+            "ok": True,
+            "partial": True,
+            "workflow": ["provider_update", "model_refresh", "model_testing", "pool_update"],
+            "recovery_status": "waiting_cooldown",
+            "steps": {
+                "provider_update": {
+                    "ok": True,
+                    "waiting_for_cooldown": copy.deepcopy(waiting),
+                    "auth_failures": copy.deepcopy(auth_failures),
+                },
+                "model_refresh": {
+                    "ok": True,
+                    "waiting_for_cooldown": copy.deepcopy(waiting),
+                },
+                "model_testing": {
+                    "ok": True,
+                    "passed": 1,
+                    "waiting_for_cooldown": copy.deepcopy(waiting),
+                },
+            },
+        }
+        await service._record_job_result(
+            "combined",
+            result,
+            clock_now,
+            consumed=["provider_update", "model_refresh", "model_testing"],
+            recovery=True,
+        )
+        new_runtime = store.docs[mm.DOCUMENT_KEY]
+        new_parsed = json.loads(new_runtime)
+        old_parsed = copy.deepcopy(new_parsed)
+        # Base behavior stored the same compacted combined result in both places.
+        old_parsed["last_recovery"] = copy.deepcopy(
+            old_parsed["jobs"]["combined"]["last_result"]
+        )
+        old_runtime = json.dumps(old_parsed, separators=(",", ":"), sort_keys=True)
+
+        def _body(document: str) -> int:
+            return _bytes(json.dumps(
+                {"key": mm.DOCUMENT_KEY, "value": document, "value_type": "str"},
+                separators=(",", ":"),
+            ))
+
+        old_runtime_bytes = _bytes(old_runtime)
+        new_runtime_bytes = _bytes(new_runtime)
+        old_body_bytes = _body(old_runtime)
+        new_body_bytes = _body(new_runtime)
+        assert new_runtime_bytes < old_runtime_bytes
+        assert new_body_bytes < old_body_bytes
+        assert len(new_parsed["model_waits"]["openrouter"]) == wait_count
+        provider_result = new_parsed["jobs"]["provider_update"]["last_result"]
+        assert len(provider_result["waiting_for_cooldown"]) == mm.MAX_STORED_WAITING
+        assert provider_result["waiting_for_cooldown_count"] == wait_count
+        assert len(provider_result["auth_failures"]) == mm.MAX_REPORT_PROVIDERS
+        combined_result = new_parsed["jobs"]["combined"]["last_result"]
+        for step_name in ("provider_update", "model_refresh", "model_testing"):
+            step = combined_result["steps"][step_name]
+            assert len(step["waiting_for_cooldown"]) == mm.MAX_STORED_WAITING
+            assert step["waiting_for_cooldown_count"] == wait_count
+        recovery = new_parsed["last_recovery"]
+        assert "waiting_for_cooldown" not in recovery["steps"]["model_testing"]
+        assert recovery["steps"]["model_testing"]["waiting_for_cooldown_count"] == wait_count
+        assert recovery["steps"]["provider_update"]["auth_failures_count"] == 45
+        print(
+            f"MAINTENANCE_RECOVERY_DEDUP waits={wait_count} "
+            f"runtime_old={old_runtime_bytes} runtime_new={new_runtime_bytes} "
+            f"body_old={old_body_bytes} body_new={new_body_bytes}"
+        )
+    finally:
+        mm.reset_for_tests()

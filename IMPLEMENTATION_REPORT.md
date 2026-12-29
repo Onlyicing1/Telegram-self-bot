@@ -630,3 +630,108 @@ Supabase, Telegram or provider measurement was performed.
   `waiting_snapshot()` preserve UI and cooldown behavior.
 - No Render deployment, Supabase schema/migration/RPC change, scheduler cadence
   change, or `DATABASE_ARCHITECTURE.md` edit was made.
+
+## 13. Maintenance recovery snapshot deduplication (2026-12-29)
+
+### 13.1 Base, scope and behavior changed
+
+- Base: `302532a06d8ee0eca43c07fca716770daf19d44b` on clean local `main`,
+  synchronized with freshly fetched `origin/main`; no stashes, untracked files
+  or extra non-bare worktrees. Work stayed in the primary main worktree.
+- `backend/ai/model_maintenance.py`: added `_compact_recovery_for_storage`.
+  `_record_job_result(..., recovery=True)` now stores this small summary in
+  `last_recovery` instead of a second copy of the full recovery result. The
+  canonical bounded result remains in the target job's `last_result`
+  (`jobs["combined"].last_result` or `jobs["model_testing"].last_result`).
+  `last_recovery` keeps scalar diagnostics (`ok`, `partial`, `recovery_status`,
+  `workflow`, `testing_skipped`, `passed`, `source`, `error`, timestamps, etc.),
+  nested counter dicts and one summary per step. List fields such as
+  `waiting_for_cooldown`, `auth_failures`, `partial_failures`, `providers` and
+  `recovered` become their `*_count` values; no cooldown or failure list is
+  persisted twice.
+- `_normalize_job` now runs `_compact_result_for_storage` when loading a
+  persisted `jobs[*].last_result`, so legacy oversized cooldown/auth snapshots
+  are compacted in memory. `_normalize_state` now runs
+  `_compact_recovery_for_storage` when loading `last_recovery`, so legacy full
+  recovery snapshots normalize into the summary shape. Loading itself performs
+  no write; the next legitimate state write persists the compacted document.
+  `model_waits`, `provider_blocks`, `providers` and the catalog documents are
+  copied unchanged.
+- The pre-execution recovery boundary write in `take_due` is unchanged. Retry
+  intervals, quarantine policy, discovery behavior, ProviderManager health,
+  recovery deadlines and recovery decisions are unchanged. No new scheduler,
+  executor, Telegram client or update loop was added.
+
+### 13.2 Compatibility and safety guarantees
+
+- Existing readers keep working: no production consumer reads
+  `last_recovery` lists; the Glass panels read `jobs[*].last_result` and
+  `service.waiting_snapshot()`, which are unchanged. The job panel, combined
+  panel, `_maint_result_lines` and `waiting_for_cooldown_count` behavior are
+  intact. A legacy `last_recovery: {"ok": false}` still loads as
+  `{"ok": false}`.
+- The canonical job result stays the full bounded persisted result (at most
+  `MAX_STORED_WAITING = 10` waits and `MAX_REPORT_PROVIDERS = 30` auth failures
+  per result/step, with full counts). The live `model_waits` map,
+  `waiting_snapshot()` and `provider_blocks` keep every entry.
+- Recovery boundary crash safety is preserved: `take_due` still persists the
+  advanced schedule/cleared `recovery_due_at` before execution starts, and the
+  result is persisted after execution.
+
+### 13.3 Before/after fixture sizes
+
+The deterministic fixture stores the full four-job schedule state, 60 or 100
+live cooldown waits in `model_waits`, a combined recovery result with three
+steps, 45 auth failures and a duplicate `last_recovery`. "Before" is the
+`302532a` behavior where `last_recovery` is a copy of the compacted combined
+result; "after" is this change. Sizes are UTF-8 bytes from the real serializer
+(`separators=(",",":")`, `sort_keys=True`); request-body bytes are the
+simulated PostgREST upsert body
+`{"key":"ai_model_maintenance:v1","value":<document>,"value_type":"str"}`.
+
+| Fixture | Runtime document before | Runtime document after | Saved | Simulated request body before | Simulated request body after | Saved |
+|---|---:|---:|---:|---:|---:|---:|
+| 60 cooldown waits | 23,976 | 18,275 | 5,701 (-23.8%) | 27,415 | 20,858 | 6,557 (-23.9%) |
+| 100 cooldown waits | 27,425 | 21,724 | 5,701 (-20.8%) | 31,264 | 24,707 | 6,557 (-21.0%) |
+
+These are offline fixture measurements with synthetic providers/waits, not
+production telemetry.
+
+### 13.4 Tests and results
+
+- `tests/test_model_maintenance.py`: updated the combined-result contract test
+  for the compact `last_recovery` summary; added regressions for legacy
+  oversized snapshot compaction on load and next write, recovery boundary
+  persistence before execution with compact post-execution summary, and five
+  consecutive provider-wide 429 failures producing the existing 600-second
+  quarantine with recovery resuming after expiry. Existing tests continue to
+  cover catalog separation, retry scheduling, cooldown and quarantine behavior.
+- `tests/test_outbound_write_minimization.py`: added parametrized 60/100 wait
+  measurements of runtime document and simulated PostgREST body size, and
+  assertions that lists are not duplicated into `last_recovery`.
+- Focused: `PYTHONPATH=/tmp/pydeps:. python3 -m pytest -q -p no:cacheprovider
+  tests/test_model_maintenance.py tests/test_outbound_write_minimization.py` ->
+  **54 passed**.
+- Related suites (maintenance, outbound write minimization, Supabase bandwidth
+  hotspots, task scheduler/next hint, egress attribution/ASGI, outbound
+  governor, bandwidth panel, automatic/dynamic/shared fallback, request storm
+  regressions): **292 passed**.
+- Full tracked suite: `PYTHONPATH=/tmp/pydeps:. python3 -m pytest -q
+  -p no:cacheprovider` -> **9,066 passed, 27 skipped, 5 warnings in 209.47 s**,
+  exit 0 (was 9,061 passed before the 5 new test cases).
+- `PYTHONPATH=/tmp/pydeps:. python3 -m compileall -q backend tests` -> exit 0;
+  `git diff --check` -> exit 0.
+
+### 13.5 Remaining measurement limitations
+
+- No production bandwidth savings are claimed. Compare complete Render hourly
+  windows and Supabase request telemetry after deployment; production logs
+  supplied earlier did not include `bot_settings.key` or request bodies.
+- Fixture results depend on the synthetic wait/auth/report shapes and do not
+  include catalogs (kept in the separate catalog document) or other
+  `bot_settings` documents.
+- Legacy documents stay in legacy form until the next legitimate state write,
+  by design; no extra startup write was added.
+- Any future external consumer that needs full recovery lists must read the
+  canonical `jobs[target].last_result` or `waiting_snapshot()`; no such reader
+  exists in the repository today.

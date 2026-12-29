@@ -358,6 +358,41 @@ def _compact_result_for_storage(result: Any) -> dict[str, Any]:
     return stored
 
 
+def _compact_recovery_for_storage(result: Any) -> dict[str, Any]:
+    """Keep a small ``last_recovery`` summary, not a second full result copy.
+
+    The canonical bounded result lives in the target job's ``last_result``.
+    ``last_recovery`` keeps scalar diagnostics, nested counter dicts and one
+    summary per step. Lists are reduced to counts so cooldown and failure
+    reports are never persisted twice. Legacy result dicts normalize into the
+    same summary shape.
+    """
+    if not isinstance(result, dict):
+        return {}
+    summary: dict[str, Any] = {}
+    for key, value in result.items():
+        if key == "steps":
+            continue
+        if isinstance(value, list):
+            count_key = f"{key}_count"
+            count = result.get(count_key)
+            if not isinstance(count, int) or isinstance(count, bool):
+                count = len(value)
+            summary[count_key] = count
+        elif isinstance(value, dict):
+            summary[key] = copy.deepcopy(value)
+        else:
+            summary[key] = value
+    steps = result.get("steps")
+    if isinstance(steps, dict):
+        summary["steps"] = {
+            str(name): _compact_recovery_for_storage(step)
+            for name, step in steps.items()
+            if isinstance(step, dict)
+        }
+    return summary
+
+
 def _normalize_job(raw: Any, job: str, tz_name: str) -> dict[str, Any]:
     base = _default_job(job, tz_name)
     if not isinstance(raw, dict):
@@ -373,7 +408,7 @@ def _normalize_job(raw: Any, job: str, tz_name: str) -> dict[str, Any]:
     next_at = _parse_dt(raw.get("next_execution_at"))
     base["next_execution_at"] = _iso(next_at) if next_at else None
     if isinstance(raw.get("last_result"), dict):
-        base["last_result"] = copy.deepcopy(raw["last_result"])
+        base["last_result"] = _compact_result_for_storage(raw["last_result"])
     if not base["enabled"]:
         base["next_execution_at"] = None
     return base
@@ -388,9 +423,15 @@ def _normalize_state(raw: Any, tz_name: str | None = None) -> dict[str, Any]:
     state["jobs"] = {
         job: _normalize_job(raw_jobs.get(job), job, zone) for job in JOB_IDS
     }
-    for key in ("catalogs", "providers", "provider_blocks", "last_recovery"):
+    for key in ("catalogs", "providers", "provider_blocks"):
         value = raw.get(key)
         state[key] = copy.deepcopy(value) if isinstance(value, dict) else {}
+    raw_recovery = raw.get("last_recovery")
+    state["last_recovery"] = (
+        _compact_recovery_for_storage(raw_recovery)
+        if isinstance(raw_recovery, dict)
+        else {}
+    )
     waits = {}
     raw_waits = raw.get("model_waits")
     if isinstance(raw_waits, dict):
@@ -2297,7 +2338,7 @@ class ModelMaintenanceService:
                     jobs[other]["last_execution_at"] = _iso(now)
                     jobs[other]["last_result"] = stored
             if recovery:
-                self._state["last_recovery"] = _compact_result_for_storage(result)
+                self._state["last_recovery"] = _compact_recovery_for_storage(result)
             self._recompute_recovery_due_locked(now)
             if persist:
                 return await self._persist_locked()

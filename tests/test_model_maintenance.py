@@ -1959,8 +1959,302 @@ async def test_combined_stored_result_bounds_nested_copies_without_mutating_resu
     assert len(provider_step["auth_failures"]) == mm.MAX_REPORT_PROVIDERS
     assert provider_step["auth_failures_count"] == 45
     recovery_step = snapshot["last_recovery"]["steps"]["model_testing"]
-    assert len(recovery_step["waiting_for_cooldown"]) == mm.MAX_STORED_WAITING
+    assert "waiting_for_cooldown" not in recovery_step
     assert recovery_step["waiting_for_cooldown_count"] == 60
+    recovery_provider_step = snapshot["last_recovery"]["steps"]["provider_update"]
+    assert "auth_failures" not in recovery_provider_step
+    assert recovery_provider_step["auth_failures_count"] == 45
+    assert snapshot["last_recovery"]["ok"] is True
+    assert snapshot["last_recovery"]["recovery_status"] == "waiting_cooldown"
     persisted = json.loads(store.documents[mm.DOCUMENT_KEY])
     assert "catalogs" not in persisted
-    assert len(persisted["last_recovery"]["steps"]["model_testing"]["waiting_for_cooldown"]) == mm.MAX_STORED_WAITING
+    assert "waiting_for_cooldown" not in persisted["last_recovery"]["steps"]["model_testing"]
+    assert persisted["last_recovery"]["steps"]["model_testing"]["waiting_for_cooldown_count"] == 60
+
+
+@pytest.mark.asyncio
+async def test_legacy_oversized_snapshots_compact_on_load_and_next_write(env, monkeypatch):
+    store, clock = env
+    _setup_discovery(monkeypatch, [_status("openrouter")])
+    _manager(monkeypatch, ("openrouter", {"default_model": "primary"}))
+    now = clock["now"]
+    until = ISO(now + timedelta(seconds=600))
+    waiting = [
+        {
+            "provider": "openrouter",
+            "model": f"vendor/model-{index:03d}",
+            "until": until,
+            "reason": "rate_limited",
+        }
+        for index in range(60)
+    ]
+    auth_failures = [
+        {"provider": "openrouter", "model": f"bad-{index:03d}", "reason": "auth_failed"}
+        for index in range(45)
+    ]
+    legacy_combined = {
+        "ok": True,
+        "partial": True,
+        "recovery_status": "waiting_cooldown",
+        "steps": {
+            "provider_update": {
+                "ok": True,
+                "waiting_for_cooldown": copy.deepcopy(waiting),
+                "auth_failures": copy.deepcopy(auth_failures),
+            },
+            "model_refresh": {
+                "ok": True,
+                "waiting_for_cooldown": copy.deepcopy(waiting),
+            },
+            "model_testing": {
+                "ok": True,
+                "waiting_for_cooldown": copy.deepcopy(waiting),
+            },
+        },
+    }
+    waits_map = {
+        item["model"]: {"until": until, "reason": "rate_limited"}
+        for item in waiting
+    }
+    provider_blocks = {
+        "openrouter": {
+            "kind": "rate_limited",
+            "reason": "rate_limited",
+            "recorded_at": ISO(now),
+            "until": until,
+        }
+    }
+    legacy_state = mm.default_state("UTC")
+    legacy_state["updated_at"] = ISO(now)
+    legacy_state["jobs"]["provider_update"]["last_result"] = {
+        "ok": True,
+        "waiting_for_cooldown": copy.deepcopy(waiting),
+        "auth_failures": copy.deepcopy(auth_failures),
+    }
+    legacy_state["jobs"]["combined"]["last_result"] = copy.deepcopy(legacy_combined)
+    legacy_state["last_recovery"] = copy.deepcopy(legacy_combined)
+    legacy_state["model_waits"] = {"openrouter": waits_map}
+    legacy_state["provider_blocks"] = copy.deepcopy(provider_blocks)
+    catalog_state = {
+        "schema_version": 1,
+        "updated_at": ISO(now),
+        "catalogs": {
+            "openrouter": {
+                "models": ["vendor/model-000"],
+                "metadata": {},
+                "ever_seen": ["vendor/model-000"],
+                "status": "ok",
+                "updated_at": ISO(now),
+                "last_known_good": {
+                    "models": ["vendor/model-000"],
+                    "metadata": {},
+                    "updated_at": ISO(now),
+                },
+            }
+        },
+    }
+    catalog_raw = json.dumps(catalog_state, separators=(",", ":"), sort_keys=True)
+    legacy_raw = json.dumps(legacy_state, separators=(",", ":"), sort_keys=True)
+    store.documents[mm.DOCUMENT_KEY] = legacy_raw
+    store.documents[mm.CATALOGS_DOCUMENT_KEY] = catalog_raw
+
+    await mm.load()
+    service = mm.get_service()
+    assert store.writes == []
+    snapshot = service.snapshot()
+    provider_result = snapshot["jobs"]["provider_update"]["last_result"]
+    assert len(provider_result["waiting_for_cooldown"]) == mm.MAX_STORED_WAITING
+    assert provider_result["waiting_for_cooldown_count"] == 60
+    assert len(provider_result["auth_failures"]) == mm.MAX_REPORT_PROVIDERS
+    assert provider_result["auth_failures_count"] == 45
+    for step_name in ("provider_update", "model_refresh", "model_testing"):
+        step = snapshot["jobs"]["combined"]["last_result"]["steps"][step_name]
+        assert len(step["waiting_for_cooldown"]) == mm.MAX_STORED_WAITING
+        assert step["waiting_for_cooldown_count"] == 60
+    recovery = snapshot["last_recovery"]
+    assert recovery["ok"] is True
+    assert recovery["recovery_status"] == "waiting_cooldown"
+    assert "waiting_for_cooldown" not in recovery["steps"]["model_testing"]
+    assert recovery["steps"]["model_testing"]["waiting_for_cooldown_count"] == 60
+    assert "auth_failures" not in recovery["steps"]["provider_update"]
+    assert recovery["steps"]["provider_update"]["auth_failures_count"] == 45
+    assert snapshot["model_waits"] == {"openrouter": waits_map}
+    assert snapshot["provider_blocks"] == provider_blocks
+    assert snapshot["catalogs"] == catalog_state["catalogs"]
+    # Live waiting state keeps every wait plus the provider block.
+    live_waiting = service.waiting_snapshot()
+    assert len(live_waiting) == 61
+    assert any(item["model"] == "vendor/model-059" for item in live_waiting)
+
+    ok, _ = await service.update_job("provider_update", enabled=True)
+    assert ok is True
+    assert [key for key, _ in store.writes] == [mm.DOCUMENT_KEY]
+    assert store.documents[mm.CATALOGS_DOCUMENT_KEY] == catalog_raw
+    persisted_raw = store.documents[mm.DOCUMENT_KEY]
+    persisted = json.loads(persisted_raw)
+    persisted_provider = persisted["jobs"]["provider_update"]["last_result"]
+    assert len(persisted_provider["waiting_for_cooldown"]) == mm.MAX_STORED_WAITING
+    assert persisted_provider["waiting_for_cooldown_count"] == 60
+    assert len(persisted_provider["auth_failures"]) == mm.MAX_REPORT_PROVIDERS
+    assert len(
+        persisted["jobs"]["combined"]["last_result"]["steps"]["model_testing"]["waiting_for_cooldown"]
+    ) == mm.MAX_STORED_WAITING
+    assert "waiting_for_cooldown" not in persisted["last_recovery"]["steps"]["model_testing"]
+    assert persisted["last_recovery"]["steps"]["model_testing"]["waiting_for_cooldown_count"] == 60
+    assert persisted["model_waits"] == {"openrouter": waits_map}
+    assert persisted["provider_blocks"] == provider_blocks
+    assert "catalogs" not in persisted
+    assert "last_known_good" not in persisted_raw
+    assert len(persisted_raw.encode("utf-8")) < len(legacy_raw.encode("utf-8"))
+
+    mm.reset_for_tests()
+    await mm.load()
+    reloaded = mm.get_service().snapshot()
+    assert reloaded["last_recovery"]["steps"]["model_testing"]["waiting_for_cooldown_count"] == 60
+    assert len(reloaded["model_waits"]["openrouter"]) == 60
+
+
+@pytest.mark.asyncio
+async def test_recovery_boundary_write_precedes_execution_and_summary_is_compact(env, monkeypatch):
+    store, clock = env
+    statuses = [_status("openrouter")]
+    _setup_discovery(monkeypatch, statuses)
+    _manager(monkeypatch, ("openrouter", {"default_model": "primary"}))
+    service = mm.get_service()
+    await service.update_job("model_testing", enabled=True)
+    await service.update_job("combined", enabled=True)
+    now = clock["now"]
+    expired = ISO(now - timedelta(seconds=1))
+    async with service._lock:
+        for job in ("model_testing", "combined"):
+            service._state["jobs"][job]["next_execution_at"] = ISO(now + timedelta(hours=1))
+        service._state["model_waits"]["openrouter"] = {
+            "vendor/model-000": {"until": expired, "reason": "rate_limited"},
+        }
+        service._state["recovery_due_at"] = expired
+    store.writes.clear()
+
+    actions = await service.take_due(now)
+    assert [action["kind"] for action in actions] == ["recovery"]
+    assert actions[0]["providers"] == ["openrouter"]
+    # The recovery boundary is persisted before any execution work starts.
+    assert len(store.writes) == 1
+    boundary = json.loads(store.writes[-1][1])
+    assert boundary["recovery_due_at"] is None
+    assert "vendor/model-000" in boundary["model_waits"]["openrouter"]
+
+    until = ISO(now + timedelta(seconds=120))
+    waiting = [
+        {
+            "provider": "openrouter",
+            "model": f"vendor/model-{index:03d}",
+            "until": until,
+            "reason": "rate_limited",
+        }
+        for index in range(60)
+    ]
+
+    async def fake_combined(*_args, **_kwargs):
+        return {
+            "ok": True,
+            "partial": False,
+            "workflow": ["provider_update", "model_refresh", "model_testing", "pool_update"],
+            "steps": {
+                "provider_update": {"ok": True, "waiting_for_cooldown": copy.deepcopy(waiting)},
+                "model_refresh": {"ok": True, "waiting_for_cooldown": copy.deepcopy(waiting)},
+                "model_testing": {
+                    "ok": True,
+                    "passed": 1,
+                    "waiting_for_cooldown": copy.deepcopy(waiting),
+                },
+            },
+            "testing_skipped": False,
+            "recovery_status": "healthy",
+        }
+
+    monkeypatch.setattr(service, "_do_combined", fake_combined)
+    await service.execute_actions(actions)
+
+    assert len(store.writes) == 2
+    snapshot = service.snapshot()
+    combined = snapshot["jobs"]["combined"]["last_result"]
+    for step_name in ("provider_update", "model_refresh", "model_testing"):
+        step = combined["steps"][step_name]
+        assert len(step["waiting_for_cooldown"]) == mm.MAX_STORED_WAITING
+        assert step["waiting_for_cooldown_count"] == 60
+    recovery = snapshot["last_recovery"]
+    assert recovery["ok"] is True
+    assert recovery["recovery_status"] == "healthy"
+    assert recovery["source"] == "recovery"
+    assert "waiting_for_cooldown" not in recovery["steps"]["model_testing"]
+    assert recovery["steps"]["model_testing"]["waiting_for_cooldown_count"] == 60
+    persisted = json.loads(store.documents[mm.DOCUMENT_KEY])
+    assert persisted["recovery_due_at"] is None
+    assert len(
+        persisted["jobs"]["combined"]["last_result"]["steps"]["model_testing"]["waiting_for_cooldown"]
+    ) == mm.MAX_STORED_WAITING
+    assert "waiting_for_cooldown" not in persisted["last_recovery"]["steps"]["model_testing"]
+
+
+@pytest.mark.asyncio
+async def test_five_provider_wide_429_failures_quarantine_600s_and_recovery_resumes(
+    env, monkeypatch
+):
+    store, clock = env
+    statuses = [_status("openrouter")]
+    error_step = ("error", [], {"http_status": 429, "retry_after": None})
+    _setup_discovery(
+        monkeypatch,
+        statuses,
+        probe_plans={"openrouter": [_status("openrouter")]},
+        fetch_plans={
+            "openrouter": [error_step] * 5 + [
+                ("ok", _models("openrouter", ["model-a"]), None),
+            ],
+        },
+    )
+    pm = _manager(monkeypatch, ("openrouter", {"default_model": "primary"}))
+    pm.apply_fallback_settings(
+        {"enabled": True, "failure_threshold": 5, "quarantine_seconds": 600}
+    )
+    test_calls = _install_fake_tester(monkeypatch, {("openrouter", "model-a"): "AVAILABLE"})
+    service = mm.get_service()
+    await service.update_job("model_testing", enabled=True)
+    await service.update_job("combined", enabled=True)
+
+    for index in range(5):
+        if index:
+            clock["now"] += timedelta(seconds=61)
+        result = await service.run_manual("model_refresh")
+        provider = result["providers"][0]
+        assert provider["provider"] == "openrouter"
+        assert provider["error_class"] == "rate_limited"
+        assert provider["http_status"] == 429
+
+    health = pm.provider_health_state("openrouter")
+    assert health["state"] == "quarantined"
+    assert health["quarantine_remaining_s"] == 600.0
+    snapshot = service.snapshot()
+    assert snapshot["recovery_due_at"] == ISO(clock["now"] + timedelta(seconds=600))
+    assert test_calls == []
+
+    clock["now"] += timedelta(seconds=599)
+    assert await service.take_due(clock["now"]) == []
+    assert test_calls == []
+
+    clock["now"] += timedelta(seconds=2)
+    actions = await service.take_due(clock["now"])
+    assert [action["kind"] for action in actions] == ["recovery"]
+    assert actions[0]["providers"] == ["openrouter"]
+    await service.execute_actions(actions)
+
+    assert test_calls == [("openrouter", "model-a")]
+    assert pm.provider_health_state("openrouter")["state"] == "healthy"
+    after = service.snapshot()
+    assert after["recovery_due_at"] is None
+    assert after["last_recovery"]["ok"] is True
+    assert after["last_recovery"]["recovery_status"] == "healthy"
+    assert "waiting_for_cooldown" not in after["last_recovery"]["steps"]["model_testing"]
+    persisted = json.loads(store.documents[mm.DOCUMENT_KEY])
+    assert "catalogs" not in persisted
+    assert "waiting_for_cooldown" not in persisted["last_recovery"]["steps"]["model_testing"]
