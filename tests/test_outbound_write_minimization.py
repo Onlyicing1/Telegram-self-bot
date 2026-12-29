@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -711,3 +711,63 @@ async def test_small_settings_unchanged_toggles_do_not_write(monkeypatch):
     finally:
         fallback_settings.reset_for_tests()
         controls.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_maintenance_runtime_bounds_embedded_cooldown_snapshots(monkeypatch):
+    store = _store_fixture(monkeypatch)
+    clock = {"now": datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc)}
+    monkeypatch.setattr(mm, "_now", lambda: clock["now"])
+    monkeypatch.setattr(mm, "_pm", lambda: None)
+    mm.reset_for_tests()
+    try:
+        service = mm.get_service()
+        await service.ensure_loaded()
+        until = (clock["now"] + timedelta(seconds=600)).isoformat()
+        waiting = [
+            {
+                "provider": "openrouter",
+                "model": f"vendor/model-name-{index:03d}",
+                "until": until,
+                "reason": "rate_limited",
+            }
+            for index in range(160)
+        ]
+        async with service._lock:
+            service._state["model_waits"]["openrouter"] = {
+                item["model"]: {"until": until, "reason": "rate_limited"}
+                for item in waiting
+            }
+        await service._record_job_result(
+            "model_testing",
+            {"ok": True, "waiting_for_cooldown": copy.deepcopy(waiting)},
+            clock["now"],
+        )
+        payload = store.writes[-1][1]
+        new_bytes = len(payload.encode("utf-8"))
+        persisted = json.loads(payload)
+        stored_result = persisted["jobs"]["model_testing"]["last_result"]
+        assert len(stored_result["waiting_for_cooldown"]) == mm.MAX_STORED_WAITING
+        assert stored_result["waiting_for_cooldown_count"] == 160
+        assert len(persisted["model_waits"]["openrouter"]) == 160
+
+        # Same runtime state as it would have been serialized before compaction.
+        full_document = copy.deepcopy(persisted)
+        full_document["jobs"]["model_testing"]["last_result"][
+            "waiting_for_cooldown"
+        ] = waiting
+        full_document["jobs"]["model_testing"]["last_result"].pop(
+            "waiting_for_cooldown_count", None
+        )
+        old_bytes = len(
+            json.dumps(
+                full_document, separators=(",", ":"), sort_keys=True
+            ).encode("utf-8")
+        )
+        assert old_bytes - new_bytes > 15_000
+        print(
+            f"MAINTENANCE_COOLDOWN_SNAPSHOT waiting=160 old_bytes={old_bytes} "
+            f"new_bytes={new_bytes} saved_bytes={old_bytes - new_bytes}"
+        )
+    finally:
+        mm.reset_for_tests()

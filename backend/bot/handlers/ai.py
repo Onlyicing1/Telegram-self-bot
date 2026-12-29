@@ -2177,8 +2177,11 @@ def _maint_result_lines(job: str, result: dict | None, limit: int = 12) -> list[
         else:
             lines.append("Completed.")
     waiting = result.get("waiting_for_cooldown") or []
-    if waiting:
-        lines.append(f"Waiting for cooldown · {len(waiting)}")
+    waiting_count = result.get("waiting_for_cooldown_count")
+    if not isinstance(waiting_count, int) or isinstance(waiting_count, bool):
+        waiting_count = len(waiting)
+    if waiting_count:
+        lines.append(f"Waiting for cooldown · {waiting_count}")
     return lines[:limit]
 
 

@@ -75,6 +75,11 @@ MAX_EVER_SEEN = 1200
 MAX_CHANGE_LIST = 50
 MAX_WAIT_MODELS = 500
 MAX_REPORT_PROVIDERS = 30
+#: Bounded historical cooldown snapshots inside ``last_result``. The full
+#: canonical cooldown state lives in ``model_waits`` and ``waiting_snapshot()``;
+#: storing the whole list in every result (and again in combined steps and
+#: ``last_recovery``) repeated tens of kilobytes on each runtime write.
+MAX_STORED_WAITING = 10
 
 _DEFAULT_SCHEDULES: dict[str, dict[str, Any]] = {
     "provider_update": {"kind": "daily", "hour": 3, "minute": 0},
@@ -318,6 +323,39 @@ def _bound_list(values: Any, limit: int = MAX_CHANGE_LIST, chars: int = 200) -> 
         if len(out) >= limit:
             break
     return out
+
+
+def _compact_result_for_storage(result: Any) -> dict[str, Any]:
+    """Bound duplicated cooldown snapshots in a persisted job result.
+
+    The returned result of a live run is unchanged. Only the copy stored in
+    ``last_result`` / ``last_recovery`` keeps a bounded prefix of
+    ``waiting_for_cooldown`` and records the full count separately. The full
+    live cooldown list remains owned by ``model_waits`` and
+    ``waiting_snapshot()``, so no cooldown or recovery decision depends on the
+    stored historical snapshot.
+    """
+    if not isinstance(result, dict):
+        return {}
+    stored = copy.deepcopy(result)
+
+    def _compact_entry(entry: dict[str, Any]) -> None:
+        waiting = entry.get("waiting_for_cooldown")
+        if isinstance(waiting, list) and len(waiting) > MAX_STORED_WAITING:
+            entry["waiting_for_cooldown"] = waiting[:MAX_STORED_WAITING]
+            entry["waiting_for_cooldown_count"] = len(waiting)
+        auth = entry.get("auth_failures")
+        if isinstance(auth, list) and len(auth) > MAX_REPORT_PROVIDERS:
+            entry["auth_failures"] = auth[:MAX_REPORT_PROVIDERS]
+            entry["auth_failures_count"] = len(auth)
+
+    _compact_entry(stored)
+    steps = stored.get("steps")
+    if isinstance(steps, dict):
+        for step in steps.values():
+            if isinstance(step, dict):
+                _compact_entry(step)
+    return stored
 
 
 def _normalize_job(raw: Any, job: str, tz_name: str) -> dict[str, Any]:
@@ -2244,7 +2282,7 @@ class ModelMaintenanceService:
         async with self._lock:
             jobs = self._state["jobs"]
             jobs[job]["last_execution_at"] = _iso(now)
-            jobs[job]["last_result"] = copy.deepcopy(result)
+            jobs[job]["last_result"] = _compact_result_for_storage(result)
             if job == "combined" and consumed:
                 steps = result.get("steps") if isinstance(result.get("steps"), dict) else {}
                 for other in consumed:
@@ -2252,14 +2290,14 @@ class ModelMaintenanceService:
                         continue
                     step = steps.get(other) if isinstance(steps, dict) else None
                     if isinstance(step, dict):
-                        stored = copy.deepcopy(step)
+                        stored = _compact_result_for_storage(step)
                         stored["via"] = "combined"
                     else:
                         stored = {"ok": bool(result.get("ok")), "via": "combined"}
                     jobs[other]["last_execution_at"] = _iso(now)
                     jobs[other]["last_result"] = stored
             if recovery:
-                self._state["last_recovery"] = copy.deepcopy(result)
+                self._state["last_recovery"] = _compact_result_for_storage(result)
             self._recompute_recovery_due_locked(now)
             if persist:
                 return await self._persist_locked()

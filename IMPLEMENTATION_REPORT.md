@@ -475,3 +475,158 @@ environment or deployment settings were changed.
 - Migration adds one catalog-document read at startup and one catalog write on
   the first persistence after upgrade. Routine runtime-only cycles write only
   `ai_model_maintenance:v1`; actual catalog changes add one catalog write.
+
+## 12. Consolidated outbound-bandwidth audit and cooldown-snapshot fix (2026-12-29)
+
+### 12.1 Base, safety and scope
+
+- Pass base: `90a05418aa3811bfd6056841a26554de46993f3f` on `origin/main`,
+  fetched explicitly (the repository has no configured fetch refspec for
+  `origin`) and checked out in a separate clean linked worktree
+  `.work-egress-audit` on branch `audit/outbound-bandwidth`. The primary
+  workspace stayed dirty on its own branch and was not reset, cleaned,
+  rebased or edited.
+- No schema change, migration, environment change, deployment, scheduler
+  cadence change, keepalive change, retry-ownership change, governor
+  fail-closed change or `DATABASE_ARCHITECTURE.md` access occurred.
+
+### 12.2 Known investigation target: why production `bot_settings` POSTs are
+about 23.9 KB while the catalog fixture predicts 807 bytes
+
+`bot_settings` is a key/value table holding several independent JSON documents.
+The 807-byte fixture in section 11 measured only
+`default_state()` serialized without `catalogs`: its `jobs[*].last_result` is
+`{}`, `model_waits` is `{}` and `provider_blocks` is `{}`.
+
+After a Maintenance job runs, the same `ai_model_maintenance:v1` runtime
+document still contains no catalogs, but it contains full cooldown snapshots
+inside every stored result:
+
+- `backend/ai/model_maintenance.py::_waiting_cooldown_entries` returns up to
+  `MAX_WAIT_MODELS = 500` entries, each with `provider`, `model`, `until` and
+  `reason` (about 115–150 serialized bytes for typical model ids).
+- `_do_provider_update`, `_do_model_refresh` and `_do_model_testing` embed that
+  complete list as `waiting_for_cooldown` in their returned result;
+  `_apply_test_results` also embeds an uncapped `auth_failures` list (one entry
+  per failing model, not per provider) and `skipped_providers` is capped only at
+  30 entries.
+- `_record_job_result` deep-copies the complete result into
+  `jobs[job].last_result`; for `combined`, it also copies each full step into
+  the consumed job's `last_result` and stores the complete combined result in
+  `last_recovery`. The canonical cooldown map `model_waits` is already stored
+  separately, so each active wait can be serialized up to five times: once in
+  `model_waits`, once in the job result, twice inside `combined.last_result.steps`
+  and once in `last_recovery`.
+- Every `_persist_locked` call resends the whole runtime document. A scheduler
+  boundary advance (`take_due`, before execution) and result persistence
+  (`_record_job_result`) are two writes per cycle; other job edits also rewrite
+  the last result.
+
+Measured offline with the real serializer (`separators=(",",":")`,
+`sort_keys=True`): with a minimal job state and 160 `rate_limited` waits, the
+runtime document is **23,703 bytes** (waiting list 18,881 bytes, canonical
+`model_waits` 4,576 bytes, baseline and fields 246 bytes); 200 waits produce
+28,423 bytes. With the full four-job default schedule state the same 160-wait
+fixture is **30,049 bytes**. This reproduces the observed ~23.9 KB payload
+size without any catalog bytes. The production fixture difference is therefore
+not a catalog leak but an empty-cooldown/empty-result fixture: the catalog split
+worked for catalogs, while the runtime document still grew with duplicated
+result snapshots. Branch/function attribution is exact for the runtime document;
+the supplied production logs do not include the `bot_settings.key`, so an
+independent `ai_chat_interaction_requests:v1` write (a compact single-record
+fixture is 24,694 bytes for a 4,096-byte prompt plus a 20,000-byte answer; Edit
+attach measured 28,826 bytes) cannot be distinguished per request from size
+alone. No interaction record state was removed in this pass.
+
+### 12.3 Implemented optimizations
+
+Changed files:
+
+- `backend/ai/model_maintenance.py`: added `MAX_STORED_WAITING = 10` and
+  `_compact_result_for_storage`. Persisted `last_result`, combined
+  `last_result.steps` copies, consumed-job `last_result` copies and
+  `last_recovery` now keep at most 10 `waiting_for_cooldown` entries and record
+  the full count in `waiting_for_cooldown_count`; `auth_failures` is bounded to
+  `MAX_REPORT_PROVIDERS` with `auth_failures_count`. The live `model_waits` map,
+  `waiting_snapshot()`, recovery/quarantine decisions and the complete result
+  returned by `run_manual` are unchanged. Legacy documents remain readable.
+- `backend/bot/handlers/ai.py::_maint_result_lines`: displays
+  `Waiting for cooldown · <full count>` from `waiting_for_cooldown_count` when
+  present, falling back to the list length for legacy/truncated-free results.
+- `tests/test_model_maintenance.py`: added regression tests for a real
+  `provider_update` run with 60 cooldown entries (live state and returned result
+  keep 60, stored/restored snapshot keeps 10 plus count, panel still shows 60)
+  and for combined/consumed/`last_recovery` nested copies with `auth_failures`
+  bounded without mutating the live result.
+- `tests/test_outbound_write_minimization.py`: added a serialized measurement
+  test with 160 cooldown waits: **old 33,550 bytes -> new 15,883 bytes**
+  (17,667 bytes saved, 52.7%) with long model names; with the full
+  default-state short-name script the measured runtime document drops
+  **30,049 -> 14,032 bytes** (16,017 bytes saved, 53.3%). Canonical
+  `model_waits` remains complete. These are offline fixture numbers, not live
+  Render measurements.
+
+### 12.4 Complete outbound-surface audit findings
+
+Measured values come from deterministic fixtures; estimates are marked.
+Every row is present on base `90a0541` unless stated.
+
+| # | Finding, source and execution path | Trigger frequency and evidence | Cost (measured/estimated) | Expected savings, confidence, regression risk |
+|---|---|---|---|---|
+| 1 | Generic `bot_settings` write: `backend/db/client.py::_bot_settings_put_sync` uses atomic `.upsert(on_conflict="key")` and a seeded known-value cache. | Every settings-document write; `tests/test_outbound_write_minimization.py` and `test_supabase_bandwidth_hotspots.py` show unchanged writes 0 requests and one small change 1 upsert. | One small payload per actual change; unrelated large keys untouched (measured 52-byte key change, 104-byte body). | Already optimized in `0ae2f74`/`732a6a1`; no further change. High confidence; low risk. |
+| 2 | Maintenance runtime duplication: `backend/ai/model_maintenance.py::_do_*` -> result `waiting_for_cooldown` -> `_record_job_result` (`last_result`, combined steps, consumed steps, `last_recovery`), plus unbounded `auth_failures`. | Each scheduled boundary advance and job result persistence; reproduced with 60/160 waits in new tests. | Measured 30,049-byte runtime doc (160 waits, full default jobs); 160-wait long-name fixture 33,550 bytes before this pass. | **Implemented batch:** bound stored snapshots to 10 entries plus count and auth list to 30; measured 30,049 -> 14,032 / 33,550 -> 15,883; live state kept. High confidence; low risk (persisted report only). |
+| 3 | Catalog split: `_catalog_signature` ignores timestamps, `_persist_locked` writes split catalog only on semantic change; runtime excludes catalogs. | Catalog refresh cycles; `test_catalog_document_written_only_on_semantic_catalog_change` shows 1 write for 3 refreshes, 2nd only on added model. | Legacy 48,741 bytes; catalog doc 47,995 bytes; runtime baseline 807 bytes; no catalog bytes on runtime writes. | Split is effective for catalogs; verified tests. No further change; retained as prerequisite for #2. High confidence; low risk. |
+| 4 | Canonical maintenance cooldown state: `model_waits` in `_state`, `_active_skip_pairs`, `_recompute_recovery_due_locked`, `waiting_snapshot`. | Every scheduled/manual test run and recovery decision; tests assert wait/retry/quarantine persistence. | Up to 500 waits/provider; measured 4,576 bytes for 160 short waits; required for correctness. | Must not be removed; no change. High confidence; risk of weakening cooldown if changed. |
+| 5 | Interaction registry: `backend/ai/chat_interaction.py::_render_document`, `_storage_record`, `register_request`, `update_request`; full 100-record document rewritten for every lifecycle transition and follow-up update. | Every AI interaction register/status/helper-sent/running/delivering/completed/closed/dismiss and each follow-up; `test_supabase_bandwidth_hotspots.py` and `test_outbound_write_minimization.py` measure writes/no-op. | Compact single Replace fixture 24,694 bytes doc / ~24.8 KB body (4,096 prompt + 20,000 answer); Edit attach fixture 28,826 bytes; full raw `response_text` and rendered chunks are both required when different. | No safe low-risk shrink found without dropping required follow-up/restore state or splitting storage keys; left unchanged. High confidence in cost; high regression risk if truncated. |
+| 6 | Test snapshot: `backend/ai/test_snapshot.py::build_snapshot/save_snapshot/_fitted`; complete snapshots written only when complete and semantically changed, 512 KB hard cap. | One write per changed complete Test Modules run; dedup fixture shows repeated identical snapshot 0 writes. | Measured 53,132 bytes for 140 models; bounded at 512 KB; partial runs save none. | Required for Test Modules result/history; no proven safe reduction without removing results. No change. High confidence; high risk. |
+| 7 | Candidate pool: `backend/ai/candidate_pool.py::publish` writes complete bounded feed (`ai_model_candidates:v1`) after complete runs. | Complete Test Modules/refresh-test results; not a periodic poll. | Bounded 32 providers × 256 models; typically a few KB; `published_at` refreshes restore freshness. | No change; dedup would stale the 24 h restore contract. High confidence; low-risk skip. |
+| 8 | TaskScheduler wakes: `backend/ai/task_scheduler.py::run_once` reads retries + `next_run_hint_state`; skips `list_due_tasks` only when hint is known future/empty. `WAKE_INTERVAL_SECONDS=60`. | Every scheduler wake (~2,880/day); `test_task_scheduler_next_hint.py` verifies 2 reads per idle wake and no skipped retries. | 2 repository reads/wake (~5,760 rows/day estimated, small response); due sweep only on due/unknown hint. | Already optimized in `0ae2f74`; further reduction needs cadence change (protected). No change. High confidence; low risk. |
+| 9 | ProfileScheduler minute tick: `backend/profile/scheduler.py::_cron_loop` / `ProfileEngine.updater` reads bio/username state each active minute; dedups unchanged rendered profile; inactive engine is unregistered. | Every minute while an engine is active (~1,440 reads/day per active profile field); `ProfileEngine` tests. | Small `bio_state`/`username_state` rows (measured production endpoint counts in section 3; source unchanged). | Required for inactive detection and unchanged-value dedup; no change. High confidence; risk of profile drift if cached. |
+| 10 | Dashboard polling: `src/App.tsx::loadOverview` calls `api.saves()` + `api.bio()` every 30 s; `loadLogs` only while Logs tab active. | 2 API requests/30 s while dashboard open (~5,760/day); logs 1/30 s only on tab. | `/api/saves` limit 50 + bio row; responses small (not measured live); optional `dashboard_reads` control can turn both off fail-closed. | None without changing UI freshness or polling cadence; no change. High confidence; low risk. |
+| 11 | Provider HTTP lifecycle: `backend/ai/providers/openai_compat.py` and `gemini.py` lazily cache one `httpx.AsyncClient` per provider (TLS/connection reuse across calls); `shutdown` only drops reference. `model_discovery.py` creates a fresh async client per discovery fetch. | Provider chat calls reuse connections; discovery fetches run per provider refresh (default 6 h + manual/recovery), not per message. | Discovery TLS setup per refresh is small/rare; no retry loop in provider (single attempt; manager owns fallback). | No change; sharing discovery client would need explicit close/lifecycle management and saves only rare handshakes. Medium confidence; low value; low risk to leave. |
+| 12 | Provider fallback/retry probes: `ProviderManager` owns bounded attempt/fallback; maintenance skip pairs and cooldown/recovery avoid retesting quarantined/auth-blocked models. | Each AI request fallback and maintenance test cycle; tests cover 429 escalation, quarantine skip, auth no-auto-retry, recovery-only testing. | No extra user-triggered polling; maintenance now persists smaller result snapshots. | Retry ownership and fail-closed behavior preserved; no change. High confidence; high risk if changed. |
+| 13 | Telegram MTProto/keepalive/media: `backend/helper/client.py` and `backend/bot/client.py` instrument `Connection` via `egress.telegram_connection_class`; `backend/runtime/telethon_traffic.py` wraps stream send/recv; upload/download hooks count payload. Keepalive/reconnect unchanged. | Continuous self/helper connections; media uploads/downloads only for actual media operations. | Stream counters count encoded frames (send/recv), not TCP/TLS/DNS/retransmissions or bytes buffered at close; payload counters count file payload only. | No connectivity/keepalive change. Instrumentation blind spots documented below; no change needed for bandwidth. High confidence; must not touch keepalive. |
+| 14 | Supabase Storage: AED `store_media_snapshot` (downloads Telegram media, reserves bytes, uploads object) and `_delete_media_object`; appearance `_upload_sync` reserves bytes and records exact upload, `_delete_sync` removes objects; downloads/list via Storage API. | Only archive/appearance actions; no polling. Uploads are governed by `outbound_bandwidth_service` pre-transfer. | Object payload measured by reservation/record for uploads; Storage `remove`/`list`/`download` have no HTTP-hook attribution (see #16). | No change; deletions/listing are required maintenance actions, not recurring traffic. High confidence; risk of breaking archive if altered. |
+| 15 | Outbound bandwidth governor / emergency: `outbound_bandwidth_service.reserve_outbound_bytes` and `_reserve_locked` do read-before-reserve, update, then read-after-confirm on `panel_settings.outbound_bandwidth_state`; `egress_emergency` admission only peeks at governor state and env, no second ledger. | Every governed non-text upload transfer; not per message/poll. | Each reservation ~3 `panel_settings` REST operations (load, update, confirm) plus policy reads; small JSON state; fail-closed. | Protected fail-closed contract; no caching/removal. No change. High confidence; high risk if weakened. |
+| 16 | Egress attribution coverage: `egress_attribution` hooks PostgREST httpx client, provider/discovery/TTS/STT/Render httpx clients, Telegram connection classes and ASGI responses; counters opt-in (`RENDER_EGRESS_ATTRIBUTION=1`), flush on existing heartbeat. | Only when enabled; all counters bounded/process-local. | Blind spots: Supabase Storage SDK requests (no event hooks installed in `db/transport.py`/Storage client; only explicit call-site records cover some uploads), MTProto TCP/TLS/DNS/retransmit/wire overhead, protocol tag/obfuscation-header bytes, kernel-buffered bytes at close; unmeasured operation counters exist. | No extra timer or network added; gaps reported for future instrumentation. No change. High confidence in gaps; low risk. |
+| 17 | Small durable settings: `fallback_settings.update`, `optional_traffic_service.set_enabled`, `content_language`, `chat_modes` writes only on real changes. | Settings toggles/language/mode changes only; fixtures show unchanged toggles 0 writes and sub-1 KB documents. | <1 KB per change; no periodic writes. | Already optimized/compact; no change. High confidence; low risk. |
+| 18 | Legacy AED shard persistence: `backend/db/client.py::_aed_save_shards_sync` still does per-changed-shard select then update/insert (bypasses known-value atomic upsert); dedicated tables are the normal mode after the migration probe. | Only pre-migration legacy shard mode and actual changed archive rows; 1 changed shard per append. | Measured 170-row fixture: one changed shard/45,565 bytes vs old 2 shards/173,139 bytes. | No change needed for dedicated-table deployments; legacy path is bounded and already single-shard; high confidence, low risk to leave. |
+
+### 12.5 Tests and results
+
+- Focused: `PYTHONPATH=/tmp/pydeps3:. python3 -m pytest -q
+  tests/test_model_maintenance.py tests/test_outbound_write_minimization.py
+  -p no:cacheprovider` -> **49 passed** (including 3 new regression tests).
+- Related suites command (maintenance, outbound write minimization, Supabase
+  bandwidth hotspots, task scheduler/next hint, egress attribution/ASGI,
+  outbound governor, bandwidth panel, interaction/auto-delete): **295 passed,
+  2 failed** in the combined run; both failures are pre-existing interaction
+  follow-up tests (`test_answer_is_wrong_actual_callback_payload_runs_correction_and_edits_same_message`
+  and `test_followup_duplicate_click_is_ignored_while_ai_request_is_running`).
+  Running `tests/test_chat_interaction_modes.py` alone -> **72 passed**; the
+  failures are cross-suite test-isolation noise and not caused by this batch
+  (no interaction files changed).
+- Full tracked suite: `PYTHONPATH=/tmp/pydeps3:. python3 -m pytest -q
+  -p no:cacheprovider` -> **9,061 passed, 27 skipped, 5 warnings in 220.82 s**,
+  exit 0 (was 9,058 passed before the 3 new tests).
+- `PYTHONPATH=/tmp/pydeps3:. python3 -m compileall -q backend tests` -> exit 0;
+  `git diff --check` -> exit 0.
+
+These are offline fixture and source-level results; no live Render,
+Supabase, Telegram or provider measurement was performed.
+
+### 12.6 Remaining unknowns and verification gaps
+
+- Production logs supplied with the task do not include `bot_settings.key`, so
+  the exact per-request split between `ai_model_maintenance:v1` and
+  `ai_chat_interaction_requests:v1` cannot be proven from source alone. The
+  23.9 KB target is reproduced exactly by the maintenance runtime cooldown
+  duplication (section 12.2) and that is what this batch bounds; the compact
+  interaction document remains a separate ~24 KB candidate requiring key-level
+  production attribution before any state-removal tradeoff is considered.
+- No post-deploy bandwidth reduction is claimed. A production comparison after
+  deployment should show smaller `ai_model_maintenance:v1` bodies whenever
+  model waits exist; `waiting_for_cooldown_count` and the live
+  `waiting_snapshot()` preserve UI and cooldown behavior.
+- No Render deployment, Supabase schema/migration/RPC change, scheduler cadence
+  change, or `DATABASE_ARCHITECTURE.md` edit was made.

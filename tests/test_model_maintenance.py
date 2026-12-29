@@ -1840,3 +1840,127 @@ async def test_cancelled_scheduled_execution_keeps_runtime_only_persistence(env,
     for _key, payload in store.writes:
         assert "catalogs" not in json.loads(payload)
         assert len(payload.encode("utf-8")) < 3000
+
+
+@pytest.mark.asyncio
+async def test_provider_update_bounds_stored_cooldown_snapshot_but_keeps_live_state(
+    env, monkeypatch
+):
+    store, clock = env
+    statuses = [_status("openrouter")]
+    _setup_discovery(
+        monkeypatch,
+        statuses,
+        probe_plans={"openrouter": [_status("openrouter")]},
+    )
+    service = mm.get_service()
+    await service.ensure_loaded()
+    until = ISO(clock["now"] + timedelta(seconds=600))
+    waits = {
+        f"vendor/model-{index:03d}": {"until": until, "reason": "rate_limited"}
+        for index in range(60)
+    }
+    async with service._lock:
+        service._state["model_waits"]["openrouter"] = copy.deepcopy(waits)
+
+    result = await service.run_manual("provider_update")
+    assert len(result["waiting_for_cooldown"]) == 60
+    assert len(service.waiting_snapshot()) == 60
+    assert service.snapshot()["model_waits"]["openrouter"] == waits
+
+    stored = service.snapshot()["jobs"]["provider_update"]["last_result"]
+    assert len(stored["waiting_for_cooldown"]) == mm.MAX_STORED_WAITING
+    assert stored["waiting_for_cooldown_count"] == 60
+    persisted = json.loads(store.documents[mm.DOCUMENT_KEY])
+    persisted_result = persisted["jobs"]["provider_update"]["last_result"]
+    assert len(persisted_result["waiting_for_cooldown"]) == mm.MAX_STORED_WAITING
+    assert persisted_result["waiting_for_cooldown_count"] == 60
+    assert len(persisted["model_waits"]["openrouter"]) == 60
+
+    mm.reset_for_tests()
+    await mm.load()
+    restored = mm.get_service()
+    assert len(restored.waiting_snapshot()) == 60
+    restored_result = restored.snapshot()["jobs"]["provider_update"]["last_result"]
+    assert len(restored_result["waiting_for_cooldown"]) == mm.MAX_STORED_WAITING
+    assert restored_result["waiting_for_cooldown_count"] == 60
+
+    from backend.bot.handlers import ai as ai_handler
+
+    lines = ai_handler._maint_result_lines("provider_update", restored_result, limit=50)
+    assert "Waiting for cooldown · 60" in lines
+    print(
+        f"MAINTENANCE_WAITING_SNAPSHOT live=60 stored="
+        f"{len(restored_result['waiting_for_cooldown'])} "
+        f"runtime_bytes={len(store.documents[mm.DOCUMENT_KEY].encode('utf-8'))}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_combined_stored_result_bounds_nested_copies_without_mutating_result(env):
+    store, clock = env
+    service = mm.get_service()
+    await service.ensure_loaded()
+    until = ISO(clock["now"] + timedelta(seconds=600))
+    waiting = [
+        {
+            "provider": "openrouter",
+            "model": f"vendor/model-{index:03d}",
+            "until": until,
+            "reason": "rate_limited",
+        }
+        for index in range(60)
+    ]
+    auth_failures = [
+        {"provider": "openrouter", "model": f"bad-{index:03d}", "reason": "auth_failed"}
+        for index in range(45)
+    ]
+    result = {
+        "ok": True,
+        "partial": True,
+        "recovery_status": "waiting_cooldown",
+        "steps": {
+            "provider_update": {
+                "ok": True,
+                "waiting_for_cooldown": copy.deepcopy(waiting),
+                "auth_failures": copy.deepcopy(auth_failures),
+            },
+            "model_refresh": {
+                "ok": True,
+                "waiting_for_cooldown": copy.deepcopy(waiting),
+            },
+            "model_testing": {
+                "ok": True,
+                "waiting_for_cooldown": copy.deepcopy(waiting),
+            },
+        },
+    }
+    await service._record_job_result(
+        "combined",
+        result,
+        clock["now"],
+        consumed=["provider_update", "model_refresh", "model_testing"],
+        recovery=True,
+    )
+    # The live return value must retain the full report.
+    assert len(result["steps"]["model_testing"]["waiting_for_cooldown"]) == 60
+    assert len(result["steps"]["provider_update"]["auth_failures"]) == 45
+
+    snapshot = service.snapshot()
+    combined = snapshot["jobs"]["combined"]["last_result"]
+    for step_name in ("provider_update", "model_refresh", "model_testing"):
+        step = combined["steps"][step_name]
+        assert len(step["waiting_for_cooldown"]) == mm.MAX_STORED_WAITING
+        assert step["waiting_for_cooldown_count"] == 60
+        stored_step = snapshot["jobs"][step_name]["last_result"]
+        assert len(stored_step["waiting_for_cooldown"]) == mm.MAX_STORED_WAITING
+        assert stored_step["waiting_for_cooldown_count"] == 60
+    provider_step = combined["steps"]["provider_update"]
+    assert len(provider_step["auth_failures"]) == mm.MAX_REPORT_PROVIDERS
+    assert provider_step["auth_failures_count"] == 45
+    recovery_step = snapshot["last_recovery"]["steps"]["model_testing"]
+    assert len(recovery_step["waiting_for_cooldown"]) == mm.MAX_STORED_WAITING
+    assert recovery_step["waiting_for_cooldown_count"] == 60
+    persisted = json.loads(store.documents[mm.DOCUMENT_KEY])
+    assert "catalogs" not in persisted
+    assert len(persisted["last_recovery"]["steps"]["model_testing"]["waiting_for_cooldown"]) == mm.MAX_STORED_WAITING
