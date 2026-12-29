@@ -1,8 +1,11 @@
 """Automatic and manual Model Maintenance (provider update, refresh, testing).
 
-One durable ``bot_settings`` JSON document (``ai_model_maintenance:v1``) owns
-the schedules, last results, last-known-good catalogs and cooldown waits —
-no schema change, no second scheduler and no second model tester. Execution is
+Durable ``bot_settings`` JSON documents own the maintenance state:
+``ai_model_maintenance:v1`` holds the frequently changing schedules, results,
+provider blocks and cooldown waits, while ``ai_model_maintenance_catalogs:v1``
+holds the large provider catalogs and last-known-good copies. Legacy combined
+documents are still readable and are migrated without losing catalogs. No
+schema change, no second scheduler and no second model tester. Execution is
 driven by the existing durable ``TaskScheduler`` wake loop: it asks this
 service for due work, launches ONE tracked background execution, and this
 service keeps hard single-flight claims so a manual click, a scheduled run and
@@ -49,6 +52,7 @@ from backend.db import client as db_client
 logger = logging.getLogger(__name__)
 
 DOCUMENT_KEY = "ai_model_maintenance:v1"
+CATALOGS_DOCUMENT_KEY = "ai_model_maintenance_catalogs:v1"
 SCHEMA_VERSION = 1
 
 JOB_IDS = ("provider_update", "model_refresh", "model_testing", "combined")
@@ -118,6 +122,18 @@ def _valid_tz(name: Any) -> str:
 
 def default_timezone() -> str:
     return _valid_tz(os.getenv("TZ", "")) or _valid_tz("Asia/Tehran") or "UTC"
+
+
+def _strip_timestamps(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _strip_timestamps(item)
+            for key, item in value.items()
+            if key != "updated_at"
+        }
+    if isinstance(value, list):
+        return [_strip_timestamps(item) for item in value]
+    return value
 
 
 def _normalize_int(value: Any, low: int, high: int) -> int | None:
@@ -458,6 +474,8 @@ class ModelMaintenanceService:
         self._active = ""
         self._recovery_inflight = False
         self._last_persisted_signature: str | None = None
+        self._last_persisted_catalog_signature: str | None = None
+        self._catalog_load_failed = False
 
     # ── persistence / snapshot ──
 
@@ -467,6 +485,8 @@ class ModelMaintenanceService:
         self._active = ""
         self._recovery_inflight = False
         self._last_persisted_signature = None
+        self._last_persisted_catalog_signature = None
+        self._catalog_load_failed = False
 
     def is_loaded(self) -> bool:
         return self._loaded
@@ -501,16 +521,54 @@ class ModelMaintenanceService:
                     logger.warning("MODEL_MAINTENANCE load_invalid_json")
                 self._state = _normalize_state(parsed)
                 loaded_valid = parsed is not None
-            elif readable:
-                self._state = default_state()
             else:
                 self._state = default_state()
+            legacy_catalogs = self._state.get("catalogs")
+            if not isinstance(legacy_catalogs, dict):
+                legacy_catalogs = {}
+            try:
+                catalog_raw, catalog_readable = await db_client.settings_document_state(
+                    CATALOGS_DOCUMENT_KEY
+                )
+            except Exception as exc:  # noqa: BLE001 — read failure keeps legacy data
+                logger.warning(
+                    "MODEL_MAINTENANCE catalog_load_failed error=%s", type(exc).__name__
+                )
+                catalog_raw, catalog_readable = None, False
+            self._catalog_load_failed = not catalog_readable
+            catalog_valid = False
+            if catalog_readable and catalog_raw:
+                try:
+                    catalog_parsed = json.loads(catalog_raw)
+                except (TypeError, ValueError):
+                    catalog_parsed = None
+                    logger.warning("MODEL_MAINTENANCE catalog_load_invalid_json")
+                if isinstance(catalog_parsed, dict) and isinstance(
+                    catalog_parsed.get("catalogs"), dict
+                ):
+                    self._state["catalogs"] = copy.deepcopy(catalog_parsed["catalogs"])
+                    catalog_valid = True
+            if not catalog_valid and not isinstance(self._state.get("catalogs"), dict):
+                self._state["catalogs"] = {}
             self._loaded = True
             self._active = ""
             self._recovery_inflight = False
             self._last_persisted_signature = (
                 self._state_signature() if loaded_valid else None
             )
+            if catalog_valid:
+                self._last_persisted_catalog_signature = self._catalog_signature()
+            elif catalog_readable and catalog_raw:
+                # A stored catalog document that could not be parsed is not
+                # trusted as persisted; a later write replaces it.
+                self._last_persisted_catalog_signature = None
+            elif catalog_readable:
+                # Missing split document: migrate only when legacy catalogs exist.
+                self._last_persisted_catalog_signature = (
+                    None if legacy_catalogs else self._catalog_signature()
+                )
+            else:
+                self._last_persisted_catalog_signature = None
             summary = self._state
         logger.info(
             "MODEL_MAINTENANCE loaded readable=%s jobs_enabled=%d recovery_due=%s",
@@ -527,19 +585,64 @@ class ModelMaintenanceService:
 
     def _state_signature(self) -> str:
         document = copy.deepcopy(self._state)
+        document.pop("catalogs", None)
         document.pop("updated_at", None)
         document["schema_version"] = SCHEMA_VERSION
         return json.dumps(document, separators=(",", ":"), sort_keys=True, default=str)
 
+    def _catalog_signature(self) -> str:
+        catalogs = self._state.get("catalogs")
+        return json.dumps(
+            _strip_timestamps(catalogs if isinstance(catalogs, dict) else {}),
+            separators=(",", ":"),
+            sort_keys=True,
+            default=str,
+        )
+
     def _document(self) -> str:
         self._state["updated_at"] = _iso(_now())
         document = copy.deepcopy(self._state)
+        document.pop("catalogs", None)
         document["schema_version"] = SCHEMA_VERSION
+        return json.dumps(document, separators=(",", ":"), sort_keys=True, default=str)
+
+    def _catalog_document(self) -> str:
+        catalogs = self._state.get("catalogs")
+        document = {
+            "schema_version": SCHEMA_VERSION,
+            "updated_at": _iso(_now()),
+            "catalogs": copy.deepcopy(catalogs if isinstance(catalogs, dict) else {}),
+        }
         return json.dumps(document, separators=(",", ":"), sort_keys=True, default=str)
 
     async def _persist_locked(self) -> bool:
         signature = self._state_signature()
-        if signature == self._last_persisted_signature:
+        catalog_signature = self._catalog_signature()
+        runtime_dirty = signature != self._last_persisted_signature
+        catalog_dirty = catalog_signature != self._last_persisted_catalog_signature
+        if not runtime_dirty and not catalog_dirty:
+            return True
+        if catalog_dirty and self._catalog_load_failed:
+            logger.warning("MODEL_MAINTENANCE catalog_load_unavailable")
+            return False
+        if catalog_dirty:
+            # Catalog persistence must land before the runtime write drops the
+            # legacy embedded copy, so a failure can never lose catalogs.
+            catalog_payload = self._catalog_document()
+            try:
+                saved = await db_client.settings_document_write(
+                    CATALOGS_DOCUMENT_KEY, catalog_payload
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "MODEL_MAINTENANCE catalog_write_failed error=%s", type(exc).__name__
+                )
+                return False
+            if not saved:
+                logger.warning("MODEL_MAINTENANCE catalog_write_refused")
+                return False
+            self._last_persisted_catalog_signature = catalog_signature
+        if not runtime_dirty:
             return True
         payload = self._document()
         try:

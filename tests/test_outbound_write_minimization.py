@@ -485,17 +485,27 @@ async def test_maintenance_unchanged_large_state_zero_writes_and_restart(monkeyp
         assert ok is True
         assert store.writes == []
         await service._persist_locked()
-        assert store.writes == []
+        # Legacy combined document migrates the catalog section once.
+        assert len(store.writes) == 1
+        assert store.writes[0][0] == mm.CATALOGS_DOCUMENT_KEY
+        catalog_bytes = len(store.writes[0][1].encode("utf-8"))
+        catalog_saved = store.writes[0][1]
 
         changed = {"kind": "hours", "every": 12, "timezone": "UTC"}
         ok, _ = await service.update_job("model_refresh", schedule=changed)
-        assert ok is True and len(store.writes) == 1
-        changed_bytes = len(store.writes[0][1].encode("utf-8"))
+        assert ok is True and len(store.writes) == 2
+        assert store.writes[1][0] == mm.DOCUMENT_KEY
+        changed_bytes = len(store.writes[1][1].encode("utf-8"))
+        runtime_after_migration = json.loads(store.writes[1][1])
+        assert "catalogs" not in runtime_after_migration
+        assert "openrouter/model-0000" not in store.writes[1][1]
+        assert changed_bytes < 2_000
+        assert store.docs[mm.CATALOGS_DOCUMENT_KEY] == catalog_saved
         # Repeating a no-op maintenance operation does not retransmit it.
         ok, _ = await service.update_job("model_refresh", schedule=changed)
-        assert ok is True and len(store.writes) == 1
+        assert ok is True and len(store.writes) == 2
         await service.take_due(clock["now"])
-        assert len(store.writes) == 1
+        assert len(store.writes) == 2
 
         payload = {
             "success": True,
@@ -514,7 +524,9 @@ async def test_maintenance_unchanged_large_state_zero_writes_and_restart(monkeyp
         writes_after = len(store.writes)
         second = await service.record_test_payload(payload, source="panel", persist_artifacts=False)
         assert first == second
-        assert writes_after == 2 and len(store.writes) == writes_after
+        assert writes_after == 3 and len(store.writes) == writes_after
+        assert store.writes[-1][0] == mm.DOCUMENT_KEY
+        assert "catalogs" not in json.loads(store.writes[-1][1])
 
         # Failed write rolls back the changed setting.
         store.writable = False
@@ -528,6 +540,7 @@ async def test_maintenance_unchanged_large_state_zero_writes_and_restart(monkeyp
             "model_refresh", schedule={"kind": "hours", "every": 15, "timezone": "UTC"},
         )
         assert ok is True
+        assert store.writes[-1][0] == mm.DOCUMENT_KEY
 
         # Restart preserves both schedule/result and makes the loaded state a no-op.
         before_restart = service.snapshot()
@@ -541,8 +554,9 @@ async def test_maintenance_unchanged_large_state_zero_writes_and_restart(monkeyp
         await service._persist_locked()
         assert len(store.writes) == writes_before_noop
         print(
-            f"MAINTENANCE doc_bytes={doc_bytes} unchanged_writes=0 "
-            f"changed_writes=1 changed_bytes={changed_bytes} "
+            f"MAINTENANCE legacy_doc_bytes={doc_bytes} unchanged_writes=0 "
+            f"migration_catalog_bytes={catalog_bytes} "
+            f"runtime_state_bytes={changed_bytes} "
             f"repeat_operation_writes=0"
         )
     finally:

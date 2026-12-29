@@ -390,3 +390,88 @@ evidence, not live production measurements.
   untracked test files remain preserved and untouched. The temporary pre-ff
   stash `outbound-write-minimization-pre-ff` and `/tmp/outbound-backup` backups
   were retained for recovery.
+
+## 11. Model Maintenance catalog split (2026-12-29)
+
+### 11.1 Root cause and measured section sizes
+
+Each recurring Maintenance cycle wrote the entire `ai_model_maintenance:v1`
+document twice (schedule advance and result persistence). Provider catalogs and
+their duplicated `last_known_good` copies made that document about 48 KB even
+when only small runtime state changed.
+
+Measured on a deterministic 157-model representative document built from the
+real `default_state` shape (includes duplicated `models`, `metadata`, `ever_seen`
+and `last_known_good`):
+
+- Total serialized document: **48,741 bytes**.
+- `catalogs`: **47,935 bytes** (98.3% of the document).
+- `catalog.last_known_good`: **22,046 bytes**.
+- `catalog.metadata`: **18,213 bytes**; `catalog.models` and
+  `catalog.ever_seen`: **3,769 bytes** each.
+- Runtime state without `catalogs`: **807 bytes** (including `schema_version`).
+- New catalog document with the same catalogs: **47,995 bytes**.
+
+On the existing 260-model large-state regression fixture in
+`tests/test_outbound_write_minimization.py`: legacy combined document
+**61,591 bytes** -> one-time catalog document **60,823 bytes**, then runtime
+state writes of **830 bytes** with no catalog payload. Production payloads were
+not directly readable; these are exact offline fixture measurements.
+
+### 11.2 Implementation
+
+Changed files:
+
+- `backend/ai/model_maintenance.py`: added `CATALOGS_DOCUMENT_KEY =
+  "ai_model_maintenance_catalogs:v1"`. Runtime document `ai_model_maintenance:v1`
+  now excludes `catalogs`; the split catalog document stores `schema_version`,
+  `updated_at` and `catalogs` only. Catalog signatures ignore timestamp-only
+  changes (`updated_at`), so unchanged catalogs produce zero catalog writes.
+  Legacy combined documents remain readable; their catalogs stay in memory and
+  migrate on the next persistence. Catalog persistence always lands before the
+  runtime document write that drops the embedded copy. A failed catalog write
+  blocks the runtime write and leaves the legacy document intact; a failed
+  runtime write after a successful catalog write leaves the saved catalog in
+  place and retries only the runtime write. An unreadable catalog document
+  blocks writes instead of overwriting stored catalogs. In-memory snapshot,
+  ordering, provider metadata, recovery state and last-known-good behavior are
+  unchanged.
+- `tests/test_model_maintenance.py`: extended the in-memory document store
+  with per-key write/read failure simulation and added 7 regression tests for
+  legacy migration without data loss, runtime-only writes excluding catalogs
+  (including a two-write Recovery cycle), semantic catalog write deduplication
+  and real catalog changes, catalog-write failure safety, runtime-write failure
+  after catalog save, unreadable-catalog write blocking, and cancelled scheduled
+  execution keeping runtime-only persistence.
+- `tests/test_outbound_write_minimization.py`: updated the large-state
+  maintenance test for the one-time catalog migration and measured small
+  runtime writes.
+- `IMPLEMENTATION_REPORT.md`: this section.
+
+No scheduler cadence, quarantine duration, retry policy, provider discovery,
+Cohere handling, Model Testing eligibility, fallback semantics, SQL/schema,
+environment or deployment settings were changed.
+
+### 11.3 Tests and results
+
+- Focused: `python3 -m pytest -q tests/test_model_maintenance.py
+  tests/test_outbound_write_minimization.py` -> **46 passed**.
+- Related suites (maintenance, write minimization, Supabase bandwidth hotspots,
+  model tester results, task model routing, automatic fallback contract, AI
+  latency instrumentation): **119 passed**.
+- Full tracked suite: `python3 -m pytest -q` -> **9,058 passed, 27 skipped,
+  5 warnings in 192.26 s**, exit 0.
+- `python3 -m compileall -q backend tests/test_model_maintenance.py
+  tests/test_outbound_write_minimization.py` -> exit 0.
+- `git diff --check` -> exit 0.
+
+### 11.4 Delivery and limitations
+
+- One normal commit on `main`, pushed to `origin/main`; the post-push fetch
+  verifies local `HEAD` and `origin/main` resolve to the exact same SHA
+  (reported in the task response). No history rewrite or force-push.
+- These are offline fixture and source-level measurements. No production
+  bandwidth reduction is claimed before a post-deployment measurement.
+- Migration adds one catalog-document read at startup and one catalog write on
+  the first persistence after upgrade. Routine runtime-only cycles write only
+  `ai_model_maintenance:v1`; actual catalog changes add one catalog write.

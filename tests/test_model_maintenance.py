@@ -8,6 +8,7 @@ detection, runtime candidate-pool updates and the settings UI contract.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -36,15 +37,17 @@ class _Store:
         self.writes: list[tuple[str, str]] = []
         self.readable = True
         self.fail_write = False
+        self.fail_keys: set[str] = set()
+        self.unreadable_keys: set[str] = set()
 
     async def state(self, key: str) -> tuple[str | None, bool]:
-        if not self.readable:
+        if not self.readable or key in self.unreadable_keys:
             return None, False
         return self.documents.get(key), True
 
     async def write(self, key: str, value: str) -> bool:
         self.writes.append((key, value))
-        if self.fail_write:
+        if self.fail_write or key in self.fail_keys:
             return False
         self.documents[key] = value
         return True
@@ -1538,3 +1541,302 @@ async def test_legacy_maintenance_state_and_model_waits_remain_compatible(env):
     assert snapshot["recovery_due_at"] == until
     assert snapshot["last_recovery"] == {"ok": False}
     assert ("openrouter", "model-a") in service._active_skip_pairs(clock["now"])
+
+
+# ── split catalog persistence and legacy migration ───────────────────────────
+
+def _legacy_combined_document(clock) -> tuple[dict[str, Any], str]:
+    state = mm.default_state("UTC")
+    state["updated_at"] = ISO(clock["now"])
+    state["jobs"]["model_refresh"]["enabled"] = True
+    state["jobs"]["model_refresh"]["next_execution_at"] = ISO(
+        clock["now"] + timedelta(hours=6)
+    )
+    models = ["vendor/model-a", "vendor/model-b"]
+    metadata = {
+        model_id: {
+            "name": f"Display {model_id}",
+            "context_length": 8192,
+            "is_free": False,
+            "capabilities": ["chat", "tools"],
+        }
+        for model_id in models
+    }
+    state["catalogs"] = {
+        "openrouter": {
+            "models": list(models),
+            "metadata": copy.deepcopy(metadata),
+            "ever_seen": ["vendor/model-a", "vendor/model-b", "vendor/older"],
+            "status": "ok",
+            "updated_at": ISO(clock["now"]),
+            "last_known_good": {
+                "models": list(models),
+                "metadata": copy.deepcopy(metadata),
+                "updated_at": ISO(clock["now"]),
+            },
+        }
+    }
+    raw = json.dumps(state, separators=(",", ":"), sort_keys=True, default=str)
+    return state, raw
+
+
+@pytest.mark.asyncio
+async def test_legacy_combined_document_migrates_catalogs_without_data_loss(env):
+    store, clock = env
+    legacy_state, legacy_raw = _legacy_combined_document(clock)
+    store.documents[mm.DOCUMENT_KEY] = legacy_raw
+    await mm.load()
+    service = mm.get_service()
+    assert store.writes == []
+    assert service.snapshot()["catalogs"] == legacy_state["catalogs"]
+
+    ok, _ = await service.update_job(
+        "model_refresh", schedule={"kind": "hours", "every": 12, "timezone": "UTC"}
+    )
+    assert ok is True
+    assert [key for key, _ in store.writes] == [
+        mm.CATALOGS_DOCUMENT_KEY, mm.DOCUMENT_KEY,
+    ]
+    catalog_doc = json.loads(store.documents[mm.CATALOGS_DOCUMENT_KEY])
+    runtime_doc = json.loads(store.documents[mm.DOCUMENT_KEY])
+    assert catalog_doc["catalogs"] == legacy_state["catalogs"]
+    assert catalog_doc["catalogs"]["openrouter"]["last_known_good"] == (
+        legacy_state["catalogs"]["openrouter"]["last_known_good"]
+    )
+    assert "catalogs" not in runtime_doc
+    assert runtime_doc["jobs"]["model_refresh"]["schedule"]["every"] == 12
+
+    writes_before = len(store.writes)
+    mm.reset_for_tests()
+    await mm.load()
+    restored = mm.get_service().snapshot()
+    assert restored["catalogs"] == legacy_state["catalogs"]
+    assert restored["jobs"]["model_refresh"]["schedule"]["every"] == 12
+    await mm.get_service()._persist_locked()
+    assert len(store.writes) == writes_before
+
+
+@pytest.mark.asyncio
+async def test_runtime_only_writes_exclude_catalogs_after_migration(env, monkeypatch):
+    store, clock = env
+    legacy_state, legacy_raw = _legacy_combined_document(clock)
+    store.documents[mm.DOCUMENT_KEY] = legacy_raw
+    service = mm.get_service()
+    await service.load()
+    ok, _ = await service.update_job(
+        "model_refresh", schedule={"kind": "hours", "every": 12, "timezone": "UTC"}
+    )
+    assert ok is True
+    catalog_before = store.documents[mm.CATALOGS_DOCUMENT_KEY]
+    store.writes.clear()
+
+    async with service._lock:
+        service._state["jobs"]["model_testing"]["enabled"] = True
+        service._state["model_waits"]["openrouter"] = {
+            "model-a": {
+                "until": ISO(clock["now"] - timedelta(seconds=1)),
+                "reason": "rate_limited",
+            }
+        }
+        service._state["recovery_due_at"] = ISO(clock["now"] - timedelta(seconds=1))
+
+    async def fake_combined(*_args, **_kwargs):
+        return {"ok": True, "steps": {}, "recovery_status": "healthy"}
+
+    monkeypatch.setattr(service, "_do_combined", fake_combined)
+    actions = await service.take_due(clock["now"])
+    assert [action["kind"] for action in actions] == ["recovery"]
+    await service.execute_actions(actions)
+
+    assert [key for key, _ in store.writes] == [mm.DOCUMENT_KEY, mm.DOCUMENT_KEY]
+    assert store.documents[mm.CATALOGS_DOCUMENT_KEY] == catalog_before
+    for _key, payload in store.writes:
+        parsed = json.loads(payload)
+        assert "catalogs" not in parsed
+        assert "last_known_good" not in payload
+        assert len(payload.encode("utf-8")) < 3000
+    assert "last_known_good" in service.snapshot()["catalogs"]["openrouter"]
+    assert legacy_state["catalogs"]["openrouter"]["models"] == [
+        "vendor/model-a", "vendor/model-b",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_catalog_document_written_only_on_semantic_catalog_change(env, monkeypatch):
+    store, clock = env
+    statuses = [_status("openrouter")]
+    _setup_discovery(
+        monkeypatch,
+        statuses,
+        fetch_plans={
+            "openrouter": [
+                ("ok", _models("openrouter", ["model-a", "model-b"]), None),
+                ("ok", _models("openrouter", ["model-a", "model-b"]), None),
+                ("ok", _models("openrouter", ["model-a", "model-b", "model-c"]), None),
+            ],
+        },
+    )
+    service = mm.get_service()
+    first = await service.run_manual("model_refresh")
+    assert first["summary"]["added"] == 2
+    catalog_writes = [w for w in store.writes if w[0] == mm.CATALOGS_DOCUMENT_KEY]
+    assert len(catalog_writes) == 1
+    catalog_first = store.documents[mm.CATALOGS_DOCUMENT_KEY]
+
+    clock["now"] += timedelta(minutes=1)
+    second = await service.run_manual("model_refresh")
+    assert second["summary"]["added"] == 0
+    assert second["summary"]["removed"] == 0
+    catalog_writes = [w for w in store.writes if w[0] == mm.CATALOGS_DOCUMENT_KEY]
+    assert len(catalog_writes) == 1
+    assert store.documents[mm.CATALOGS_DOCUMENT_KEY] == catalog_first
+
+    clock["now"] += timedelta(minutes=1)
+    third = await service.run_manual("model_refresh")
+    assert third["summary"]["added"] == 1
+    catalog_writes = [w for w in store.writes if w[0] == mm.CATALOGS_DOCUMENT_KEY]
+    assert len(catalog_writes) == 2
+    catalog_doc = json.loads(store.documents[mm.CATALOGS_DOCUMENT_KEY])
+    assert catalog_doc["catalogs"]["openrouter"]["models"] == [
+        "model-a", "model-b", "model-c",
+    ]
+    assert catalog_doc["catalogs"]["openrouter"]["last_known_good"]["models"] == [
+        "model-a", "model-b", "model-c",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_catalog_migration_write_failure_keeps_legacy_document_intact(env):
+    store, clock = env
+    legacy_state, legacy_raw = _legacy_combined_document(clock)
+    store.documents[mm.DOCUMENT_KEY] = legacy_raw
+    service = mm.get_service()
+    await service.load()
+    store.writes.clear()
+    store.fail_keys.add(mm.CATALOGS_DOCUMENT_KEY)
+
+    ok, _ = await service.update_job(
+        "model_refresh", schedule={"kind": "hours", "every": 12, "timezone": "UTC"}
+    )
+    assert ok is False
+    assert [key for key, _ in store.writes] == [mm.CATALOGS_DOCUMENT_KEY]
+    assert mm.CATALOGS_DOCUMENT_KEY not in store.documents
+    assert store.documents[mm.DOCUMENT_KEY] == legacy_raw
+    assert service.snapshot()["jobs"]["model_refresh"]["schedule"]["every"] == 6
+    assert service.snapshot()["catalogs"] == legacy_state["catalogs"]
+
+    store.fail_keys.clear()
+    store.writes.clear()
+    ok, _ = await service.update_job(
+        "model_refresh", schedule={"kind": "hours", "every": 12, "timezone": "UTC"}
+    )
+    assert ok is True
+    assert [key for key, _ in store.writes] == [
+        mm.CATALOGS_DOCUMENT_KEY, mm.DOCUMENT_KEY,
+    ]
+    assert json.loads(store.documents[mm.CATALOGS_DOCUMENT_KEY])["catalogs"] == (
+        legacy_state["catalogs"]
+    )
+    assert "catalogs" not in json.loads(store.documents[mm.DOCUMENT_KEY])
+
+
+@pytest.mark.asyncio
+async def test_catalog_saved_but_runtime_write_failure_retries_without_catalog_rewrite(env):
+    store, clock = env
+    legacy_state, legacy_raw = _legacy_combined_document(clock)
+    store.documents[mm.DOCUMENT_KEY] = legacy_raw
+    service = mm.get_service()
+    await service.load()
+    store.writes.clear()
+    store.fail_keys.add(mm.DOCUMENT_KEY)
+
+    ok, _ = await service.update_job(
+        "model_refresh", schedule={"kind": "hours", "every": 12, "timezone": "UTC"}
+    )
+    assert ok is False
+    assert [key for key, _ in store.writes] == [
+        mm.CATALOGS_DOCUMENT_KEY, mm.DOCUMENT_KEY,
+    ]
+    assert mm.CATALOGS_DOCUMENT_KEY in store.documents
+    assert store.documents[mm.DOCUMENT_KEY] == legacy_raw
+    catalog_saved = store.documents[mm.CATALOGS_DOCUMENT_KEY]
+    assert service.snapshot()["jobs"]["model_refresh"]["schedule"]["every"] == 6
+
+    store.fail_keys.clear()
+    store.writes.clear()
+    ok, _ = await service.update_job(
+        "model_refresh", schedule={"kind": "hours", "every": 12, "timezone": "UTC"}
+    )
+    assert ok is True
+    assert [key for key, _ in store.writes] == [mm.DOCUMENT_KEY]
+    assert store.documents[mm.CATALOGS_DOCUMENT_KEY] == catalog_saved
+    runtime_doc = json.loads(store.documents[mm.DOCUMENT_KEY])
+    assert "catalogs" not in runtime_doc
+    assert runtime_doc["jobs"]["model_refresh"]["schedule"]["every"] == 12
+
+    mm.reset_for_tests()
+    await mm.load()
+    restored = mm.get_service().snapshot()
+    assert restored["catalogs"] == legacy_state["catalogs"]
+    assert restored["jobs"]["model_refresh"]["schedule"]["every"] == 12
+
+
+@pytest.mark.asyncio
+async def test_unreadable_catalog_document_blocks_writes_instead_of_overwriting(env):
+    store, clock = env
+    legacy_state, legacy_raw = _legacy_combined_document(clock)
+    store.documents[mm.DOCUMENT_KEY] = legacy_raw
+    store.unreadable_keys.add(mm.CATALOGS_DOCUMENT_KEY)
+    service = mm.get_service()
+    await service.load()
+    assert service.snapshot()["catalogs"] == legacy_state["catalogs"]
+    store.writes.clear()
+
+    ok, _ = await service.update_job(
+        "model_refresh", schedule={"kind": "hours", "every": 12, "timezone": "UTC"}
+    )
+    assert ok is False
+    assert store.writes == []
+
+    store.unreadable_keys.clear()
+    mm.reset_for_tests()
+    await mm.load()
+    ok, _ = await mm.get_service().update_job(
+        "model_refresh", schedule={"kind": "hours", "every": 12, "timezone": "UTC"}
+    )
+    assert ok is True
+    assert [key for key, _ in store.writes] == [
+        mm.CATALOGS_DOCUMENT_KEY, mm.DOCUMENT_KEY,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_scheduled_execution_keeps_runtime_only_persistence(env, monkeypatch):
+    store, clock = env
+    _legacy_state, legacy_raw = _legacy_combined_document(clock)
+    store.documents[mm.DOCUMENT_KEY] = legacy_raw
+    service = mm.get_service()
+    await service.load()
+    ok, _ = await service.update_job(
+        "model_refresh", schedule={"kind": "hours", "every": 12, "timezone": "UTC"}
+    )
+    assert ok is True
+    catalog_saved = store.documents[mm.CATALOGS_DOCUMENT_KEY]
+    store.writes.clear()
+    await _force_due(service, "model_testing")
+
+    async def cancelled(*_args, **_kwargs):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(service, "_execute_job", cancelled)
+    actions = await service.take_due(clock["now"])
+    assert [action["kind"] for action in actions] == ["model_testing"]
+    with pytest.raises(asyncio.CancelledError):
+        await service.execute_actions(actions)
+
+    assert service.snapshot()["jobs"]["model_testing"]["last_result"]["error"] == "cancelled"
+    assert [key for key, _ in store.writes] == [mm.DOCUMENT_KEY, mm.DOCUMENT_KEY]
+    assert store.documents[mm.CATALOGS_DOCUMENT_KEY] == catalog_saved
+    for _key, payload in store.writes:
+        assert "catalogs" not in json.loads(payload)
+        assert len(payload.encode("utf-8")) < 3000
