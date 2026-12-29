@@ -11,6 +11,8 @@ import asyncio
 import copy
 import json
 from datetime import datetime, timedelta, timezone
+
+import httpx
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -2258,3 +2260,517 @@ async def test_five_provider_wide_429_failures_quarantine_600s_and_recovery_resu
     persisted = json.loads(store.documents[mm.DOCUMENT_KEY])
     assert "catalogs" not in persisted
     assert "waiting_for_cooldown" not in persisted["last_recovery"]["steps"]["model_testing"]
+
+
+# ── stored maintenance compaction ───────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_stored_refresh_and_testing_compact_lists_without_changing_live_results(
+    env, monkeypatch
+):
+    store, clock = env
+    provider_names = [f"p{index:02d}" for index in range(24)]
+    statuses = [_status(name) for name in provider_names]
+    fetch_plans = {
+        name: [("ok", _models(name, [f"{name}-model-{j}" for j in range(10)]), None)]
+        for name in provider_names
+    }
+    probe_plans = {name: [_status(name)] for name in provider_names}
+    _setup_discovery(
+        monkeypatch, statuses, fetch_plans=fetch_plans, probe_plans=probe_plans
+    )
+    _manager(
+        monkeypatch,
+        *[(name, {"default_model": "primary"}) for name in provider_names],
+    )
+    service = mm.get_service()
+    await service.ensure_loaded()
+    until = ISO(clock["now"] + timedelta(seconds=600))
+    async with service._lock:
+        service._state["provider_blocks"]["p23"] = {
+            "kind": "waiting",
+            "reason": "rate_limited",
+            "until": until,
+            "recorded_at": ISO(clock["now"]),
+        }
+    plan = {
+        (name, f"{name}-model-{j}"): "AVAILABLE"
+        for name in provider_names[:-1]
+        for j in range(10)
+    }
+    plan[("p00", "p00-model-0")] = {"status": "RATE_LIMITED", "retry_after": 60}
+    _install_fake_tester(monkeypatch, plan)
+    await service.update_job("model_testing", enabled=True)
+
+    refresh = await service.run_manual("model_refresh")
+    stored_refresh = service.snapshot()["jobs"]["model_refresh"]["last_result"]
+    live_provider = {p["provider"]: p for p in refresh["providers"]}["p00"]
+    stored_provider = {p["provider"]: p for p in stored_refresh["providers"]}["p00"]
+    assert live_provider["added"] == [f"p00-model-{j}" for j in range(10)]
+    assert all(field not in stored_provider for field in mm._REFRESH_CHANGE_FIELDS)
+    assert stored_provider["status"] == live_provider["status"]
+    assert stored_provider["recovery_status"] == live_provider["recovery_status"]
+    assert stored_refresh["summary"] == refresh["summary"]
+    assert stored_refresh["added"] == refresh["added"]
+    assert stored_refresh["recovered"] == refresh["recovered"]
+    live_skipped = refresh["skipped_providers"][0]
+    stored_skipped = stored_refresh["skipped_providers"][0]
+    assert live_skipped["display_name"] and live_skipped["skipped"] is True
+    assert "display_name" not in stored_skipped
+    assert "skipped" not in stored_skipped
+    assert stored_skipped["provider"] == "p23"
+    assert stored_skipped["reason"] == "rate_limited"
+    assert stored_skipped["recovery_status"] == live_skipped["recovery_status"]
+    assert stored_skipped["until"] == live_skipped["until"]
+
+    testing = await service.run_manual("model_testing")
+    stored_testing = service.snapshot()["jobs"]["model_testing"]["last_result"]
+    assert "summary" not in stored_testing
+    assert stored_testing["passed"] == testing["passed"]
+    assert stored_testing["failed"] == testing["failed"]
+    assert stored_testing["recovery_status"] == testing["recovery_status"]
+    assert stored_testing["partial_failures"] == testing["partial_failures"]
+    assert stored_testing["partial_failures"]
+    live_test_provider = testing["providers"][0]
+    stored_test_provider = stored_testing["providers"][0]
+    assert "display_name" in live_test_provider
+    assert set(stored_test_provider) <= {"provider", "status", "validated"}
+    assert stored_test_provider["provider"] == live_test_provider["provider"]
+    live_test_skipped = testing["skipped_providers"][0]
+    stored_test_skipped = stored_testing["skipped_providers"][0]
+    assert stored_test_skipped["provider"] == live_test_skipped["provider"] == "p23"
+    assert stored_test_skipped["reason"] == live_test_skipped["reason"] == "rate_limited"
+    assert stored_test_skipped["until"] == live_test_skipped["until"]
+    assert "display_name" not in stored_test_skipped
+    assert "waiting" not in stored_test_skipped
+    # Cooldown state and recovery decisions are unchanged.
+    snapshot = service.snapshot()
+    assert snapshot["provider_blocks"]["p23"]["until"] == until
+    assert "p00-model-0" in snapshot["model_waits"]["p00"]
+    assert snapshot["recovery_due_at"] is not None
+
+    from backend.bot.handlers import ai as ai_handler
+
+    refresh_ui = ai_handler._maint_result_lines("model_refresh", stored_refresh, limit=20)
+    # The existing UI treats a non-zero top-level ``skipped`` count as a
+    # one-line skipped job; render the normal detailed view as well to prove
+    # compaction preserves every field it reads.
+    detailed_testing = {**stored_testing, "skipped": 0}
+    testing_ui = ai_handler._maint_result_lines("model_testing", detailed_testing, limit=20)
+    assert any("Discovered" in line and "added" in line for line in refresh_ui)
+    assert any("Providers failed" in line and "skipped 1" in line for line in refresh_ui)
+    assert any(
+        "Discovered" in line and f"passed {testing['passed']}" in line
+        for line in testing_ui
+    )
+    assert any(f"failed {testing['failed']}" in line for line in testing_ui)
+    assert any("Recovery ·" in line for line in testing_ui)
+    assert any("Waiting for cooldown" in line for line in testing_ui)
+
+    update = await service.run_manual("provider_update")
+    stored_update = service.snapshot()["jobs"]["provider_update"]["last_result"]
+    assert stored_update["providers"] == update["providers"]
+    assert any(entry.get("display_name") for entry in stored_update["providers"])
+
+    writes_before = len(store.writes)
+    await service._persist_locked()
+    assert len(store.writes) == writes_before
+
+
+@pytest.mark.asyncio
+async def test_legacy_refresh_and_testing_snapshots_compact_on_load_without_write(env):
+    store, clock = env
+    now = clock["now"]
+    until = ISO(now + timedelta(seconds=600))
+    legacy_state = mm.default_state("UTC")
+    legacy_state["updated_at"] = ISO(now)
+    legacy_state["jobs"]["model_refresh"]["last_result"] = {
+        "ok": True,
+        "partial": True,
+        "summary": {
+            "providers_checked": 1,
+            "providers_skipped": 1,
+            "providers_failed": 0,
+            "discovered": 2,
+            "added": 2,
+            "removed": 0,
+            "returned": 0,
+            "metadata_changed": 0,
+        },
+        "providers": [
+            {
+                "provider": "openrouter",
+                "display_name": "OpenRouter",
+                "status": "ok",
+                "ok": True,
+                "discovered": 2,
+                "added": ["model-a", "model-b"],
+                "removed": [],
+                "returned": [],
+                "metadata_changed": [],
+                "recovered": False,
+                "recovery_status": "healthy",
+            }
+        ],
+        "added": ["openrouter:model-a", "openrouter:model-b"],
+        "removed": [],
+        "returned": [],
+        "metadata_changed": [],
+        "skipped_providers": [
+            {
+                "provider": "cohere",
+                "display_name": "Cohere",
+                "status": "skipped",
+                "ok": False,
+                "skipped": True,
+                "reason": "rate_limited",
+                "kind": "waiting",
+                "waiting": True,
+                "until": until,
+                "discovered": 0,
+                "recovery_status": "waiting_cooldown",
+            }
+        ],
+        "recovered": [],
+    }
+    legacy_state["jobs"]["model_testing"]["last_result"] = {
+        "ok": True,
+        "discovered": 2,
+        "tested": 2,
+        "passed": 2,
+        "failed": 0,
+        "skipped": 1,
+        "recovery_status": "healthy",
+        "providers": [
+            {
+                "provider": "openrouter",
+                "display_name": "OpenRouter",
+                "status": "available",
+                "validated": True,
+            }
+        ],
+        "skipped_providers": [
+            {
+                "provider": "cohere",
+                "display_name": "Cohere",
+                "status": "skipped",
+                "ok": False,
+                "skipped": True,
+                "reason": "rate_limited",
+                "kind": "waiting",
+                "until": until,
+            }
+        ],
+        "partial_failures": [],
+        "waiting_for_cooldown": [
+            {"provider": "cohere", "model": "*", "until": until, "reason": "rate_limited"}
+        ],
+        "summary": {
+            "discovered": 2,
+            "tested": 2,
+            "passed": 2,
+            "failed": 0,
+            "skipped": 1,
+            "recovery_status": "healthy",
+        },
+    }
+    store.documents[mm.DOCUMENT_KEY] = json.dumps(
+        legacy_state, separators=(",", ":"), sort_keys=True
+    )
+
+    await mm.load()
+    assert store.writes == []
+    snapshot = mm.get_service().snapshot()
+    stored_refresh = snapshot["jobs"]["model_refresh"]["last_result"]
+    stored_testing = snapshot["jobs"]["model_testing"]["last_result"]
+    assert stored_refresh["summary"]["added"] == 2
+    assert stored_refresh["added"] == ["openrouter:model-a", "openrouter:model-b"]
+    assert "added" not in stored_refresh["providers"][0]
+    assert stored_refresh["providers"][0]["recovery_status"] == "healthy"
+    assert stored_refresh["skipped_providers"][0]["reason"] == "rate_limited"
+    assert "display_name" not in stored_refresh["skipped_providers"][0]
+    assert stored_refresh["skipped_providers"][0]["recovery_status"] == "waiting_cooldown"
+    assert "summary" not in stored_testing
+    assert stored_testing["providers"] == [
+        {"provider": "openrouter", "status": "available", "validated": True}
+    ]
+    assert stored_testing["skipped_providers"][0]["provider"] == "cohere"
+    assert stored_testing["waiting_for_cooldown"] == [
+        {"provider": "cohere", "model": "*", "until": until, "reason": "rate_limited"}
+    ]
+    await mm.get_service()._persist_locked()
+    assert store.writes == []
+
+    # Malformed legacy field types normalize without raising.
+    malformed = mm._compact_result_for_storage(
+        {
+            "providers": "legacy-bad-shape",
+            "skipped_providers": ["not-a-dict", {"provider": "cohere"}],
+            "partial_failures": [None],
+            "summary": ["bad"],
+        },
+        "model_testing",
+    )
+    assert malformed["providers"] == []
+    assert malformed["skipped_providers"] == [{"provider": "cohere"}]
+
+
+@pytest.mark.asyncio
+async def test_combined_stored_steps_compact_refresh_and_testing_without_mutation(env):
+    service = mm.get_service()
+    await service.ensure_loaded()
+    result = {
+        "ok": True,
+        "steps": {
+            "provider_update": {
+                "ok": True,
+                "providers": [
+                    {"provider": "openrouter", "display_name": "OpenRouter", "status": "available"}
+                ],
+            },
+            "model_refresh": {
+                "ok": True,
+                "summary": {"added": 1},
+                "providers": [
+                    {
+                        "provider": "openrouter",
+                        "display_name": "OpenRouter",
+                        "status": "ok",
+                        "added": ["model-a"],
+                        "removed": [],
+                        "returned": [],
+                        "metadata_changed": [],
+                    }
+                ],
+                "added": ["openrouter:model-a"],
+                "skipped_providers": [],
+            },
+            "model_testing": {
+                "ok": True,
+                "passed": 1,
+                "providers": [
+                    {
+                        "provider": "openrouter",
+                        "display_name": "OpenRouter",
+                        "status": "available",
+                        "validated": True,
+                    }
+                ],
+                "summary": {"passed": 1},
+                "skipped_providers": [],
+            },
+        },
+    }
+    await service._record_job_result(
+        "combined",
+        result,
+        mm._now(),
+        consumed=["provider_update", "model_refresh", "model_testing"],
+    )
+    assert result["steps"]["model_refresh"]["providers"][0]["added"] == ["model-a"]
+    assert "summary" in result["steps"]["model_testing"]
+    snapshot = service.snapshot()
+    combined = snapshot["jobs"]["combined"]["last_result"]
+    assert "added" not in combined["steps"]["model_refresh"]["providers"][0]
+    assert "summary" not in combined["steps"]["model_testing"]
+    assert combined["steps"]["provider_update"]["providers"][0]["display_name"] == "OpenRouter"
+    stored_refresh = snapshot["jobs"]["model_refresh"]["last_result"]
+    assert "added" not in stored_refresh["providers"][0]
+    assert stored_refresh["added"] == ["openrouter:model-a"]
+    stored_testing = snapshot["jobs"]["model_testing"]["last_result"]
+    assert "summary" not in stored_testing
+    assert stored_testing["providers"] == [
+        {"provider": "openrouter", "status": "available", "validated": True}
+    ]
+
+
+# ── provider /models request-count regressions (WS2) ────────────────────────
+
+
+def _install_http_double(monkeypatch, responder):
+    import httpx as httpx_module
+
+    calls: list[str] = []
+    real_client = httpx_module.AsyncClient
+
+    async def handler(request):
+        calls.append(f"{request.method} {request.url.path}")
+        result = responder(request)
+        return result
+
+    def factory(*args, **kwargs):
+        kwargs.pop("transport", None)
+        return real_client(transport=httpx_module.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(httpx_module, "AsyncClient", factory)
+    return calls
+
+
+async def _ws2_service(env, monkeypatch, responder):
+    _store, clock = env
+    monkeypatch.setenv("OPENROUTER_API_KEY", "secret-test-key")
+    monkeypatch.setenv("OPENROUTER_BASE_URL", "https://api.example.invalid")
+    monkeypatch.setattr(
+        discovery, "scan_provider_configs", lambda: [_status("openrouter")]
+    )
+    calls = _install_http_double(monkeypatch, responder)
+    pm = _manager(monkeypatch, ("openrouter", {"default_model": "primary"}))
+    pm.apply_fallback_settings(
+        {"enabled": True, "failure_threshold": 5, "quarantine_seconds": 600}
+    )
+    service = mm.get_service()
+
+    async def fake_testing(**_kwargs):
+        return {
+            "ok": True,
+            "passed": 1,
+            "failed": 0,
+            "skipped": 0,
+            "partial": False,
+            "recovery_status": "healthy",
+        }
+
+    monkeypatch.setattr(service, "_do_model_testing", fake_testing)
+    model_discovery.clear_cache()
+    await service.ensure_loaded()
+    return service, pm, calls, clock
+
+
+@pytest.mark.asyncio
+async def test_combined_success_keeps_probe_and_fetch_as_two_requests(env, monkeypatch):
+    def responder(request):
+        return httpx.Response(
+            200,
+            json={"data": [{"id": "model-a", "context_length": 4096}]},
+            request=request,
+        )
+
+    service, pm, calls, _clock = await _ws2_service(env, monkeypatch, responder)
+    result = await service.run_manual("combined")
+    assert calls == ["GET /models", "GET /models"]
+    probe = result["steps"]["provider_update"]["providers"][0]
+    assert probe["status"] == "available" and probe["validated"] is True
+    refresh = result["steps"]["model_refresh"]
+    assert refresh["providers"][0]["status"] == "ok"
+    assert refresh["providers"][0]["added"] == ["model-a"]
+    assert refresh["summary"]["providers_failed"] == 0
+    assert pm.provider_health_state("openrouter")["state"] == "healthy"
+    stored = service.snapshot()["jobs"]["combined"]["last_result"]["steps"]["model_refresh"]
+    assert "added" not in stored["providers"][0]
+    assert stored["added"] == ["openrouter:model-a"]
+
+
+@pytest.mark.asyncio
+async def test_combined_429_is_not_false_success_and_records_cooldown(env, monkeypatch):
+    def responder(request):
+        return httpx.Response(
+            429,
+            headers={"retry-after": "120"},
+            json={"error": "rate limited"},
+            request=request,
+        )
+
+    service, pm, calls, _clock = await _ws2_service(env, monkeypatch, responder)
+    result = await service.run_manual("combined")
+    assert calls == ["GET /models", "GET /models"]
+    probe = result["steps"]["provider_update"]["providers"][0]
+    assert probe["status"] == "available" and probe["validated"] is False
+    refresh_provider = result["steps"]["model_refresh"]["providers"][0]
+    assert refresh_provider["ok"] is False
+    assert refresh_provider["error_class"] == "rate_limited"
+    assert refresh_provider["reason"] == "rate_limited"
+    assert refresh_provider["http_status"] == 429
+    assert service.snapshot()["provider_blocks"]["openrouter"]["kind"] == "rate_limited"
+    assert pm.provider_health_state("openrouter")["available"] is False
+
+
+@pytest.mark.asyncio
+async def test_automatic_recovery_auth_failure_makes_only_the_probe_request(env, monkeypatch):
+    def responder(request):
+        return httpx.Response(401, json={"error": "bad key"}, request=request)
+
+    service, pm, calls, clock = await _ws2_service(env, monkeypatch, responder)
+    await _force_due(service, "combined")
+    actions = await service.take_due(clock["now"])
+    assert [action["kind"] for action in actions] == ["combined"]
+    await service.execute_actions(actions)
+    assert calls == ["GET /models"]
+    snapshot = service.snapshot()
+    combined = snapshot["jobs"]["combined"]["last_result"]
+    probe = combined["steps"]["provider_update"]["providers"][0]
+    assert probe["status"] == "invalid" and probe["validated"] is False
+    refresh = combined["steps"]["model_refresh"]
+    assert refresh["skipped_providers"][0]["reason"] == "auth_failed"
+    assert refresh["summary"]["providers_checked"] == 0
+    assert pm.provider_health_state("openrouter")["state"] == "disabled"
+    assert snapshot["provider_blocks"]["openrouter"]["kind"] == "auth"
+
+
+@pytest.mark.asyncio
+async def test_combined_timeout_probe_unverified_and_refresh_temporary_failure(env, monkeypatch):
+    def responder(request):
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    service, _pm, calls, _clock = await _ws2_service(env, monkeypatch, responder)
+    result = await service.run_manual("combined")
+    assert calls == ["GET /models", "GET /models"]
+    probe = result["steps"]["provider_update"]["providers"][0]
+    assert probe["status"] == "available" and probe["validated"] is False
+    refresh_provider = result["steps"]["model_refresh"]["providers"][0]
+    assert refresh_provider["ok"] is False
+    assert refresh_provider["error_class"] == "temporary"
+    assert refresh_provider["reason"] == "discovery_failed"
+    assert refresh_provider["http_status"] is None
+    block = service.snapshot()["provider_blocks"]["openrouter"]
+    assert block["kind"] == "temporary"
+
+
+@pytest.mark.asyncio
+async def test_quarantine_blocks_requests_then_recovery_resumes_after_600s(env, monkeypatch):
+    attempts = {"count": 0}
+
+    def responder(request):
+        attempts["count"] += 1
+        if attempts["count"] <= 10:
+            return httpx.Response(429, json={"error": "rate limited"}, request=request)
+        return httpx.Response(
+            200,
+            json={"data": [{"id": "model-a", "context_length": 4096}]},
+            request=request,
+        )
+
+    service, pm, calls, clock = await _ws2_service(env, monkeypatch, responder)
+    await service.update_job("model_testing", enabled=True)
+    for index in range(5):
+        if index:
+            clock["now"] += timedelta(seconds=61)
+        result = await service.run_manual("combined")
+        provider = result["steps"]["model_refresh"]["providers"][0]
+        assert provider["error_class"] == "rate_limited"
+    failure_at = clock["now"]
+    assert calls == ["GET /models"] * 10
+    health = pm.provider_health_state("openrouter")
+    assert health["state"] == "quarantined"
+    assert health["quarantine_remaining_s"] == 600.0
+
+    # Same-time retry is blocked by the persisted cooldown; later cooldown
+    # expiry still obeys the ProviderManager quarantine without any request.
+    result = await service.run_manual("combined")
+    assert result["steps"]["model_refresh"]["providers"][0]["skipped"] is True
+    assert calls == ["GET /models"] * 10
+    clock["now"] = failure_at + timedelta(seconds=599)
+    result = await service.run_manual("combined")
+    assert result["steps"]["model_refresh"]["providers"][0]["skipped"] is True
+    assert calls == ["GET /models"] * 10
+
+    clock["now"] = failure_at + timedelta(seconds=601)
+    actions = await service.take_due(clock["now"])
+    assert [action["kind"] for action in actions] == ["recovery"]
+    assert actions[0]["providers"] == ["openrouter"]
+    await service.execute_actions(actions)
+    assert calls == ["GET /models"] * 12
+    assert pm.provider_health_state("openrouter")["state"] == "healthy"
+    after = service.snapshot()
+    assert after["last_recovery"]["ok"] is True
+    assert after["last_recovery"]["recovery_status"] == "healthy"

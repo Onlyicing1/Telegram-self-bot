@@ -278,3 +278,87 @@ measurement.
 - Existing production settings, task scheduling, credential fallback and retry
   behavior should be spot-checked after deployment; offline tests preserve them
   but are not live verification.
+
+## 8. Render/Telegram egress coverage map and latest outbound pass (2026-12-29)
+
+Base: `0037863a05c9cc205d8195bce549dae524588541` on clean `main`.
+
+### 8.1 What is measured (source-backed)
+
+| Traffic path | Source seam | What the counter means | Exact vs estimate |
+|---|---|---|---|
+| AI provider requests | `httpx.AsyncClient` hooks in `ai/providers/openai_compat.py`, `ai/providers/gemini.py`, `ai/providers/exa_search.py` | HTTP request body bytes from `Content-Length`; response body consumption counted separately as inbound | Exact payload; headers/TCP/TLS excluded; unknown length is unmeasured |
+| Provider/model discovery | `ai/discovery.py`, `ai/model_discovery.py` | `/models` request body (usually none) and response consumption, labels `ai_discovery` | Exact body only |
+| STT/TTS/media HTTP | `services/openai_tts_engine.py`, `grok_tts_engine.py`, `speechmatics_tts_engine.py`, `gemini_tts_engine.py`, `groq_stt_engine.py`, `speechmatics_stt_engine.py`, `gemini_media_engine.py` | HTTP body bytes and inbound response consumption | Exact body only |
+| Web fetch | `services/web_fetch_service.py` (`other_known_http`/`web_fetch`) | HTTP request body | Exact body only |
+| Render API | `services/render_bandwidth_service.py`; `services/render_bandwidth_sources_diagnostic.py` (hooked in this pass) | HTTP request body/response consumption label `render_api`/`render` | Exact body only |
+| Supabase REST/PostgREST | `db/transport.py::HTTP1Session` through `sync_client_kwargs("supabase_rest", "postgrest")` | Request body bytes and response consumption for every call through the shared PostgREST transport; operation labels group repository calls | Exact body only |
+| Telegram uploads | `egress.telegram_upload` call sites in `save_service.py`, `retrieve_service.py`, `ai/tools/delivery.py`, `telegram_api/media.py` | Telethon cumulative `progress_callback` deltas for one logical upload | Exact file payload approximation; not MTProto/RPC bytes |
+| Telegram downloads | `egress.record_telegram_download` call sites | Completed payload file/bytes | Inbound channel only; never added to outbound |
+| Telegram transport | `egress.telegram_connection_class` in `bot/client.py` and `helper/client.py` (only when `RENDER_EGRESS_ATTRIBUTION=1`) | `len()` of encrypted data passed to/returned by Telethon `Connection.send/recv` per role | Exact framed MTProto data handed to connection; excludes TCPFull framing, TLS, TCP/IP, DNS, retransmits |
+| Telegram RPC categories | `runtime/telethon_traffic.py` wrappers on existing sender queue and connection `send` (always-on, same 5-minute diagnostics summary) | Per-role encrypted payload bytes classified by queued RPC request type; homogeneous batch exact, mixed batch estimated by plaintext share, direct/unbatched sends unclassified | Exact/estimated/unclassified are distinct fields |
+| Application HTTP responses | `AppResponseMiddleware` in `web/app.py` | ASGI `http.response.body` bytes emitted by this process; fixed route label | Exact body bytes; inbound to Render edge, not client egress |
+
+### 8.2 Known unmeasured traffic and exact gaps
+
+- **TCP/IP, TLS, HTTP headers, DNS, ACKs/retransmissions, kernel buffering and
+  connection close overhead.** No instrumentation sees these layers; httpx
+  hooks count only bodies, Telethon transport counts MTProto data, and the ASGI
+  middleware counts response body bytes only. No global socket interception was
+  added.
+- **HTTP clients inside SDKs.** `supabase-py`/`storage3` creates its own HTTP
+  clients for Supabase Storage and auth/GoTrue calls; only `HTTP1Session` for
+  PostgREST is hooked. Storage upload payloads are manually recorded as exact
+  `supabase_storage` bytes in `appearance_service.py` and
+  `anti_edit_delete_service.py`, but remove/list/download requests and the
+  storage SDK client itself are not generically measured. Supabase auth calls
+  are likewise uninstrumented.
+- **Telegram protocol internals.** Telethon's encrypted `connection.send`
+  payload includes MTProto encryption framing/session metadata; the available
+  layer cannot split application content from MTProto framing without invasive
+  protocol changes, so RPC bytes are not claimed as application-content bytes.
+  TCPFull adds a 12-byte length/sequence/CRC frame; the always-on stream counter
+  sees those framed bytes, while RPC and opt-in transport counters see the
+  pre-TCPFull encrypted payload. TLS/TCP/IP/DNS remain outside both.
+- **RPC batch ambiguity.** Telethon packs requests into a batch and encrypts the
+  batch as one payload. A one-category batch is exact; a mixed batch is marked
+  `mixed_batches`/`mixed_payload_bytes` with proportional estimates by
+  plaintext size and cannot be split exactly without changing Telethon. Direct
+  `connection.send` calls with no recorded RPC batch are `unclassified`.
+- **Other transport shapes.** ASGI websocket outbound messages, process startup/
+  shutdown connections, Render edge/health overhead outside this process, and
+  any uninstrumented background OS/service traffic are not covered. Search of
+  runtime `backend/` code found httpx async/sync clients, Telethon, and the
+  Supabase SDK clients above; `tools/stt_benchmark.py` wraps `httpx.Client` only
+  for a benchmark tool, not runtime traffic.
+
+### 8.3 Latest pass findings
+
+- **Stored maintenance results (WS1):** `model_refresh.last_result` and
+  `model_testing.last_result` persisted redundant provider-level change arrays,
+  display-name/skip boilerplate and a duplicate nested testing summary. Storage-
+  only compaction now removes only those redundant fields while preserving live
+  return values, summary counters, partial failures, recovery/cooldown fields,
+  cooldown counts and `provider_update.providers`. The production-like offline
+  fixture (160 live waits, 16 providers) measured 30,553 -> 25,899 bytes for the
+  runtime document and 34,216 -> 29,022 bytes for the simulated PostgREST body;
+  these are synthetic fixture sizes, not production savings.
+- **Duplicate `/models` requests (WS2):** `probe_provider()` is a lightweight key
+  validation (10s timeout, Gemini `pageSize=1`, ignores the response body,
+  classifies non-auth failures as `available_unverified`), while
+  `fetch_models(force_refresh=True)` must retrieve and parse the complete
+  catalog (15s timeout, Gemini pagination `pageSize=100` up to 10 pages, records
+  module-level fetch status/source/error/cache, falls back to the curated
+  catalog). Reusing one response would change validation semantics, timeout,
+  pagination/catalog completeness or error classification, so it was left
+  unchanged. Regression tests through real httpx transport doubles confirm the
+  existing request counts and failure/cooldown/quarantine behavior.
+- **Telegram attribution (WS3):** always-on RPC category counters were added to
+  the existing `telethon_traffic` instrumentation without a new client, update
+  loop, session, listener or scheduler. Logs contain bounded counts and category
+  names only; no message contents, credentials, sessions, files or identifiers.
+- **Coverage fix (WS4):** the opt-in Render bandwidth-sources diagnostic created
+  an unhooked `httpx.AsyncClient`; it now passes
+  `egress.async_client_kwargs(egress.RENDER_API, "render")`. All other gaps in
+  8.2 remain explicitly documented rather than hidden behind a global socket
+  interceptor.

@@ -325,12 +325,98 @@ def _bound_list(values: Any, limit: int = MAX_CHANGE_LIST, chars: int = 200) -> 
     return out
 
 
-def _compact_result_for_storage(result: Any) -> dict[str, Any]:
-    """Bound duplicated cooldown snapshots in a persisted job result.
+_REFRESH_CHANGE_FIELDS = ("added", "removed", "returned", "metadata_changed")
+
+
+def _compact_refresh_entry(entry: dict[str, Any]) -> None:
+    """Drop per-provider change arrays duplicated by the top-level lists."""
+    for field in _REFRESH_CHANGE_FIELDS:
+        entry.pop(field, None)
+
+
+def _compact_skipped_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    """Return a compact skipped-provider copy without mutating shared dicts."""
+    compact = dict(entry)
+    compact.pop("display_name", None)
+    if compact.get("ok") is False:
+        compact.pop("ok", None)
+    if compact.get("skipped") is True:
+        compact.pop("skipped", None)
+    for field in ("kind", "waiting", "until", "discovered"):
+        if compact.get(field) in (None, False, 0, ""):
+            compact.pop(field, None)
+    return compact
+
+
+def _compact_result_for_job(entry: dict[str, Any], job: str | None) -> None:
+    """Compact persisted result lists for one known job without touching live data."""
+    if job == "model_refresh":
+        for field in ("providers", "partial_failures"):
+            entries = entry.get(field)
+            if isinstance(entries, list):
+                for item in entries:
+                    if isinstance(item, dict):
+                        _compact_refresh_entry(item)
+        skipped = entry.get("skipped_providers")
+        if isinstance(skipped, list):
+            entry["skipped_providers"] = [
+                _compact_skipped_entry(item)
+                for item in skipped
+                if isinstance(item, dict)
+            ]
+    elif job == "model_testing":
+        providers = entry.get("providers")
+        if isinstance(providers, list):
+            compacted = []
+            for item in providers:
+                if not isinstance(item, dict):
+                    continue
+                compact_item = {
+                    key: item[key]
+                    for key in ("provider", "status", "validated")
+                    if key in item
+                }
+                if compact_item:
+                    compacted.append(compact_item)
+            entry["providers"] = compacted
+        elif "providers" in entry:
+            entry["providers"] = []
+        skipped = entry.get("skipped_providers")
+        if isinstance(skipped, list):
+            entry["skipped_providers"] = [
+                _compact_skipped_entry(item)
+                for item in skipped
+                if isinstance(item, dict)
+            ]
+        summary = entry.get("summary")
+        if isinstance(summary, dict) and summary:
+            reduced = {
+                key: value
+                for key, value in summary.items()
+                if not (key in entry and entry[key] == value)
+            }
+            if reduced:
+                entry["summary"] = reduced
+            else:
+                entry.pop("summary", None)
+    elif job == "combined":
+        steps = entry.get("steps")
+        if isinstance(steps, dict):
+            for name, step in steps.items():
+                if isinstance(step, dict):
+                    _compact_result_for_job(step, str(name))
+
+
+def _compact_result_for_storage(
+    result: Any, job: str | None = None
+) -> dict[str, Any]:
+    """Bound duplicated snapshots in a persisted job result.
 
     The returned result of a live run is unchanged. Only the copy stored in
     ``last_result`` / ``last_recovery`` keeps a bounded prefix of
-    ``waiting_for_cooldown`` and records the full count separately. The full
+    ``waiting_for_cooldown`` and records the full count separately, and
+    historical provider-level change/skip arrays are removed or summarized.
+    ``provider_update.providers`` stays intact for Provider Discovery. The full
     live cooldown list remains owned by ``model_waits`` and
     ``waiting_snapshot()``, so no cooldown or recovery decision depends on the
     stored historical snapshot.
@@ -350,11 +436,14 @@ def _compact_result_for_storage(result: Any) -> dict[str, Any]:
             entry["auth_failures_count"] = len(auth)
 
     _compact_entry(stored)
+    _compact_result_for_job(stored, job)
     steps = stored.get("steps")
     if isinstance(steps, dict):
-        for step in steps.values():
+        for name, step in steps.items():
             if isinstance(step, dict):
                 _compact_entry(step)
+                if job != "combined":
+                    _compact_result_for_job(step, str(name))
     return stored
 
 
@@ -408,7 +497,7 @@ def _normalize_job(raw: Any, job: str, tz_name: str) -> dict[str, Any]:
     next_at = _parse_dt(raw.get("next_execution_at"))
     base["next_execution_at"] = _iso(next_at) if next_at else None
     if isinstance(raw.get("last_result"), dict):
-        base["last_result"] = _compact_result_for_storage(raw["last_result"])
+        base["last_result"] = _compact_result_for_storage(raw["last_result"], job)
     if not base["enabled"]:
         base["next_execution_at"] = None
     return base
@@ -2323,7 +2412,7 @@ class ModelMaintenanceService:
         async with self._lock:
             jobs = self._state["jobs"]
             jobs[job]["last_execution_at"] = _iso(now)
-            jobs[job]["last_result"] = _compact_result_for_storage(result)
+            jobs[job]["last_result"] = _compact_result_for_storage(result, job)
             if job == "combined" and consumed:
                 steps = result.get("steps") if isinstance(result.get("steps"), dict) else {}
                 for other in consumed:
@@ -2331,7 +2420,7 @@ class ModelMaintenanceService:
                         continue
                     step = steps.get(other) if isinstance(steps, dict) else None
                     if isinstance(step, dict):
-                        stored = _compact_result_for_storage(step)
+                        stored = _compact_result_for_storage(step, other)
                         stored["via"] = "combined"
                     else:
                         stored = {"ok": bool(result.get("ok")), "via": "combined"}

@@ -876,3 +876,221 @@ async def test_maintenance_recovery_summary_is_not_duplicated_in_runtime_write(
         )
     finally:
         mm.reset_for_tests()
+
+
+def _production_like_refresh_result(provider_count: int = 16, models: int = 6):
+    until = "2026-12-29T12:10:00+00:00"
+    entries = []
+    skipped = []
+    added = []
+    for index in range(provider_count):
+        provider = f"provider-{index:02d}"
+        model_ids = [f"{provider}/model-{j}" for j in range(models)]
+        added.extend(f"{provider}:{model_id}" for model_id in model_ids)
+        entries.append(
+            {
+                "provider": provider,
+                "display_name": f"Provider {index:02d}",
+                "status": "ok",
+                "ok": True,
+                "discovered": len(model_ids),
+                "added": list(model_ids),
+                "removed": [],
+                "returned": [],
+                "metadata_changed": [],
+                "preserved_last_known_good": False,
+                "recovered": False,
+                "recovery_status": "healthy",
+            }
+        )
+        if index < 6:
+            skipped.append(
+                {
+                    "provider": f"cooldown-{index:02d}",
+                    "display_name": f"Cooldown {index:02d}",
+                    "status": "skipped",
+                    "ok": False,
+                    "skipped": True,
+                    "reason": "rate_limited",
+                    "kind": "waiting",
+                    "waiting": True,
+                    "until": until,
+                    "discovered": 0,
+                    "recovery_status": "waiting_cooldown",
+                }
+            )
+    return {
+        "ok": True,
+        "partial": True,
+        "manual": True,
+        "summary": {
+            "providers_checked": provider_count,
+            "providers_skipped": len(skipped),
+            "providers_failed": 0,
+            "discovered": provider_count * models,
+            "added": len(added),
+            "removed": 0,
+            "returned": 0,
+            "metadata_changed": 0,
+        },
+        "providers": entries,
+        "added": added,
+        "removed": [],
+        "returned": [],
+        "metadata_changed": [],
+        "waiting_for_cooldown": [
+            {
+                "provider": f"cooldown-{index:02d}",
+                "model": "*",
+                "kind": "waiting",
+                "until": until,
+                "reason": "rate_limited",
+            }
+            for index in range(6)
+        ],
+        "partial_failures": [],
+        "skipped_providers": skipped,
+        "recovered": [],
+    }
+
+
+def _production_like_testing_result(provider_count: int = 16):
+    providers = [
+        {
+            "provider": f"provider-{index:02d}",
+            "display_name": f"Provider {index:02d}",
+            "status": "available",
+            "validated": True,
+        }
+        for index in range(provider_count)
+    ]
+    skipped = [
+        {
+            "provider": f"cooldown-{index:02d}",
+            "display_name": f"Cooldown {index:02d}",
+            "status": "skipped",
+            "ok": False,
+            "skipped": True,
+            "reason": "rate_limited",
+            "kind": "waiting",
+            "waiting": True,
+            "until": "2026-12-29T12:10:00+00:00",
+            "discovered": 0,
+        }
+        for index in range(6)
+    ]
+    summary = {
+        "discovered": 96,
+        "tested": 96,
+        "passed": 90,
+        "failed": 6,
+        "skipped": 6,
+        "not_configured": 0,
+        "not_attempted": 0,
+        "rate_limited": 6,
+        "invalid": 0,
+        "auth_error": 0,
+        "insufficient_credits": 0,
+        "partial": False,
+        "providers_skipped": 6,
+        "waiting_count": 6,
+        "recovered_count": 0,
+        "recovery_status": "waiting_cooldown",
+    }
+    return {
+        "ok": True,
+        **summary,
+        "providers": providers,
+        "waiting_for_cooldown": [
+            {
+                "provider": "provider-00",
+                "model": f"provider-00/model-{index}",
+                "until": "2026-12-29T12:10:00+00:00",
+                "reason": "rate_limited",
+            }
+            for index in range(6)
+        ],
+        "partial_failures": [
+            {
+                "provider": "provider-00",
+                "failed": 1,
+                "reasons": ["RATE_LIMITED"],
+            }
+        ],
+        "auth_failures": [],
+        "recovered": [],
+        "skipped_providers": skipped,
+        "pool_updated": True,
+        "snapshot_saved": True,
+        "summary": dict(summary),
+    }
+
+
+@pytest.mark.asyncio
+async def test_maintenance_result_compaction_measurement_with_cooldown_snapshot(monkeypatch):
+    store = _store_fixture(monkeypatch)
+    clock_now = datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(mm, "_now", lambda: clock_now)
+    monkeypatch.setattr(mm, "_pm", lambda: None)
+    mm.reset_for_tests()
+    try:
+        service = mm.get_service()
+        await service.ensure_loaded()
+        until = (clock_now + timedelta(seconds=600)).isoformat()
+        async with service._lock:
+            service._state["model_waits"]["openrouter"] = {
+                f"vendor/model-name-{index:03d}": {
+                    "until": until,
+                    "reason": "rate_limited",
+                }
+                for index in range(160)
+            }
+        refresh = _production_like_refresh_result()
+        testing = _production_like_testing_result()
+        await service._record_job_result("model_refresh", refresh, clock_now)
+        await service._record_job_result("model_testing", testing, clock_now)
+        new_runtime = store.docs[mm.DOCUMENT_KEY]
+        new_parsed = json.loads(new_runtime)
+        stored_refresh = new_parsed["jobs"]["model_refresh"]["last_result"]
+        stored_testing = new_parsed["jobs"]["model_testing"]["last_result"]
+        assert "added" not in stored_refresh["providers"][0]
+        assert "display_name" not in stored_refresh["skipped_providers"][0]
+        assert "summary" not in stored_testing
+        assert stored_testing["providers"] == [
+            {"provider": f"provider-{index:02d}", "status": "available", "validated": True}
+            for index in range(16)
+        ]
+        assert "display_name" not in stored_testing["skipped_providers"][0]
+
+        # Rebuild the pre-compaction document shape for a like-for-like size.
+        old_parsed = copy.deepcopy(new_parsed)
+        old_parsed["jobs"]["model_refresh"]["last_result"] = copy.deepcopy(refresh)
+        old_parsed["jobs"]["model_testing"]["last_result"] = copy.deepcopy(testing)
+        old_runtime = json.dumps(old_parsed, separators=(",", ":"), sort_keys=True)
+        new_runtime_sorted = json.dumps(new_parsed, separators=(",", ":"), sort_keys=True)
+
+        def _body(document: str) -> int:
+            return _bytes(json.dumps(
+                {"key": mm.DOCUMENT_KEY, "value": document, "value_type": "str"},
+                separators=(",", ":"),
+            ))
+
+        old_runtime_bytes = _bytes(old_runtime)
+        new_runtime_bytes = _bytes(new_runtime_sorted)
+        old_body_bytes = _body(old_runtime)
+        new_body_bytes = _body(new_runtime_sorted)
+        assert new_runtime_bytes < old_runtime_bytes
+        assert new_body_bytes < old_body_bytes
+        assert len(new_parsed["model_waits"]["openrouter"]) == 160
+        print(
+            f"MAINTENANCE_RESULT_COMPACTION old_doc={old_runtime_bytes} "
+            f"new_doc={new_runtime_bytes} saved_doc={old_runtime_bytes - new_runtime_bytes} "
+            f"old_body={old_body_bytes} new_body={new_body_bytes} "
+            f"saved_body={old_body_bytes - new_body_bytes} "
+            f"refresh_result_old={_bytes(json.dumps(refresh, separators=(',', ':'), sort_keys=True))} "
+            f"refresh_result_new={_bytes(json.dumps(stored_refresh, separators=(',', ':'), sort_keys=True))} "
+            f"testing_result_old={_bytes(json.dumps(testing, separators=(',', ':'), sort_keys=True))} "
+            f"testing_result_new={_bytes(json.dumps(stored_testing, separators=(',', ':'), sort_keys=True))}"
+        )
+    finally:
+        mm.reset_for_tests()

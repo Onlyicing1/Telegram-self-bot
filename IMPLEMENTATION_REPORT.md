@@ -735,3 +735,107 @@ production telemetry.
 - Any future external consumer that needs full recovery lists must read the
   canonical `jobs[target].last_result` or `waiting_snapshot()`; no such reader
   exists in the repository today.
+
+## 14. Stored-result compaction, `/models` audit, Telegram RPC attribution and Render coverage (2026-12-29)
+
+### 14.1 Base and scope
+
+- Verified base before editing: `0037863a05c9cc205d8195bce549dae524588541` on
+  clean local `main`, synchronized with freshly fetched `origin/main`; no
+  stashes, untracked files or worktree changes were present.
+- Only the four requested workstreams were touched. No database schema,
+  migration, RPC, scheduler cadence, retry/cooldown/quarantine policy,
+  `DATABASE_ARCHITECTURE.md`, or production setting was changed.
+
+### 14.2 Root causes and implementation
+
+- **WS1 — compact stored maintenance results.** `model_refresh.last_result`
+  persisted each provider's full `added`/`removed`/`returned`/
+  `metadata_changed` arrays already summarized by top-level lists and counters,
+  plus full skipped-provider objects; `model_testing.last_result` persisted
+  display-name boilerplate in its provider/skipped lists and a duplicate nested
+  `summary` where produced. Storage-only compaction now runs in
+  `_compact_result_for_storage(result, job)` (including combined steps and
+  legacy load normalization): refresh provider/partial-failure entries drop
+  only duplicated change arrays; skipped provider entries keep identity, reason,
+  status/recovery/cooldown fields and drop display-name/constant/falsy fields;
+  testing providers keep provider/status/validated, skipped entries are
+  compacted the same way, and nested summary keys identical to top-level values
+  are removed. `provider_update.providers` is untouched. Live results and
+  cooldown/recovery decisions are unchanged, and no-op writes remain suppressed.
+- **WS2 — duplicate provider `/models` requests.** Root cause is two distinct
+  operations: `probe_provider()` validates a key with a lightweight request
+  (10s timeout, Gemini `pageSize=1`, body ignored, non-401/403/transport outcomes
+  classified `available_unverified`), while `fetch_models(force_refresh=True)`
+  retrieves the complete catalog (15s timeout, Gemini pagination `pageSize=100`
+  up to 10 pages, body parsing/filtering, module-level status/source/error/cache,
+  fallback catalog). Reusing the probe response would break validation semantics,
+  pagination/catalog completeness, timeout and failure classification (including
+  not turning a 429 into success). The flow was therefore intentionally left
+  unchanged; regression tests prove existing request counts and behavior.
+- **WS3 — Telegram RPC egress attribution.** Added bounded, always-on category
+  attribution in `backend/runtime/telethon_traffic.py`. Existing sender
+  `MessagePacker.get` and `connection.send` are wrapped (no new client/listener/
+  loop/scheduler); request type names map to fixed categories (`upload`,
+  `download`, `message_send`, `message_edit`, `history`, `updates_sync`,
+  `protocol_ack`, `keepalive`, `auth_session`, `other`). Successful sends record
+  encrypted payload length: homogeneous batches are exact per category, mixed
+  batches record `mixed_batches`/`mixed_payload_bytes` and proportional
+  `estimated_payload_bytes`, and direct unbatched sends are
+  `unclassified_payload_bytes`. Existing stream byte counts and
+  `TELETHON_TRAFFIC` remain; a bounded `TELETHON_RPC_ATTRIBUTION` summary is
+  emitted by the existing 5-minute diagnostics flush. No content, credentials,
+  session data, files or identifiers are logged.
+- **WS4 — Render reconciliation coverage.** Documented the source-backed
+  measured/unmeasured traffic map in `INVESTIGATION.md` section 8. Fixed the
+  one safe uncovered HTTP client: `render_bandwidth_sources_diagnostic.py`
+  now adds `egress.async_client_kwargs(egress.RENDER_API, "render")`. Remaining
+  gaps (TCP/TLS/headers/DNS/retransmits, Supabase Storage/auth SDK clients,
+  MTProto encryption/TCPFull framing, mixed-batch estimates, websocket/OS
+  traffic) are documented rather than hidden by invasive interception.
+
+### 14.3 Exact files changed
+
+- `backend/ai/model_maintenance.py`
+- `backend/runtime/telethon_traffic.py`
+- `backend/services/render_bandwidth_sources_diagnostic.py`
+- `tests/test_model_maintenance.py`
+- `tests/test_outbound_write_minimization.py`
+- `tests/test_telethon_traffic.py`
+- `tests/test_render_bandwidth_sources_diagnostic.py`
+- `INVESTIGATION.md`
+- `IMPLEMENTATION_REPORT.md`
+
+### 14.4 Measurements and request counts (offline fixtures)
+
+- **WS1 fixture** (16 providers x 6 models, 6 skipped cooldown providers, 160
+  live `model_waits`; deterministic JSON `separators=(",",":")`,
+  `sort_keys=True`): runtime document **30,553 -> 25,899 bytes** (-4,654,
+  -15.2%); simulated PostgREST body **34,216 -> 29,022 bytes** (-5,194,
+  -15.2%); `model_refresh.last_result` **11,634 -> 8,158 bytes**;
+  `model_testing.last_result` **4,264 -> 3,086 bytes**. This fixture is larger
+  than the supplied production snapshot and is not a production measurement;
+  the supplied production sizes (`model_refresh` ~6,022 B, `model_testing`
+  ~3,147 B) were not live-captured after this change.
+- **WS2 request counts** (real httpx transport doubles; combined workflow with
+  model-testing stubbed): success **2 -> 2** (probe + fetch); HTTP 429
+  **2 -> 2** and refresh records `rate_limited`/429, not success; timeout
+  **2 -> 2** with probe `available_unverified` and refresh `temporary`/
+  `discovery_failed`; automatic recovery auth failure **1 -> 1** (refresh gate
+  skips after probe); active cooldown/quarantine **0 requests**, then recovery
+  after 600s resumes with **2** requests. No request reduction was implemented.
+- **WS4 coverage:** see `INVESTIGATION.md` section 8 for the complete source
+  map, exact gaps and estimated-vs-exact distinctions.
+
+### 14.5 Tests and checks
+
+- Focused suites (`test_model_maintenance.py`, `test_outbound_write_minimization.py`,
+  `test_telethon_traffic.py`, `test_egress_attribution.py`,
+  `test_egress_nat_attribution.py`, `test_render_bandwidth_sources_diagnostic.py`):
+  **206 passed** in 3.37s.
+- Full tracked suite `.venv/bin/python -m pytest -q`: **9,082 passed,
+  27 skipped, 5 warnings in 208.03s**, exit 0.
+- `.venv/bin/python -m compileall -q backend tests`: exit 0.
+- `git diff --check`: exit 0.
+- No live deployment, production telemetry comparison or production bandwidth
+  claim was made.
