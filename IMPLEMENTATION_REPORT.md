@@ -278,3 +278,115 @@ evidence, not live production measurements.
   `e4a03e09dd0d90a058788e525ecd08ce40dbb039`, has no file overlap with the
   Recovery fix, and was pushed as a new remote branch on 2026-12-29 without
   overwriting an existing branch.
+
+## 10. Outbound-write minimization follow-up (2026-12-29)
+
+### 10.1 Base and synchronization
+
+- Actual base commit: `f26ef63fa9e617778814b5f2997c0984cabf2ae8` (`origin/main`
+  after fetch on 2026-12-29). Local `main` was at `45a4d145...`, 15 commits
+  behind `origin/main`; it was fast-forwarded only to `f26ef63` (the 9 upstream
+  commits, including `0ae2f74` Supabase hotspot fixes and `8845054` maintenance
+  recovery fixes). No merge, rebase, reset or force-push was used.
+- `origin/main` already contains `0ae2f74` (compact AI interaction documents,
+  no-op interaction update, one-write Edit attach, atomic `bot_settings`
+  upsert). Those upstream fixes were kept unchanged; the overlapping local
+  `chat_interaction.py` changes were superseded by the upstream version, while
+  `db/client.py` combines the upstream atomic upsert with no-op detection.
+- `backend/services/appearance_media_refs.py` investigation: before this sync,
+  the worktree matched `HEAD` `45a4d14` blob `7e6ff1dc...` (382-line v1) and
+  `git diff` was empty. A prior restoration had replaced the user's snapshot
+  version `fdce82b757...` (319-line v2 direct Helper `messages.uploadMedia`
+  flow) with that `HEAD` version. That change is recoverable from Freebuff
+  snapshot tree `a368cd70f7503dca173d5bb8cb554a6e0323dae8` (and the three
+  pre-existing untracked test files match that snapshot's hashes and remain
+  untouched). Latest `origin/main` deliberately removes
+  `appearance_media_refs.py` in merge `971df53` in favor of public HTTP inline
+  video delivery, so the recovered version was not restored over upstream; a
+  local recovery copy is at `/tmp/outbound-backup/appearance_media_refs.recovered.py`.
+
+### 10.2 Changes
+
+- `backend/db/client.py`: keeps the upstream `.upsert(..., on_conflict="key")`
+  path (one PATCH, no pre-write SELECT for unknown/changed values) and adds
+  known-value tracking seeded by `bot_settings` reads and successful writes, so
+  an unchanged known value returns `True` with zero requests. Fallback clients
+  without `upsert` compare the stored value and skip identical writes. Failed
+  writes clear the cached value; the in-memory fallback skips unchanged writes.
+  Legacy AED shard saves skip unchanged shard documents in both DB and fallback.
+- `backend/services/anti_edit_delete_service.py`: replaces contiguous shard
+  splitting with deterministic SHA-1 id-hash assignment plus capacity overflow.
+  The four existing shard keys and JSON-array document format are unchanged.
+  Reads still combine all shards, filter by owner, sort by `captured_at`
+  descending and cap at `MAX_ARCHIVE_ROWS`; legacy contiguous shards remain
+  fully readable.
+- `backend/ai/model_maintenance.py`: semantic state signature (ignores
+  `updated_at`) skips identical persistence; `update_job` reports a change only
+  when enabled/schedule actually differs; a valid loaded document seeds the
+  persisted signature. Upstream quarantine/recovery behavior is preserved and
+  a failed write rolls back.
+- `backend/ai/test_snapshot.py`: deduplicates semantically identical snapshots
+  (ignoring `created_at`) per writer identity; a failed write is not cached.
+- `backend/ai/fallback_settings.py` and
+  `backend/services/optional_traffic_service.py`: unchanged updates/toggles
+  return success without writing.
+- `backend/services/ghost_seen_v2.py`: compares the stored value and skips an
+  unchanged allow-list write.
+- `tests/test_outbound_write_minimization.py`: 10 regression tests with
+  serialized write/byte measurements, covering known-value upsert skip,
+  single-key isolation, legacy shard append/restart compatibility, interaction
+  no-op/multi-field writes, Edit attach coalescing, maintenance/snapshot
+  dedup and rollback, and small settings toggles.
+
+### 10.3 Tests and results
+
+- Focused: `python3 -m pytest -q tests/test_outbound_write_minimization.py
+  tests/test_supabase_bandwidth_hotspots.py` → **24 passed**.
+- Broader related suites (interaction, auto-delete, appearance, fallback,
+  optional traffic, Ghost Seen, egress, Supabase transport, maintenance,
+  snapshot, AED and task routing): **940 passed** in 42.82s.
+- Full tracked suite: `python3 -m pytest -q
+  --ignore=tests/test_runtime_session_terminal.py
+  --ignore=tests/test_settings_persistence_regressions.py
+  --ignore=tests/test_provider_failure_classification.py` → **9051 passed, 27
+  skipped** in 176.74s.
+- `python3 -m compileall -q backend tests/test_outbound_write_minimization.py`
+  and `git diff --check` → exit 0.
+- Fixture measurements (not production): generic 282,203-byte unrelated
+  document untouched with one 52-byte key update; upsert known-value path 0
+  writes, one 104-byte change; legacy AED 170 rows 2 changed shards/173,139
+  bytes → 1 shard/45,565 bytes; compact interaction document 50,567 bytes with
+  0 no-op writes; Edit attach 2 writes (was 3) at 28,826 bytes; maintenance
+  61,591-byte document 0 unchanged writes, 61,592-byte change; snapshot 53,132
+  bytes repeated 0 writes; small settings unchanged toggles 0 writes.
+- Three pre-existing untracked test files were excluded and left untouched;
+  they fail independently of this change (`test_runtime_session_terminal.py`
+  collection `ImportError`, `test_settings_persistence_regressions.py` fixture
+  `AttributeError`, `test_provider_failure_classification.py` 14 provider
+  classification assertion failures on this base).
+
+### 10.4 Limitations
+
+- These are offline fixture and source-level results. No production Render
+  bandwidth reduction is claimed; a post-deploy comparison is still required.
+- Real AI interaction transitions still rewrite the compacted registry
+  document, legacy AED still rewrites one quarter-sized shard when it changes,
+  scheduled maintenance still persists at boundary/result, and candidate-pool
+  timestamp refresh plus partial egress attribution remain unchanged.
+- The generic unchanged-write skip uses an in-process known-value cache for
+  upsert-capable clients: a cold process sends one atomic upsert for a key it
+  has not read or written yet; after a read or successful write, identical
+  writes send no request.
+- No Render deployment, Supabase schema/migration/RPC change, or
+  `DATABASE_ARCHITECTURE.md` edit was made.
+
+### 10.5 Delivery status
+
+- Normal commit created on `main` and pushed to `origin/main`; a post-push fetch
+  verifies local `HEAD` and `origin/main` resolve to the exact same commit SHA,
+  reported in the task response and `git log origin/main`. No history was
+  rewritten and no force-push was used.
+- Worktree has no modified or staged tracked files. The three pre-existing
+  untracked test files remain preserved and untouched. The temporary pre-ff
+  stash `outbound-write-minimization-pre-ff` and `/tmp/outbound-backup` backups
+  were retained for recovery.

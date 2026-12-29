@@ -468,21 +468,43 @@ def _fitted(document: dict[str, Any]) -> str:
         results = results[: max(0, len(results) // 2)]
 
 
+_last_snapshot_write: tuple[object, str] | None = None
+
+
+def _snapshot_signature(payload: str) -> str:
+    try:
+        document = json.loads(payload)
+    except Exception:
+        return payload
+    if isinstance(document, dict):
+        document.pop("created_at", None)
+    return json.dumps(document, separators=(",", ":"), sort_keys=True, default=str)
+
+
 async def save_snapshot(snapshot: dict[str, Any]) -> bool:
     """Persist one snapshot. True only when the durable write landed.
 
     The document is written in ONE call, so a failure leaves the previous
     complete snapshot exactly as it was — never a half-written result set.
+    Re-saving an identical snapshot (ignoring the save timestamp) is a no-op
+    so repeated maintenance/refresh paths cannot retransmit the same document.
     """
+    global _last_snapshot_write
     payload = _fitted(snapshot)
+    writer = db_client.settings_document_write
+    signature = _snapshot_signature(payload)
+    if _last_snapshot_write == (writer, signature):
+        return True
     try:
-        saved = await db_client.settings_document_write(SNAPSHOT_KEY, payload)
+        saved = await writer(SNAPSHOT_KEY, payload)
     except Exception as exc:  # pragma: no cover - defensive, the helper never raises
         logger.warning("[TEST_SNAPSHOT] write failed: %s", exc)
         return False
     if not saved:
         logger.warning("[TEST_SNAPSHOT] the snapshot write did not land")
-    return bool(saved)
+        return False
+    _last_snapshot_write = (writer, signature)
+    return True
 
 
 def _validated(document: Any) -> dict[str, Any]:

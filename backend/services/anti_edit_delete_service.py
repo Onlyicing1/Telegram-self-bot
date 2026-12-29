@@ -925,10 +925,30 @@ def already_handled(key: str, monotonic_now: float | None = None) -> bool:
 # ── Archive rows ─────────────────────────────────────────────────────────────
 
 def _split_shards(rows: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
-    shards: list[list[dict[str, Any]]] = []
-    for index in range(SHARD_COUNT):
-        start = index * ROWS_PER_SHARD
-        shards.append(rows[start:start + ROWS_PER_SHARD])
+    """Stable shard assignment so one new/removed row changes ONE shard.
+
+    The legacy store keeps each shard as one JSON document, so rewriting a
+    shard retransmits every row in it. A contiguous newest-first split shifted
+    every row across shard boundaries on append (rewriting all populated
+    shards). Rows are instead assigned by a deterministic id hash, preserving
+    each surviving row's shard across appends/deletes; overflow falls into the
+    next shard with capacity so every shard stays within ROWS_PER_SHARD.
+    """
+    shards: list[list[dict[str, Any]]] = [[] for _ in range(SHARD_COUNT)]
+    overflow: list[tuple[dict[str, Any], int]] = []
+    for row in rows:
+        identity = str(row.get("id") or "").encode("utf-8")
+        preferred = hashlib.sha1(identity).digest()[0] % SHARD_COUNT
+        if len(shards[preferred]) < ROWS_PER_SHARD:
+            shards[preferred].append(row)
+        else:
+            overflow.append((row, preferred))
+    for row, preferred in overflow:
+        for step in range(1, SHARD_COUNT):
+            target = (preferred + step) % SHARD_COUNT
+            if len(shards[target]) < ROWS_PER_SHARD:
+                shards[target].append(row)
+                break
     return shards
 
 

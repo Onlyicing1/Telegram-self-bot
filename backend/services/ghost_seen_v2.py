@@ -207,9 +207,12 @@ async def _persist_allowed_to_db() -> bool:
         def _write_sync() -> None:
             with _persist_lock:
                 value = json.dumps(sorted(_allowed_chats))
-                existing = db.table("bot_settings").select("key").eq("key", "ghost_seen_allowed_chats").execute()
+                existing = db.table("bot_settings").select("key, value").eq("key", "ghost_seen_allowed_chats").execute()
                 data = getattr(existing, "data", None) or []
                 if data:
+                    row = data[0] if isinstance(data, list) else data
+                    if isinstance(row, dict) and row.get("value") == value:
+                        return
                     db.table("bot_settings").update({"value": value}).eq("key", "ghost_seen_allowed_chats").execute()
                 else:
                     db.table("bot_settings").insert({"key": "ghost_seen_allowed_chats", "value": value, "value_type": "str"}).execute()

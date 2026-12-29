@@ -457,6 +457,7 @@ class ModelMaintenanceService:
         self._lock = asyncio.Lock()
         self._active = ""
         self._recovery_inflight = False
+        self._last_persisted_signature: str | None = None
 
     # ── persistence / snapshot ──
 
@@ -465,6 +466,7 @@ class ModelMaintenanceService:
         self._loaded = False
         self._active = ""
         self._recovery_inflight = False
+        self._last_persisted_signature = None
 
     def is_loaded(self) -> bool:
         return self._loaded
@@ -490,6 +492,7 @@ class ModelMaintenanceService:
             except Exception as exc:  # noqa: BLE001 — read failure keeps defaults
                 logger.warning("MODEL_MAINTENANCE load_failed error=%s", type(exc).__name__)
                 raw, readable = None, False
+            loaded_valid = False
             if readable and raw:
                 try:
                     parsed = json.loads(raw)
@@ -497,6 +500,7 @@ class ModelMaintenanceService:
                     parsed = None
                     logger.warning("MODEL_MAINTENANCE load_invalid_json")
                 self._state = _normalize_state(parsed)
+                loaded_valid = parsed is not None
             elif readable:
                 self._state = default_state()
             else:
@@ -504,6 +508,9 @@ class ModelMaintenanceService:
             self._loaded = True
             self._active = ""
             self._recovery_inflight = False
+            self._last_persisted_signature = (
+                self._state_signature() if loaded_valid else None
+            )
             summary = self._state
         logger.info(
             "MODEL_MAINTENANCE loaded readable=%s jobs_enabled=%d recovery_due=%s",
@@ -518,6 +525,12 @@ class ModelMaintenanceService:
             await self.load()
         return self._state
 
+    def _state_signature(self) -> str:
+        document = copy.deepcopy(self._state)
+        document.pop("updated_at", None)
+        document["schema_version"] = SCHEMA_VERSION
+        return json.dumps(document, separators=(",", ":"), sort_keys=True, default=str)
+
     def _document(self) -> str:
         self._state["updated_at"] = _iso(_now())
         document = copy.deepcopy(self._state)
@@ -525,6 +538,9 @@ class ModelMaintenanceService:
         return json.dumps(document, separators=(",", ":"), sort_keys=True, default=str)
 
     async def _persist_locked(self) -> bool:
+        signature = self._state_signature()
+        if signature == self._last_persisted_signature:
+            return True
         payload = self._document()
         try:
             saved = await db_client.settings_document_write(DOCUMENT_KEY, payload)
@@ -533,7 +549,9 @@ class ModelMaintenanceService:
             return False
         if not saved:
             logger.warning("MODEL_MAINTENANCE write_refused")
-        return bool(saved)
+            return False
+        self._last_persisted_signature = signature
+        return True
 
     # ── schedule configuration ──
 
@@ -655,25 +673,30 @@ class ModelMaintenanceService:
             if enabled is not None:
                 if not isinstance(enabled, bool):
                     return False, "Enabled must be on or off."
-                current["enabled"] = enabled
-                changed = True
+                if current.get("enabled") != enabled:
+                    current["enabled"] = enabled
+                    changed = True
             if schedule is not None:
                 try:
-                    current["schedule"] = normalize_schedule(
+                    normalized = normalize_schedule(
                         schedule, timezone_name or current["schedule"].get("timezone")
                     )
                 except ValueError as exc:
                     self._state["jobs"][job] = previous
                     return False, str(exc)
-                changed = True
+                if normalized != current["schedule"]:
+                    current["schedule"] = normalized
+                    changed = True
             elif timezone_name is not None:
                 zone = _valid_tz(timezone_name)
                 if not zone:
                     return False, "Timezone must be a valid IANA name."
-                current["schedule"] = normalize_schedule(
+                normalized = normalize_schedule(
                     {**current["schedule"], "timezone": zone}, zone
                 )
-                changed = True
+                if normalized != current["schedule"]:
+                    current["schedule"] = normalized
+                    changed = True
             if changed:
                 now = _now()
                 if current.get("enabled"):

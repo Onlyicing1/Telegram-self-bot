@@ -2847,9 +2847,13 @@ def _bot_settings_get_sync(key: str) -> str | None:
         data = getattr(result, "data", None)
         if isinstance(data, dict):
             value = data.get("value")
+            if isinstance(value, str):
+                _remember_bot_settings_value(db, key, value)
             return value if isinstance(value, str) and value.strip() else None
         if isinstance(data, list) and data:
             value = data[0].get("value")
+            if isinstance(value, str):
+                _remember_bot_settings_value(db, key, value)
             return value if isinstance(value, str) and value.strip() else None
         return None
     except Exception as exc:
@@ -2882,9 +2886,13 @@ def _bot_settings_get_state_sync(key: str) -> tuple[str | None, bool]:
         data = getattr(result, "data", None)
         if isinstance(data, dict):
             value = data.get("value")
+            if isinstance(value, str):
+                _remember_bot_settings_value(db, key, value)
             return (value if isinstance(value, str) and value.strip() else None), True
         if isinstance(data, list) and data:
             value = data[0].get("value")
+            if isinstance(value, str):
+                _remember_bot_settings_value(db, key, value)
             return (value if isinstance(value, str) and value.strip() else None), True
         return None, True
     except Exception as exc:
@@ -2905,15 +2913,42 @@ async def aed_get_document_state(key: str) -> tuple[str | None, bool]:
         return None, False
 
 
+_bot_settings_known_db = None
+_bot_settings_known: dict[str, str] = {}
+
+
+def _remember_bot_settings_value(db, key: str, value: str) -> None:
+    global _bot_settings_known_db, _bot_settings_known
+    if db is not _bot_settings_known_db:
+        _bot_settings_known_db = db
+        _bot_settings_known = {}
+    _bot_settings_known[key] = value
+
+
+def _known_bot_settings_value(db, key: str) -> str | None:
+    if db is not _bot_settings_known_db:
+        return None
+    return _bot_settings_known.get(key)
+
+
+def _forget_bot_settings_value(db, key: str) -> None:
+    if db is _bot_settings_known_db:
+        _bot_settings_known.pop(key, None)
+
+
 def _bot_settings_put_sync(key: str, value: str) -> bool:
     db = get_db()
     if db is None:
         if _check_available():
             logger.error("[SETTINGS_DB] write %s FAILED: Supabase is configured but unavailable", key)
             return False
+        if _fallback["bot_settings"].get(key) == value:
+            return True
         _fallback["bot_settings"][key] = value
         return True
     try:
+        if _known_bot_settings_value(db, key) == value:
+            return True
         table = db.table("bot_settings")
         payload = {"key": key, "value": value, "value_type": "str"}
         upsert = getattr(table, "upsert", None)
@@ -2922,13 +2957,20 @@ def _bot_settings_put_sync(key: str, value: str) -> bool:
             # a pre-write SELECT plus INSERT/UPDATE for every document write.
             upsert(payload, on_conflict="key").execute()
         else:
-            existing = table.select("key").eq("key", key).limit(1).execute()
-            if getattr(existing, "data", None):
-                db.table("bot_settings").update({"value": value}).eq("key", key).execute()
+            existing = table.select("key, value").eq("key", key).limit(1).execute()
+            rows = getattr(existing, "data", None)
+            if rows:
+                row = rows[0] if isinstance(rows, list) else rows
+                if isinstance(row, dict) and row.get("value") == value:
+                    _remember_bot_settings_value(db, key, value)
+                    return True
+                table.update({"value": value}).eq("key", key).execute()
             else:
-                db.table("bot_settings").insert(payload).execute()
+                table.insert(payload).execute()
+        _remember_bot_settings_value(db, key, value)
         return True
     except Exception as exc:
+        _forget_bot_settings_value(db, key)
         logger.error("[AED_DB] write %s FAILED: %s", key, exc)
         record_event("database", "write anti_edit_delete document", 0, "ERROR", str(exc))
         return False
@@ -3027,11 +3069,17 @@ def _aed_save_shards_sync(shard_keys: list[str], shards: list[list]) -> bool:
         rows = shards[index] if index < len(shards) else []
         value = json.dumps(rows, separators=(",", ":"), default=str)
         if db is None:
+            if _fallback["bot_settings"].get(key) == value:
+                continue
             _fallback["bot_settings"][key] = value
             continue
         try:
-            existing = db.table("bot_settings").select("key").eq("key", key).limit(1).execute()
-            if getattr(existing, "data", None):
+            existing = db.table("bot_settings").select("key, value").eq("key", key).limit(1).execute()
+            existing_rows = getattr(existing, "data", None)
+            if existing_rows:
+                row = existing_rows[0] if isinstance(existing_rows, list) else existing_rows
+                if isinstance(row, dict) and row.get("value") == value:
+                    continue
                 db.table("bot_settings").update({"value": value}).eq("key", key).execute()
             else:
                 db.table("bot_settings").insert(

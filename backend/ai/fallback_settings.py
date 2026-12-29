@@ -188,6 +188,12 @@ async def update(
             updated["failure_threshold"] = failure_threshold
         if quarantine_seconds is not None:
             updated["quarantine_seconds"] = quarantine_seconds
+        if updated == current():
+            _cache = updated
+            _loaded = True
+            snapshot = dict(_cache)
+            apply_to_runtime(snapshot)
+            return True, "Saved."
         document = {
             "schema_version": SCHEMA_VERSION,
             "enabled": updated["enabled"],

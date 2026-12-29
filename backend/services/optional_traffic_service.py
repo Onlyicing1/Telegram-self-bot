@@ -184,6 +184,10 @@ async def set_enabled(key: str, enabled: bool) -> tuple[bool, str]:
             updated[name] = True
         else:
             updated.pop(name, None)
+        if updated == current:
+            _enabled = updated
+            _loaded = True
+            return True, "saved."
         payload = json.dumps(
             {"version": DOCUMENT_VERSION, "enabled": updated},
             separators=(",", ":"),
