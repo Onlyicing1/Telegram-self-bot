@@ -1634,6 +1634,36 @@ class ProviderManager:
             "quarantine_remaining_s": round(health.quarantine_remaining(provider), 1),
         }
 
+    def model_health_state(self, provider: str, model: str) -> dict[str, Any]:
+        """Compact per-model cooldown/quarantine view for Maintenance."""
+        health = self._health
+        state = health.model_state(provider, model)
+        return {
+            "state": state,
+            "available": state == ProviderHealthState.HEALTHY,
+            "cooldown_remaining_s": round(
+                health.model_cooldown_remaining(provider, model), 1
+            ),
+            "quarantine_remaining_s": round(
+                health.model_quarantine_remaining(provider, model), 1
+            ),
+        }
+
+    def active_model_waits(self) -> dict[tuple[str, str], dict[str, Any]]:
+        """Active model cooldowns/quarantines for Maintenance selection."""
+        return self._health.model_snapshot()
+
+    def take_expired_waits(self) -> tuple[set[str], set[tuple[str, str]]]:
+        """Return and clear provider/model waits that just expired.
+
+        Maintenance uses this when a recovery deadline is due so a quarantine
+        created only by runtime routing still triggers its targeted recovery.
+        """
+        return (
+            self._health.take_expired_provider_waits(),
+            self._health.take_expired_model_waits(),
+        )
+
     def record_maintenance_success(self, provider: str, model: str) -> bool:
         """A Model Maintenance test PROVED this pair usable.
 
@@ -1688,7 +1718,10 @@ class ProviderManager:
             if model:
                 self._health.record_model_failure(name, model, "rate_limited", wait or DEFAULT_COOLDOWN_SECONDS)
             else:
-                self._health.mark_cooling_down(name, seconds, "rate_limited")
+                # A provider-wide 429 uses the same failure streak/circuit as
+                # runtime failures so repeated Retry-After windows escalate to
+                # the configured quarantine instead of cooling forever.
+                self._health.record_failure(name, "rate_limited", seconds)
             return "rate_limited"
         if kind == "INVALID_MODEL":
             if model:

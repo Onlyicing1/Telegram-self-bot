@@ -527,6 +527,53 @@ class ProviderHealthTracker:
 
     # ── Introspection ──
 
+    def model_snapshot(self) -> dict[tuple[str, str], dict[str, Any]]:
+        """Active per-model cooldown/quarantine state (read-only).
+
+        Used by Model Maintenance so its candidate selection honors the same
+        ProviderManager state that runtime routing uses. Expired entries are
+        omitted; the caller treats absence as healthy.
+        """
+        now = time.monotonic()
+        result: dict[tuple[str, str], dict[str, Any]] = {}
+        for key, until in self._model_until.items():
+            if now < until:
+                result[key] = {
+                    "state": ProviderHealthState.COOLING_DOWN,
+                    "cooldown_remaining_s": round(max(0.0, until - now), 2),
+                    "quarantine_remaining_s": 0.0,
+                }
+        for key, until in self._model_quarantine_until.items():
+            if now < until:
+                result[key] = {
+                    "state": ProviderHealthState.QUARANTINED,
+                    "cooldown_remaining_s": 0.0,
+                    "quarantine_remaining_s": round(max(0.0, until - now), 2),
+                }
+        return result
+
+    def take_expired_provider_waits(self) -> set[str]:
+        """Return and clear provider cooldown/quarantine entries that expired."""
+        now = time.monotonic()
+        expired: set[str] = set()
+        for store in (self._cooldown_until, self._quarantine_until):
+            for name in list(store):
+                if store[name] <= now:
+                    store.pop(name, None)
+                    expired.add(name)
+        return expired
+
+    def take_expired_model_waits(self) -> set[tuple[str, str]]:
+        """Return and clear per-model cooldown/quarantine entries that expired."""
+        now = time.monotonic()
+        expired: set[tuple[str, str]] = set()
+        for store in (self._model_until, self._model_quarantine_until):
+            for key in list(store):
+                if store[key] <= now:
+                    store.pop(key, None)
+                    expired.add(key)
+        return expired
+
     def snapshot(self) -> dict[str, dict[str, Any]]:
         now = time.monotonic()
         result: dict[str, dict[str, Any]] = {}

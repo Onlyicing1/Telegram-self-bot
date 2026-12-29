@@ -555,29 +555,87 @@ class ModelMaintenanceService:
             return None
 
     def _recompute_recovery_due_locked(self, now: datetime) -> None:
+        """Compute the earliest effective recovery deadline.
+
+        Maintenance cooldown timestamps and ProviderManager's live
+        cooldown/quarantine state describe the SAME provider/model pair. For
+        one pair the later deadline wins, so a short Retry-After preserved in
+        Maintenance can never wake Recovery before ProviderManager's longer
+        model quarantine expires.
+        """
         if not self._testing_auto_enabled():
             self._state["recovery_due_at"] = None
             return
         configured = self._configured_provider_names()
-        candidates: list[datetime] = []
+        auth_providers = {
+            str(provider)
+            for provider, block in self._state["provider_blocks"].items()
+            if isinstance(block, dict) and block.get("kind") == "auth"
+        }
+        deadlines: dict[tuple[str, str], datetime] = {}
+
+        def _configured(provider: str) -> bool:
+            if configured is not None and provider not in configured:
+                return False
+            return provider not in auth_providers
+
+        def _add(key: tuple[str, str], until: datetime | None) -> None:
+            if until is None or until <= now:
+                return
+            current = deadlines.get(key)
+            if current is None or until > current:
+                deadlines[key] = until
+
         for provider, models in self._state["model_waits"].items():
-            if configured is not None and provider not in configured:
+            if not _configured(str(provider)):
                 continue
-            if (self._state["provider_blocks"].get(provider) or {}).get("kind") == "auth":
-                continue
-            for info in models.values():
-                until = _parse_dt((info or {}).get("until"))
-                if until:
-                    candidates.append(until)
+            for model, info in (models or {}).items():
+                _add((str(provider), str(model)), _parse_dt((info or {}).get("until")))
         for provider, block in self._state["provider_blocks"].items():
-            if not isinstance(block, dict) or block.get("kind") == "auth":
+            if not isinstance(block, dict) or not _configured(str(provider)):
                 continue
-            if configured is not None and provider not in configured:
-                continue
-            until = _parse_dt(block.get("until"))
-            if until:
-                candidates.append(until)
-        self._state["recovery_due_at"] = _iso(min(candidates)) if candidates else None
+            _add((str(provider), "*"), _parse_dt(block.get("until")))
+
+        pm = _pm()
+        if pm is not None:
+            try:
+                provider_health = pm.health_snapshot()
+            except Exception:
+                provider_health = {}
+            if isinstance(provider_health, dict):
+                for provider, info in provider_health.items():
+                    if not isinstance(info, dict) or not _configured(str(provider)):
+                        continue
+                    if info.get("state") not in ("cooling_down", "quarantined"):
+                        continue
+                    remaining = max(
+                        float(info.get("cooldown_remaining_s") or 0.0),
+                        float(info.get("quarantine_remaining_s") or 0.0),
+                    )
+                    if remaining > 0:
+                        _add(
+                            (str(provider), "*"),
+                            now + timedelta(seconds=remaining),
+                        )
+            try:
+                model_waits = pm.active_model_waits()
+            except Exception:
+                model_waits = {}
+            if isinstance(model_waits, dict):
+                for key, info in model_waits.items():
+                    if not isinstance(key, tuple) or len(key) != 2 or not isinstance(info, dict):
+                        continue
+                    provider, model = str(key[0]), str(key[1])
+                    if not provider or not model or not _configured(provider):
+                        continue
+                    remaining = max(
+                        float(info.get("cooldown_remaining_s") or 0.0),
+                        float(info.get("quarantine_remaining_s") or 0.0),
+                    )
+                    if remaining > 0:
+                        _add((provider, model), now + timedelta(seconds=remaining))
+
+        self._state["recovery_due_at"] = _iso(min(deadlines.values())) if deadlines else None
 
     async def update_job(
         self,
@@ -933,6 +991,61 @@ class ModelMaintenanceService:
                 "until": item["until"],
                 "reason": item.get("reason") or "waiting_cooldown",
             })
+        pm = _pm()
+        if pm is not None:
+            try:
+                provider_health = pm.health_snapshot()
+            except Exception:
+                provider_health = {}
+            if isinstance(provider_health, dict):
+                for provider, info in provider_health.items():
+                    if not isinstance(info, dict):
+                        continue
+                    if info.get("state") not in ("cooling_down", "quarantined"):
+                        continue
+                    remaining = max(
+                        float(info.get("cooldown_remaining_s") or 0.0),
+                        float(info.get("quarantine_remaining_s") or 0.0),
+                    )
+                    if remaining <= 0:
+                        continue
+                    key = (str(provider), "*")
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    entries.append({
+                        "provider": key[0],
+                        "model": key[1],
+                        "until": _iso(now + timedelta(seconds=remaining)),
+                        "reason": "quarantined" if info.get("state") == "quarantined" else "cooling_down",
+                    })
+            try:
+                model_waits = pm.active_model_waits()
+            except Exception:
+                model_waits = {}
+            if isinstance(model_waits, dict):
+                for key_raw, info in model_waits.items():
+                    if not isinstance(key_raw, tuple) or len(key_raw) != 2 or not isinstance(info, dict):
+                        continue
+                    provider, model = str(key_raw[0]), str(key_raw[1])
+                    if not provider or not model:
+                        continue
+                    remaining = max(
+                        float(info.get("cooldown_remaining_s") or 0.0),
+                        float(info.get("quarantine_remaining_s") or 0.0),
+                    )
+                    if remaining <= 0:
+                        continue
+                    key = (provider, model)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    entries.append({
+                        "provider": provider,
+                        "model": model,
+                        "until": _iso(now + timedelta(seconds=remaining)),
+                        "reason": "quarantined" if info.get("state") == "quarantined" else "cooling_down",
+                    })
         entries.sort(key=lambda item: (item.get("provider", ""), item.get("model", "")))
         return entries[:MAX_WAIT_MODELS]
 
@@ -1448,15 +1561,45 @@ class ModelMaintenanceService:
     # ── model testing ──
 
     def _active_skip_pairs(self, now: datetime) -> set[tuple[str, str]]:
+        """Pairs that must not be tested yet.
+
+        Combines Maintenance's persisted waits with ProviderManager's live
+        per-model cooldown/quarantine state. A model quarantined by runtime
+        routing or an earlier Maintenance failure is skipped until the
+        ProviderManager deadline expires.
+        """
         pairs: set[tuple[str, str]] = set()
+        auth_providers = {
+            str(provider)
+            for provider, block in self._state["provider_blocks"].items()
+            if isinstance(block, dict) and block.get("kind") == "auth"
+        }
         for provider, models in self._state["model_waits"].items():
-            block = self._state["provider_blocks"].get(provider)
-            if isinstance(block, dict) and block.get("kind") == "auth":
+            if str(provider) in auth_providers:
                 continue
             for model, info in (models or {}).items():
                 until = _parse_dt((info or {}).get("until"))
                 if until and until > now:
                     pairs.add((str(provider), str(model)))
+        pm = _pm()
+        if pm is not None:
+            try:
+                model_waits = pm.active_model_waits()
+            except Exception:
+                model_waits = {}
+            if isinstance(model_waits, dict):
+                for key, info in model_waits.items():
+                    if not isinstance(key, tuple) or len(key) != 2 or not isinstance(info, dict):
+                        continue
+                    provider, model = str(key[0]), str(key[1])
+                    if not provider or not model or provider in auth_providers:
+                        continue
+                    remaining = max(
+                        float(info.get("cooldown_remaining_s") or 0.0),
+                        float(info.get("quarantine_remaining_s") or 0.0),
+                    )
+                    if remaining > 0:
+                        pairs.add((provider, model))
         return pairs
 
     def _purge_expired_model_waits_locked(self, now: datetime) -> None:
@@ -1576,6 +1719,19 @@ class ModelMaintenanceService:
                     self._state["model_waits"].pop(provider, None)
                 continue
             wait = _failure_wait_seconds(status, retry_after)
+            # ProviderManager may escalate repeated failures to a longer model
+            # quarantine (or record a longer cooldown); persist the later
+            # deadline so Maintenance/Recovery never retests early.
+            if pm is not None and hasattr(pm, "model_health_state"):
+                try:
+                    model_health = pm.model_health_state(provider, model)
+                    wait = max(
+                        wait,
+                        float(model_health.get("cooldown_remaining_s") or 0.0),
+                        float(model_health.get("quarantine_remaining_s") or 0.0),
+                    )
+                except Exception:
+                    pass
             waits = self._state["model_waits"].setdefault(provider, {})
             waits[model] = {
                 "until": _iso(now + timedelta(seconds=max(1.0, wait))),
@@ -1663,6 +1819,7 @@ class ModelMaintenanceService:
         only_providers: set[str] | None = None,
         manual: bool = False,
         source: str = "maintenance",
+        skip_if_no_eligible: bool = False,
     ) -> dict[str, Any]:
         from backend.ai import model_tester
         from backend.ai.discovery import scan_provider_configs
@@ -1729,6 +1886,27 @@ class ModelMaintenanceService:
 
         skip_pairs = self._active_skip_pairs(now)
         payload_skip_pairs = set(skip_pairs)
+        skipped_no_eligible = False
+        if skip_if_no_eligible and allowed_names and catalogs is not None:
+            catalog_ready = all(
+                p.name in catalogs
+                for p in configured
+                if p.has_key and p.name not in skipped_providers
+            )
+            if catalog_ready:
+                try:
+                    targets, _discovered, _complete = await model_tester._build_targets(
+                        [p for p in configured if p.name in allowed_names],
+                        catalogs=catalogs,
+                        skip_providers=skipped_providers,
+                        skip_pairs=payload_skip_pairs,
+                    )
+                    skipped_no_eligible = not targets
+                except Exception as exc:  # noqa: BLE001 — fall back to normal test path
+                    logger.warning(
+                        "MODEL_MAINTENANCE eligibility_check_failed error=%s",
+                        type(exc).__name__,
+                    )
         try:
             if not allowed_names:
                 result_summary = self._apply_test_results(
@@ -1740,6 +1918,53 @@ class ModelMaintenanceService:
                 )
                 test_result = {"ok": True, **result_summary}
                 test_result["snapshot_saved"] = False
+            elif skipped_no_eligible:
+                waiting_entries = self._waiting_cooldown_entries(now)
+                skipped_count = len(payload_skip_pairs) + len(skipped_reports)
+                recovery_status = "waiting_cooldown" if waiting_entries else "healthy"
+                test_result = {
+                    "ok": True,
+                    "skipped_no_eligible": True,
+                    "reason": "no_eligible_models",
+                    "discovered": 0,
+                    "tested": 0,
+                    "passed": 0,
+                    "failed": 0,
+                    "skipped": skipped_count,
+                    "not_configured": 0,
+                    "not_attempted": 0,
+                    "rate_limited": 0,
+                    "invalid": 0,
+                    "auth_error": 0,
+                    "insufficient_credits": 0,
+                    "partial": False,
+                    "partial_failures": [],
+                    "auth_failures": [],
+                    "recovered": [],
+                    "skipped_providers": skipped_reports,
+                    "waiting_for_cooldown": waiting_entries,
+                    "summary": {
+                        "discovered": 0,
+                        "tested": 0,
+                        "passed": 0,
+                        "failed": 0,
+                        "skipped": skipped_count,
+                        "not_configured": 0,
+                        "not_attempted": 0,
+                        "rate_limited": 0,
+                        "invalid": 0,
+                        "auth_error": 0,
+                        "insufficient_credits": 0,
+                        "partial": False,
+                        "providers_skipped": len(skipped_reports),
+                        "waiting_count": len(waiting_entries),
+                        "recovered_count": 0,
+                        "recovery_status": recovery_status,
+                    },
+                    "recovery_status": recovery_status,
+                    "pool_updated": False,
+                    "snapshot_saved": False,
+                }
             else:
                 payload = await model_tester.test_all_models(
                     owner_id=0,
@@ -1813,6 +2038,7 @@ class ModelMaintenanceService:
         *,
         only_providers: set[str] | None = None,
         manual: bool = False,
+        recovery: bool = False,
     ) -> dict[str, Any]:
         provider_result, statuses = await self._do_provider_update(
             only_providers=only_providers, manual=manual
@@ -1835,6 +2061,7 @@ class ModelMaintenanceService:
             only_providers=only_providers,
             manual=manual,
             source="maintenance",
+            skip_if_no_eligible=recovery,
         )
         steps = {
             "provider_update": provider_result,
@@ -1851,6 +2078,7 @@ class ModelMaintenanceService:
             ),
             "workflow": ["provider_update", "model_refresh", "model_testing", "pool_update"],
             "steps": steps,
+            "testing_skipped": bool(test_result.get("skipped_no_eligible")),
             "recovery_status": test_result.get("recovery_status", "unknown"),
         }
 
@@ -1959,6 +2187,22 @@ class ModelMaintenanceService:
             until = _parse_dt(block.get("until"))
             if until and until <= now:
                 providers.add(provider)
+        pm = _pm()
+        if pm is not None and hasattr(pm, "take_expired_waits"):
+            try:
+                expired_provider_waits, expired_model_waits = pm.take_expired_waits()
+            except Exception:
+                expired_provider_waits, expired_model_waits = set(), set()
+            for provider in expired_provider_waits or set():
+                name = str(provider)
+                if configured is None or name in configured:
+                    providers.add(name)
+            for key in expired_model_waits or set():
+                if not isinstance(key, tuple) or len(key) != 2:
+                    continue
+                name = str(key[0])
+                if configured is None or name in configured:
+                    providers.add(name)
         return sorted(providers)
 
     def next_due(self, reference: datetime | None = None) -> datetime | None:
@@ -2142,7 +2386,7 @@ class ModelMaintenanceService:
                 if kind == "recovery":
                     providers = set(action.get("providers") or [])
                     result = await self._do_combined(
-                        only_providers=providers, manual=False
+                        only_providers=providers, manual=False, recovery=True
                     )
                     result["source"] = "recovery"
                 else:

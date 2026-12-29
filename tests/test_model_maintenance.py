@@ -8,6 +8,7 @@ detection, runtime candidate-pool updates and the settings UI contract.
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -1118,3 +1119,422 @@ async def test_settings_ui_toggle_mode_and_weekday_actions_work_without_restart(
     )
     assert "Weekly on" in body
     assert 5 in service.snapshot()["jobs"]["provider_update"]["schedule"]["weekdays"]
+
+
+# ── quarantine, Retry-After and targeted recovery ───────────────────────────
+
+
+def test_retry_after_and_iso_quarantine_timestamps_are_parsed():
+    assert mm._failure_wait_seconds("RATE_LIMITED", "5") == 5.0
+    assert mm._failure_wait_seconds("RATE_LIMITED", 5) == 5.0
+    assert mm._failure_wait_seconds("RATE_LIMITED", None) == 60.0
+    assert mm._failure_wait_seconds("TIMEOUT", None) == 30.0
+    assert mm._failure_wait_seconds("PROVIDER_ERROR", None) == 60.0
+    assert mm._parse_dt("2026-01-03T12:00:05Z") == datetime(
+        2026, 1, 3, 12, 0, 5, tzinfo=timezone.utc,
+    )
+    assert mm._parse_dt("2026-01-03T12:00:05+00:00") == datetime(
+        2026, 1, 3, 12, 0, 5, tzinfo=timezone.utc,
+    )
+
+
+def test_provider_level_rate_limit_quarantines_after_threshold():
+    pm = ProviderManager()
+    pm.apply_fallback_settings(
+        {"enabled": True, "failure_threshold": 2, "quarantine_seconds": 600}
+    )
+    pm.record_maintenance_failure("p", "", "RATE_LIMITED", 5)
+    assert pm.provider_health_state("p")["state"] == "cooling_down"
+    pm.record_maintenance_failure("p", "", "RATE_LIMITED", 5)
+    assert pm.provider_health_state("p")["state"] == "quarantined"
+
+
+@pytest.mark.asyncio
+async def test_quarantined_model_is_skipped_until_quarantine_expires(env, monkeypatch):
+    _store, clock = env
+    statuses = [_status("openrouter")]
+    _setup_discovery(
+        monkeypatch,
+        statuses,
+        probe_plans={"openrouter": [_status("openrouter")]},
+        fetch_plans={
+            "openrouter": [
+                ("ok", _models("openrouter", ["model-a", "model-b"]), None),
+            ],
+        },
+    )
+    pm = _manager(monkeypatch, ("openrouter", {"default_model": "primary"}))
+    pm.apply_fallback_settings(
+        {"enabled": True, "failure_threshold": 1, "quarantine_seconds": 600}
+    )
+    pm._health.record_model_failure("openrouter", "model-a", "rate_limited", 5)
+    assert pm.model_health_state("openrouter", "model-a")["state"] == "quarantined"
+    test_calls = _install_fake_tester(
+        monkeypatch,
+        {
+            ("openrouter", "model-a"): "AVAILABLE",
+            ("openrouter", "model-b"): "AVAILABLE",
+        },
+    )
+    service = mm.get_service()
+    await service.update_job("model_testing", enabled=True)
+    await service.run_manual("model_refresh")
+
+    result = await service.run_manual("model_testing")
+    assert ("openrouter", "model-a") not in test_calls
+    assert ("openrouter", "model-b") in test_calls
+    assert result["passed"] == 1
+    assert any(
+        w["provider"] == "openrouter" and w["model"] == "model-a"
+        for w in service.waiting_snapshot()
+    )
+
+    # Before the 600-second quarantine expires the model is still skipped.
+    clock["now"] += timedelta(seconds=599)
+    before = list(test_calls)
+    await service.run_manual("model_testing")
+    assert ("openrouter", "model-a") not in test_calls[len(before):]
+
+    # Once the quarantine expires, the due Recovery wake tests it again.
+    clock["now"] += timedelta(seconds=2)
+    before = list(test_calls)
+    actions = await service.take_due(clock["now"])
+    assert [a["kind"] for a in actions] == ["recovery"]
+    await service.execute_actions(actions)
+    assert ("openrouter", "model-a") in test_calls[len(before):]
+    assert service.snapshot()["last_recovery"]["passed"] == 2
+
+
+@pytest.mark.asyncio
+async def test_repeated_429_escalates_to_quarantine_and_stops_minute_retests(
+    env, monkeypatch
+):
+    _store, clock = env
+    statuses = [_status("openrouter")]
+    _setup_discovery(
+        monkeypatch,
+        statuses,
+        probe_plans={"openrouter": [_status("openrouter")]},
+        fetch_plans={
+            "openrouter": [
+                ("ok", _models("openrouter", ["model-a"]), None),
+            ],
+        },
+    )
+    pm = _manager(monkeypatch, ("openrouter", {"default_model": "primary"}))
+    pm.apply_fallback_settings(
+        {"enabled": True, "failure_threshold": 2, "quarantine_seconds": 600}
+    )
+    test_calls = _install_fake_tester(
+        monkeypatch,
+        {("openrouter", "model-a"): {"status": "RATE_LIMITED", "retry_after": 5}},
+    )
+    service = mm.get_service()
+    await service.update_job("model_testing", enabled=True)
+    await service.run_manual("model_refresh")
+
+    first = await service.run_manual("model_testing")
+    assert first["rate_limited"] == 1
+    assert service.snapshot()["model_waits"]["openrouter"]["model-a"]["until"] == ISO(
+        clock["now"] + timedelta(seconds=5)
+    )
+
+    # The next minute wake sees the elapsed 5-second Retry-After; the second
+    # 429 quarantines the model and the persisted wait becomes 600 seconds.
+    clock["now"] += timedelta(seconds=60)
+    actions = await service.take_due(clock["now"])
+    assert [a["kind"] for a in actions] == ["recovery"]
+    await service.execute_actions(actions)
+    assert test_calls.count(("openrouter", "model-a")) == 2
+    snapshot = service.snapshot()
+    assert snapshot["model_waits"]["openrouter"]["model-a"]["until"] == ISO(
+        clock["now"] + timedelta(seconds=600)
+    )
+    assert snapshot["recovery_due_at"] == ISO(
+        clock["now"] + timedelta(seconds=600)
+    )
+    assert pm.model_health_state("openrouter", "model-a")["state"] == "quarantined"
+
+    # Following minute wakes do not invoke recovery or retest the model.
+    for _ in range(5):
+        clock["now"] += timedelta(seconds=60)
+        assert await service.take_due(clock["now"]) == []
+    assert test_calls.count(("openrouter", "model-a")) == 2
+
+    # After quarantine expiry, the model becomes eligible again.
+    clock["now"] += timedelta(seconds=301)
+    assert service._active_skip_pairs(clock["now"]) == set()
+    actions = await service.take_due(clock["now"])
+    assert [a["kind"] for a in actions] == ["recovery"]
+    await service.execute_actions(actions)
+    assert test_calls.count(("openrouter", "model-a")) == 3
+
+
+@pytest.mark.asyncio
+async def test_recovery_skips_full_model_testing_when_no_eligible_models_exist(
+    env, monkeypatch
+):
+    _store, clock = env
+    statuses = [_status("openrouter")]
+    _setup_discovery(
+        monkeypatch,
+        statuses,
+        probe_plans={"openrouter": [_status("openrouter")]},
+        fetch_plans={
+            "openrouter": [
+                ("ok", _models("openrouter", ["model-a", "model-b"]), None),
+            ],
+        },
+    )
+    pm = _manager(monkeypatch, ("openrouter", {"default_model": "primary"}))
+    pm.apply_fallback_settings(
+        {"enabled": True, "failure_threshold": 1, "quarantine_seconds": 600}
+    )
+    for model in ("model-a", "model-b"):
+        pm._health.record_model_failure("openrouter", model, "rate_limited", 5)
+
+    async def must_not_run(*_args, **_kwargs):
+        raise AssertionError("full model testing must not run without eligible models")
+
+    monkeypatch.setattr(model_tester, "test_all_models", must_not_run)
+    service = mm.get_service()
+    await service.update_job("model_testing", enabled=True)
+    await service.run_manual("model_refresh")
+    async with service._lock:
+        service._state["model_waits"]["openrouter"] = {
+            "model-a": {
+                "until": ISO(clock["now"] - timedelta(seconds=1)),
+                "reason": "rate_limited",
+            }
+        }
+        service._state["recovery_due_at"] = ISO(
+            clock["now"] - timedelta(seconds=1)
+        )
+
+    actions = await service.take_due(clock["now"])
+    assert [a["kind"] for a in actions] == ["recovery"]
+    await service.execute_actions(actions)
+
+    snapshot = service.snapshot()
+    test_step = snapshot["jobs"]["model_testing"]["last_result"]
+    assert test_step["skipped_no_eligible"] is True
+    assert test_step["snapshot_saved"] is False
+    assert test_step["passed"] == 0
+    assert snapshot["recovery_due_at"] == ISO(
+        clock["now"] + timedelta(seconds=600)
+    )
+    assert any(
+        w["provider"] == "openrouter" and w["reason"] == "quarantined"
+        for w in test_step["waiting_for_cooldown"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_recovery_still_tests_eligible_model_while_skipping_quarantined(
+    env, monkeypatch
+):
+    _store, clock = env
+    statuses = [_status("openrouter")]
+    _setup_discovery(
+        monkeypatch,
+        statuses,
+        probe_plans={"openrouter": [_status("openrouter")]},
+        fetch_plans={
+            "openrouter": [
+                ("ok", _models("openrouter", ["model-a", "model-b"]), None),
+            ],
+        },
+    )
+    pm = _manager(monkeypatch, ("openrouter", {"default_model": "primary"}))
+    pm.apply_fallback_settings(
+        {"enabled": True, "failure_threshold": 1, "quarantine_seconds": 600}
+    )
+    pm._health.record_model_failure("openrouter", "model-a", "rate_limited", 5)
+    test_calls = _install_fake_tester(
+        monkeypatch,
+        {
+            ("openrouter", "model-a"): "AVAILABLE",
+            ("openrouter", "model-b"): "AVAILABLE",
+        },
+    )
+    service = mm.get_service()
+    await service.update_job("model_testing", enabled=True)
+    await service.run_manual("model_refresh")
+    async with service._lock:
+        service._state["model_waits"]["openrouter"] = {
+            "model-a": {
+                "until": ISO(clock["now"] - timedelta(seconds=1)),
+                "reason": "rate_limited",
+            }
+        }
+        service._state["recovery_due_at"] = ISO(
+            clock["now"] - timedelta(seconds=1)
+        )
+
+    actions = await service.take_due(clock["now"])
+    assert [a["kind"] for a in actions] == ["recovery"]
+    await service.execute_actions(actions)
+
+    assert test_calls == [("openrouter", "model-b")]
+    test_step = service.snapshot()["jobs"]["model_testing"]["last_result"]
+    assert test_step["passed"] == 1
+    assert pm.model_health_state("openrouter", "model-a")["state"] == "quarantined"
+
+
+@pytest.mark.asyncio
+async def test_daily_scheduled_full_model_testing_still_runs_at_configured_time(
+    env, monkeypatch
+):
+    _store, clock = env
+    statuses = [_status("openrouter")]
+    _setup_discovery(
+        monkeypatch,
+        statuses,
+        fetch_plans={
+            "openrouter": [
+                ("ok", _models("openrouter", ["model-a"]), None),
+            ],
+        },
+    )
+    _manager(monkeypatch, ("openrouter", {"default_model": "primary"}))
+    test_calls = _install_fake_tester(
+        monkeypatch, {("openrouter", "model-a"): "AVAILABLE"},
+    )
+    service = mm.get_service()
+    ok, _ = await service.update_job(
+        "model_testing",
+        enabled=True,
+        schedule={"kind": "daily", "hour": 3, "minute": 30, "timezone": "Asia/Tehran"},
+    )
+    assert ok
+    await service.run_manual("model_refresh")
+    async with service._lock:
+        service._state["jobs"]["model_testing"]["next_execution_at"] = ISO(
+            clock["now"]
+        )
+
+    actions = await service.take_due(clock["now"])
+    assert [a["kind"] for a in actions] == ["model_testing"]
+    await service.execute_actions(actions)
+
+    assert test_calls == [("openrouter", "model-a")]
+    job = service.snapshot()["jobs"]["model_testing"]
+    assert job["enabled"] is True
+    assert job["schedule"] == {
+        "kind": "daily", "hour": 3, "minute": 30, "timezone": "Asia/Tehran",
+    }
+    assert job["next_execution_at"] > ISO(clock["now"])
+
+
+@pytest.mark.asyncio
+async def test_recovery_failure_does_not_disable_future_scheduled_tests(
+    env, monkeypatch
+):
+    _store, clock = env
+    statuses = [_status("openrouter")]
+    _setup_discovery(
+        monkeypatch,
+        statuses,
+        fetch_plans={
+            "openrouter": [
+                ("ok", _models("openrouter", ["model-a"]), None),
+            ],
+        },
+    )
+    _manager(monkeypatch, ("openrouter", {"default_model": "primary"}))
+    service = mm.get_service()
+    await service.update_job(
+        "model_testing",
+        enabled=True,
+        schedule={"kind": "daily", "hour": 3, "minute": 30, "timezone": "Asia/Tehran"},
+    )
+    await service.run_manual("model_refresh")
+    future = clock["now"] + timedelta(hours=1)
+    async with service._lock:
+        service._state["jobs"]["model_testing"]["next_execution_at"] = ISO(future)
+        service._state["model_waits"]["openrouter"] = {
+            "model-a": {
+                "until": ISO(clock["now"] - timedelta(seconds=1)),
+                "reason": "rate_limited",
+            }
+        }
+        service._state["recovery_due_at"] = ISO(
+            clock["now"] - timedelta(seconds=1)
+        )
+
+    async def failed_update(*_args, **_kwargs):
+        raise RuntimeError("provider probe failed")
+
+    monkeypatch.setattr(service, "_do_provider_update", failed_update)
+    actions = await service.take_due(clock["now"])
+    assert [a["kind"] for a in actions] == ["recovery"]
+    await service.execute_actions(actions)
+
+    snapshot = service.snapshot()
+    job = snapshot["jobs"]["model_testing"]
+    assert snapshot["last_recovery"]["ok"] is False
+    assert job["enabled"] is True
+    assert job["schedule"] == {
+        "kind": "daily", "hour": 3, "minute": 30, "timezone": "Asia/Tehran",
+    }
+    assert job["next_execution_at"] == ISO(future)
+    assert service._recovery_inflight is False
+    assert service.is_running() is False
+
+    test_calls = _install_fake_tester(
+        monkeypatch, {("openrouter", "model-a"): "AVAILABLE"},
+    )
+    clock["now"] = future
+    actions = await service.take_due(clock["now"])
+    assert [a["kind"] for a in actions] == ["model_testing"]
+    await service.execute_actions(actions)
+    assert test_calls == [("openrouter", "model-a")]
+
+
+@pytest.mark.asyncio
+async def test_legacy_maintenance_state_and_model_waits_remain_compatible(env):
+    store, clock = env
+    until = ISO(clock["now"] + timedelta(seconds=25))
+    legacy = {
+        "schema_version": 1,
+        "jobs": {
+            "model_testing": {
+                "enabled": True,
+                "schedule": {
+                    "kind": "daily", "hour": 3, "minute": 30, "timezone": "Asia/Tehran",
+                },
+                "last_execution_at": ISO(clock["now"] - timedelta(days=1)),
+                "next_execution_at": ISO(clock["now"] + timedelta(hours=1)),
+                "last_result": {"ok": True, "passed": 3},
+            }
+        },
+        "catalogs": {},
+        "providers": {},
+        "model_waits": {
+            "openrouter": {
+                "model-a": {
+                    "until": until,
+                    "reason": "rate_limited",
+                    "legacy_extra": "preserved-ignored",
+                }
+            }
+        },
+        "provider_blocks": {},
+        "recovery_due_at": until,
+        "last_recovery": {"ok": False},
+    }
+    store.documents[mm.DOCUMENT_KEY] = json.dumps(legacy)
+    await mm.load()
+    service = mm.get_service()
+    snapshot = service.snapshot()
+    assert snapshot["jobs"]["model_testing"]["enabled"] is True
+    assert snapshot["jobs"]["model_testing"]["schedule"]["hour"] == 3
+    assert snapshot["jobs"]["model_testing"]["schedule"]["minute"] == 30
+    assert snapshot["jobs"]["model_testing"]["schedule"]["timezone"] == "Asia/Tehran"
+    assert snapshot["jobs"]["combined"]["enabled"] is False
+    assert snapshot["model_waits"]["openrouter"]["model-a"] == {
+        "until": until, "reason": "rate_limited",
+    }
+    assert snapshot["recovery_due_at"] == until
+    assert snapshot["last_recovery"] == {"ok": False}
+    assert ("openrouter", "model-a") in service._active_skip_pairs(clock["now"])
