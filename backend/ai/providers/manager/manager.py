@@ -1690,13 +1690,17 @@ class ProviderManager:
         model: str,
         status: str,
         retry_after: float | None = None,
+        *,
+        scope: str | None = None,
     ) -> str:
         """Apply one maintenance TEST failure at its evidence-supported scope.
 
         Temporary limits cool down (honoring Retry-After), exhausted quota
         cools the provider, auth disables it until configuration changes, and
-        a removed model is marked unavailable for that pair only. Returns the
-        normalized class for the maintenance state.
+        a removed model is marked unavailable for that pair only. For a
+        RATE_LIMITED result, ``scope='provider'`` applies the provider failure
+        streak/cooldown; the default keeps the existing model-scoped behavior.
+        Returns the normalized class for the maintenance state.
         """
         name = (provider or "").strip()
         model = (model or "").strip()
@@ -1715,7 +1719,8 @@ class ProviderManager:
             return "quota"
         if kind == "RATE_LIMITED":
             seconds = wait or DEFAULT_COOLDOWN_SECONDS
-            if model:
+            provider_wide = str(scope or "").strip().lower() in ("provider", "unknown")
+            if model and not provider_wide:
                 self._health.record_model_failure(name, model, "rate_limited", wait or DEFAULT_COOLDOWN_SECONDS)
             else:
                 # A provider-wide 429 uses the same failure streak/circuit as

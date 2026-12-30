@@ -228,7 +228,7 @@ async def run_streaming_test(owner_id: int, event, *, claimed: bool = False) -> 
         try:
             payload = await test_all_models_streaming(
                 owner_id=owner_id, on_progress=on_progress, on_result=on_result,
-                source="panel",
+                source="panel", per_provider_concurrency=1,
             )
         except asyncio.CancelledError:
             raise

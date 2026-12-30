@@ -1792,6 +1792,42 @@ Status: **IMPLEMENTED · TESTED OFFLINE · NOT DEPLOYED.** Commit
   recurring Supabase writes and outbound bandwidth requires post-deployment
   Render/Supabase metrics. Detail: `IMPLEMENTATION_REPORT.md` section 9.
 
+### Conservative Model Testing and Recovery Rate Limiting — 2026-12-30
+
+Status: **IMPLEMENTED · TESTED OFFLINE · NOT DEPLOYED.**
+
+- Scheduled automatic Model Testing sweeps have one persistent global 60-minute
+  gate (`last_automatic_sweep_at` in the existing `ai_model_maintenance:v1`
+  JSON state), reserved and persisted before any model request. Restart, reload
+  and Recovery cannot bypass it; manual owner tests may bypass the schedule
+  gate but still honour provider-wide limits.
+- Each automatic sweep selects at most 10 due models and at most 2 per provider
+  from a fair, oldest-first rotating queue (`provider_cursor`). Newly added
+  models to an existing catalog and changed credentials create bounded,
+  observable validation exceptions; initial catalog bootstrap does not.
+- Successful health is valid for a 24-hour TTL, matching the existing
+  candidate-pool `MAX_AGE_S` contract; expired models re-enter the bounded
+  queue. Repeated model failures use 60 s doubling backoff capped at 6 h
+  (failure count capped at 20), combined with the later of Retry-After and
+  ProviderManager cooldown/quarantine.
+- Provider/account-wide 429 evidence (or ambiguous 429 with no model-specific
+  evidence) stops the rest of that provider's sweep and persists a
+  provider-level rate-limit cooldown; a model-specific 429 does not block
+  healthy siblings. Candidate publication merges bounded results with fresh
+  existing candidates and preserves fallback candidates on provider-wide 429.
+- Model-only Recovery targets only due pairs and skips Provider Update and
+  Model Refresh. Provider-level recovery still runs the required refresh and
+  validates only a bounded due batch, never a full 55-model sweep.
+- Synthetic 5-provider/55-model measurement (10-minute schedule, 120-minute
+  healthy / 70-minute failing windows): requests fell from 715 to 30 healthy
+  (357.5/h to 15/h) and 543 to 20 failing (465.4/h to 17.1/h); failed provider
+  requests fell from 11 to 1 (9.4/h to 0.9/h); max models per sweep fell from
+  55 to 10; full sweeps/day fell from 156 to 0; total `bot_settings` writes
+  fell 51 to 34 healthy and 71 to 21 failing, total bytes 264,780 to 192,289
+  and 310,336 to 111,466. Candidate health stayed fresh (30 healthy / 19
+  failing validated AVAILABLE models) with fallback candidates intact. These
+  are synthetic measurements, not production bandwidth claims.
+
 ## Open items carried over (untouched by this delivery)
 
 - `tests/test_task_scheduler.py::test_recovered_interrupted_occurrence_is_picked_up_by_run_once`

@@ -343,7 +343,9 @@ async def api_ai_test_models():
         raise HTTPException(status_code=503, detail=_off_payload("provider_catalog_requests"))
     from backend.ai.model_tester import test_all_models
     try:
-        results = await test_all_models(owner_id=_owner_id, source="http")
+        results = await test_all_models(
+            owner_id=_owner_id, source="http", per_provider_concurrency=1
+        )
         return results
     except Exception as exc:
         logger.error("api/ai/test-models error: %s", exc)

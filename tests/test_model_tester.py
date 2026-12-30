@@ -1301,3 +1301,148 @@ def test_provider_diagnostics_are_sanitized_and_bounded():
     assert "abcdefgh12345" not in out
     assert out.endswith("…")
     assert len(out) <= _MAX_ERROR_CHARS
+
+
+@pytest.mark.asyncio
+async def test_provider_wide_rate_limit_stops_remaining_models_in_sweep():
+    from backend.ai.discovery import ProviderStatus
+    from backend.ai.model_discovery import ModelInfo
+
+    fake_providers = [
+        ProviderStatus(
+            name="openai", display_name="OpenAI", env_var="AI_OPENAI_API_KEY",
+            status="available", has_key=True, validated=True, default_model="gpt-4o",
+            base_url="https://api.openai.com/v1", icon="🧠",
+        )
+    ]
+
+    async def fake_fetch(provider_name, api_key, base_url, force_refresh=False):
+        return [
+            ModelInfo(id=f"m{i}", name=f"m{i}", provider=provider_name)
+            for i in range(4)
+        ]
+
+    calls: list[tuple[str, str]] = []
+
+    async def fake_test(provider, display, icon, model, timeout=8.0):
+        calls.append((provider, model))
+        base = {
+            "provider": provider, "display_name": display, "icon": icon,
+            "model": model, "latency_s": 0.1, "http_status": 429,
+            "retry_after": 30, "error_type": "rate_limit",
+            "provider_code": "429", "finish_reason": None, "capabilities": [],
+        }
+        if model == "m0":
+            return {
+                **base, "status": "RATE_LIMITED",
+                "error": "account quota exhausted", "rate_limit_scope": "provider",
+            }
+        return {**base, "status": "AVAILABLE", "error": None, "http_status": 200}
+
+    class _FakePM:
+        def __init__(self):
+            self.candidates = {"openai": ["m-keep"]}
+
+        def get_model_candidates(self, name):
+            return list(self.candidates.get(name, []))
+
+        def set_model_candidates(self, name, models):
+            self.candidates[name] = list(models)
+
+        def replace_tested_models(self, mapping):
+            self.tested = dict(mapping)
+
+    fake_pm = _FakePM()
+
+    class _FakeEngine:
+        provider_manager = fake_pm
+
+    with patch("backend.ai.model_tester.discover_providers", new_callable=AsyncMock) as disc, \
+         patch("backend.ai.model_tester._get_env", return_value="fake_key"), \
+         patch("backend.ai.model_tester.fetch_models", side_effect=fake_fetch), \
+         patch("backend.ai.model_tester.test_single_model", side_effect=fake_test), \
+         patch("backend.ai.engine.engine.get_engine", return_value=_FakeEngine):
+        disc.return_value = fake_providers
+        from backend.ai.model_tester import test_all_models
+
+        data = await test_all_models(owner_id=0, per_provider_concurrency=1)
+
+    assert calls == [("openai", "m0")]
+    by_model = {r["model"]: r for r in data["results"]}
+    assert by_model["m0"]["status"] == "RATE_LIMITED"
+    assert by_model["m0"]["rate_limit_scope"] == "provider"
+    for model in ("m1", "m2", "m3"):
+        assert by_model[model]["status"] == "NOT_TESTED"
+        assert by_model[model]["error_type"] == "provider_rate_limited_short_circuit"
+    assert fake_pm.candidates.get("openai") == ["m-keep"]
+
+
+@pytest.mark.asyncio
+async def test_model_specific_rate_limit_does_not_block_siblings_in_sweep():
+    from backend.ai.discovery import ProviderStatus
+    from backend.ai.model_discovery import ModelInfo
+
+    fake_providers = [
+        ProviderStatus(
+            name="openai", display_name="OpenAI", env_var="AI_OPENAI_API_KEY",
+            status="available", has_key=True, validated=True, default_model="gpt-4o",
+            base_url="https://api.openai.com/v1", icon="🧠",
+        )
+    ]
+
+    async def fake_fetch(provider_name, api_key, base_url, force_refresh=False):
+        return [
+            ModelInfo(id=f"m{i}", name=f"m{i}", provider=provider_name)
+            for i in range(3)
+        ]
+
+    calls: list[tuple[str, str]] = []
+
+    async def fake_test(provider, display, icon, model, timeout=8.0):
+        calls.append((provider, model))
+        base = {
+            "provider": provider, "display_name": display, "icon": icon,
+            "model": model, "latency_s": 0.1, "http_status": 429,
+            "retry_after": 10, "error_type": "rate_limit",
+            "provider_code": "429", "finish_reason": None, "capabilities": [],
+        }
+        if model == "m0":
+            return {
+                **base, "status": "RATE_LIMITED",
+                "error": f"rate limit exceeded for model {model}",
+                "rate_limit_scope": "model",
+            }
+        return {**base, "status": "AVAILABLE", "error": None, "http_status": 200}
+
+    class _FakePM:
+        def __init__(self):
+            self.candidates = {}
+
+        def get_model_candidates(self, name):
+            return list(self.candidates.get(name, []))
+
+        def set_model_candidates(self, name, models):
+            self.candidates[name] = list(models)
+
+    fake_pm = _FakePM()
+
+    class _FakeEngine:
+        provider_manager = fake_pm
+
+    with patch("backend.ai.model_tester.discover_providers", new_callable=AsyncMock) as disc, \
+         patch("backend.ai.model_tester._get_env", return_value="fake_key"), \
+         patch("backend.ai.model_tester.fetch_models", side_effect=fake_fetch), \
+         patch("backend.ai.model_tester.test_single_model", side_effect=fake_test), \
+         patch("backend.ai.engine.engine.get_engine", return_value=_FakeEngine):
+        disc.return_value = fake_providers
+        from backend.ai.model_tester import test_all_models
+
+        data = await test_all_models(owner_id=0, per_provider_concurrency=1)
+
+    assert [model for _provider, model in calls] == ["m0", "m1", "m2"]
+    by_model = {r["model"]: r for r in data["results"]}
+    assert by_model["m0"]["status"] == "RATE_LIMITED"
+    assert by_model["m0"]["rate_limit_scope"] == "model"
+    assert by_model["m1"]["status"] == "AVAILABLE"
+    assert by_model["m2"]["status"] == "AVAILABLE"
+    assert fake_pm.candidates.get("openai") == ["m1", "m2"]

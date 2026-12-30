@@ -81,6 +81,24 @@ MAX_REPORT_PROVIDERS = 30
 #: ``last_recovery``) repeated tens of kilobytes on each runtime write.
 MAX_STORED_WAITING = 10
 
+# Conservative Model Testing and Recovery policy (2026-12-29):
+# - at most one automatic/scheduled Model Testing sweep per 60 minutes;
+# - at most 10 models per sweep and 2 models per provider per sweep;
+# - a successful result is fresh for 24 hours (same bound as the existing
+#   candidate-pool MAX_AGE_S contract), then it re-enters the rotating queue;
+# - repeated model failures use an increasing 60s..6h exponential backoff,
+#   while still honoring a longer Retry-After or ProviderManager quarantine;
+# - provider-wide rate limits stop the provider for the sweep and cool it down.
+SCHEDULED_TEST_MIN_INTERVAL_SECONDS = 60 * 60
+MAX_MODELS_PER_SCHEDULED_SWEEP = 10
+MAX_MODELS_PER_PROVIDER_PER_SWEEP = 2
+MODEL_SUCCESS_TTL_SECONDS = 24 * 60 * 60
+MODEL_FAILURE_BACKOFF_BASE_SECONDS = 60.0
+MODEL_FAILURE_BACKOFF_MAX_SECONDS = 6 * 60 * 60.0
+MAX_MODEL_FAILURE_COUNT = 20
+MAX_HEALTH_MODELS_PER_PROVIDER = 200
+MAX_VALIDATION_MODELS = 50
+
 _DEFAULT_SCHEDULES: dict[str, dict[str, Any]] = {
     "provider_update": {"kind": "daily", "hour": 3, "minute": 0},
     "model_refresh": {"kind": "hours", "every": 6},
@@ -288,6 +306,16 @@ def _default_job(job: str, tz_name: str) -> dict[str, Any]:
     }
 
 
+def _default_testing_policy() -> dict[str, Any]:
+    return {
+        "last_automatic_sweep_at": None,
+        "last_manual_test_at": None,
+        "provider_cursor": "",
+        "validation_pending": {},
+        "models": {},
+    }
+
+
 def default_state(tz_name: str | None = None) -> dict[str, Any]:
     zone = _valid_tz(tz_name) or default_timezone()
     return {
@@ -300,6 +328,7 @@ def default_state(tz_name: str | None = None) -> dict[str, Any]:
         "provider_blocks": {},
         "recovery_due_at": None,
         "last_recovery": {},
+        "testing_policy": _default_testing_policy(),
     }
 
 
@@ -503,6 +532,77 @@ def _normalize_job(raw: Any, job: str, tz_name: str) -> dict[str, Any]:
     return base
 
 
+def _normalize_testing_policy(raw: Any) -> dict[str, Any]:
+    policy = _default_testing_policy()
+    if not isinstance(raw, dict):
+        return policy
+    last_auto = _parse_dt(raw.get("last_automatic_sweep_at"))
+    policy["last_automatic_sweep_at"] = _iso(last_auto) if last_auto else None
+    last_manual = _parse_dt(raw.get("last_manual_test_at"))
+    policy["last_manual_test_at"] = _iso(last_manual) if last_manual else None
+    policy["provider_cursor"] = _bound_text(raw.get("provider_cursor"), 64) or ""
+
+    pending_raw = raw.get("validation_pending")
+    pending: dict[str, dict[str, Any]] = {}
+    if isinstance(pending_raw, dict):
+        for provider, info in list(pending_raw.items())[:MAX_PROVIDERS]:
+            if not isinstance(info, dict):
+                continue
+            reason = str(info.get("reason") or "").strip().lower()
+            if reason not in ("new_models", "credential_changed"):
+                reason = "validation_required"
+            entry: dict[str, Any] = {"reason": reason}
+            at = _parse_dt(info.get("at"))
+            if at:
+                entry["at"] = _iso(at)
+            models = _bound_list(info.get("models"), MAX_VALIDATION_MODELS, 200)
+            if models:
+                entry["models"] = models
+            pending[str(provider)] = entry
+    policy["validation_pending"] = pending
+
+    models_raw = raw.get("models")
+    health: dict[str, dict[str, dict[str, Any]]] = {}
+    if isinstance(models_raw, dict):
+        for provider, entries in list(models_raw.items())[:MAX_PROVIDERS]:
+            if not isinstance(entries, dict):
+                continue
+            cleaned: dict[str, dict[str, Any]] = {}
+            for model, info in list(entries.items())[:MAX_HEALTH_MODELS_PER_PROVIDER]:
+                if not isinstance(info, dict):
+                    continue
+                status = (_bound_text(info.get("status"), 32) or "").upper()
+                if not status:
+                    continue
+                entry = {"status": status}
+                tested = _parse_dt(info.get("last_tested_at"))
+                if tested:
+                    entry["last_tested_at"] = _iso(tested)
+                expires = _parse_dt(info.get("expires_at"))
+                if expires:
+                    entry["expires_at"] = _iso(expires)
+                retry = _parse_dt(info.get("retry_at"))
+                if retry:
+                    entry["retry_at"] = _iso(retry)
+                try:
+                    failures = max(
+                        0,
+                        min(
+                            int(info.get("failures") or 0),
+                            MAX_MODEL_FAILURE_COUNT,
+                        ),
+                    )
+                except (TypeError, ValueError):
+                    failures = 0
+                if failures:
+                    entry["failures"] = failures
+                cleaned[str(model)] = entry
+            if cleaned:
+                health[str(provider)] = cleaned
+    policy["models"] = health
+    return policy
+
+
 def _normalize_state(raw: Any, tz_name: str | None = None) -> dict[str, Any]:
     zone = _valid_tz(tz_name) or default_timezone()
     state = default_state(zone)
@@ -539,6 +639,7 @@ def _normalize_state(raw: Any, tz_name: str | None = None) -> dict[str, Any]:
     state["model_waits"] = waits
     recovery = _parse_dt(raw.get("recovery_due_at"))
     state["recovery_due_at"] = _iso(recovery) if recovery else None
+    state["testing_policy"] = _normalize_testing_policy(raw.get("testing_policy"))
     state["updated_at"] = _iso(_now())
     return state
 
@@ -832,6 +933,273 @@ class ModelMaintenanceService:
             or self._state["jobs"]["model_testing"].get("enabled")
         )
 
+    # ── conservative testing policy helpers ──
+
+    def _policy(self) -> dict[str, Any]:
+        policy = self._state.get("testing_policy")
+        if not isinstance(policy, dict):
+            policy = _default_testing_policy()
+            self._state["testing_policy"] = policy
+        return policy
+
+    def _models_health(self) -> dict[str, dict[str, dict[str, Any]]]:
+        health = self._policy().get("models")
+        if not isinstance(health, dict):
+            health = {}
+            self._policy()["models"] = health
+        return health
+
+    def _auto_gate_next_at(self, now: datetime) -> datetime | None:
+        last = _parse_dt(self._policy().get("last_automatic_sweep_at"))
+        if last is None:
+            return None
+        return last + timedelta(seconds=SCHEDULED_TEST_MIN_INTERVAL_SECONDS)
+
+    def _auto_gate_open(self, now: datetime) -> bool:
+        next_at = self._auto_gate_next_at(now)
+        return next_at is None or next_at <= now
+
+    def _mark_validation_pending_locked(
+        self,
+        provider: str,
+        reason: str,
+        now: datetime,
+        models: list[str] | None = None,
+    ) -> None:
+        if not provider:
+            return
+        pending = self._policy().setdefault("validation_pending", {})
+        if not isinstance(pending, dict):
+            pending = {}
+            self._policy()["validation_pending"] = pending
+        entry = pending.get(provider)
+        if not isinstance(entry, dict):
+            entry = {}
+        existing = list(entry.get("models") or [])
+        merged: list[str] = []
+        for model in existing + list(models or []):
+            model = str(model or "").strip()
+            if model and model not in merged:
+                merged.append(model)
+            if len(merged) >= MAX_VALIDATION_MODELS:
+                break
+        reason_value = str(reason or "validation_required").strip().lower()
+        if reason_value not in ("new_models", "credential_changed"):
+            reason_value = "validation_required"
+        pending[provider] = {
+            "reason": reason_value,
+            "at": _iso(now),
+        }
+        if merged:
+            pending[provider]["models"] = merged
+
+    def _clear_validation_pending_locked(self, providers: set[str] | None = None) -> None:
+        pending = self._policy().get("validation_pending")
+        if not isinstance(pending, dict) or not pending:
+            return
+        if providers is None:
+            self._policy()["validation_pending"] = {}
+            return
+        for provider in providers:
+            if provider in pending:
+                pending.pop(provider, None)
+
+    def _clear_validation_for_targets_locked(
+        self, targets: list[dict[str, Any]]
+    ) -> None:
+        pending = self._policy().get("validation_pending")
+        if not isinstance(pending, dict) or not pending:
+            return
+        by_provider: dict[str, set[str]] = {}
+        for target in targets:
+            by_provider.setdefault(str(target.get("provider") or ""), set()).add(
+                str(target.get("model") or "")
+            )
+        for provider, models in by_provider.items():
+            info = pending.get(provider)
+            if not isinstance(info, dict):
+                continue
+            pending_models = info.get("models")
+            if isinstance(pending_models, list) and pending_models:
+                remaining = [m for m in pending_models if m not in models]
+                if remaining:
+                    info["models"] = remaining
+                else:
+                    pending.pop(provider, None)
+            else:
+                pending.pop(provider, None)
+
+    def _health_entry(self, provider: str, model: str) -> dict[str, Any] | None:
+        entries = self._models_health().get(provider)
+        if not isinstance(entries, dict):
+            return None
+        entry = entries.get(model)
+        return entry if isinstance(entry, dict) else None
+
+    def _record_health_success_locked(self, provider: str, model: str, now: datetime) -> None:
+        entries = self._models_health().setdefault(provider, {})
+        entries[model] = {
+            "status": "AVAILABLE",
+            "last_tested_at": _iso(now),
+            "expires_at": _iso(now + timedelta(seconds=MODEL_SUCCESS_TTL_SECONDS)),
+        }
+        if len(entries) > MAX_HEALTH_MODELS_PER_PROVIDER:
+            ordered = sorted(
+                entries.items(),
+                key=lambda item: (
+                    _parse_dt((item[1] or {}).get("last_tested_at")) or now
+                ),
+            )
+            keep = dict(ordered[-MAX_HEALTH_MODELS_PER_PROVIDER:])
+            entries = keep
+            self._models_health()[provider] = entries
+            entries[model] = {
+                "status": "AVAILABLE",
+                "last_tested_at": _iso(now),
+                "expires_at": _iso(now + timedelta(seconds=MODEL_SUCCESS_TTL_SECONDS)),
+            }
+
+    def _record_health_failure_locked(
+        self,
+        provider: str,
+        model: str,
+        status: str,
+        failures: int,
+        now: datetime,
+        *,
+        retry_at: datetime,
+    ) -> None:
+        entries = self._models_health().setdefault(provider, {})
+        failures = max(1, min(int(failures), MAX_MODEL_FAILURE_COUNT))
+        entries[model] = {
+            "status": str(status or "UNKNOWN_ERROR").upper()[:32],
+            "last_tested_at": _iso(now),
+            "retry_at": _iso(retry_at),
+            "failures": failures,
+        }
+
+    def _next_failure_count_locked(self, provider: str, model: str) -> int:
+        entry = self._health_entry(provider, model) or {}
+        previous = 0
+        try:
+            previous = int(entry.get("failures") or 0)
+        except (TypeError, ValueError):
+            previous = 0
+        return max(1, min(previous + 1, MAX_MODEL_FAILURE_COUNT))
+
+    @staticmethod
+    def _model_failure_backoff(failures: int) -> float:
+        if failures <= 1:
+            return 0.0
+        exponent = min(max(failures - 2, 0), 20)
+        return min(
+            MODEL_FAILURE_BACKOFF_BASE_SECONDS * (2 ** exponent),
+            MODEL_FAILURE_BACKOFF_MAX_SECONDS,
+        )
+
+    def _select_bounded_targets(
+        self,
+        all_targets: list[dict[str, Any]],
+        now: datetime,
+        skip_pairs: set[tuple[str, str]],
+        *,
+        scope_providers: set[str] | None = None,
+        only_pending: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Choose at most the policy batch from due, fair-rotated models."""
+        policy = self._policy()
+        pending = policy.get("validation_pending")
+        if not isinstance(pending, dict):
+            pending = {}
+        buckets: dict[str, list[tuple[int, float, str, dict[str, Any]]]] = {}
+        for target in all_targets:
+            provider = str(target.get("provider") or "")
+            model = str(target.get("model") or "")
+            if not provider or not model:
+                continue
+            if scope_providers is not None and provider not in scope_providers:
+                continue
+            if (provider, model) in skip_pairs:
+                continue
+            pending_info = pending.get(provider) if isinstance(pending.get(provider), dict) else None
+            pending_models = set((pending_info or {}).get("models") or [])
+            if only_pending and pending_models and model not in pending_models:
+                continue
+            credential_pending = bool(
+                pending_info
+                and str(pending_info.get("reason") or "") == "credential_changed"
+            )
+            pending_due = model in pending_models or credential_pending
+            entry = self._health_entry(provider, model)
+            if entry is not None:
+                status = str(entry.get("status") or "").upper()
+                if status == "AVAILABLE":
+                    expires = _parse_dt(entry.get("expires_at"))
+                    if expires is not None and expires > now and not pending_due:
+                        continue
+                else:
+                    retry = _parse_dt(entry.get("retry_at"))
+                    if retry is not None and retry > now and not pending_due:
+                        continue
+            tested = _parse_dt((entry or {}).get("last_tested_at"))
+            tested_ts = tested.timestamp() if tested else 0.0
+            priority = 0 if pending_due else 1
+            buckets.setdefault(provider, []).append((priority, tested_ts, model, target))
+        if not buckets:
+            return []
+        provider_names = sorted(buckets)
+        cursor = str(policy.get("provider_cursor") or "")
+        if cursor in provider_names:
+            start = provider_names.index(cursor) + 1
+            provider_names = provider_names[start:] + provider_names[:start]
+        for provider in buckets:
+            buckets[provider].sort(key=lambda item: (item[0], item[1], item[2]))
+        selected: list[dict[str, Any]] = []
+        last_provider = ""
+        for slot in range(MAX_MODELS_PER_PROVIDER_PER_SWEEP):
+            for provider in provider_names:
+                if len(selected) >= MAX_MODELS_PER_SCHEDULED_SWEEP:
+                    break
+                if len(buckets.get(provider, [])) > slot:
+                    selected.append(buckets[provider][slot][3])
+                    last_provider = provider
+            if len(selected) >= MAX_MODELS_PER_SCHEDULED_SWEEP:
+                break
+        if selected:
+            policy["provider_cursor"] = last_provider
+        return selected
+
+    def _seed_legacy_health_locked(self, pm: Any, now: datetime) -> None:
+        """Bootstrap health from existing candidate-pool entries once."""
+        health = self._models_health()
+        if health:
+            return
+        if pm is None or not hasattr(pm, "list_providers"):
+            return
+        try:
+            providers = list(pm.list_providers())
+        except Exception:
+            return
+        for provider in providers[:MAX_PROVIDERS]:
+            try:
+                candidates = pm.get_model_candidates(str(provider))
+            except Exception:
+                candidates = None
+            if not candidates:
+                continue
+            entries: dict[str, dict[str, Any]] = {}
+            for model in list(candidates)[:MAX_HEALTH_MODELS_PER_PROVIDER]:
+                model_name = str(model or "").strip()
+                if not model_name:
+                    continue
+                entries[model_name] = {
+                    "status": "AVAILABLE",
+                    "last_tested_at": _iso(now),
+                    "expires_at": _iso(now + timedelta(seconds=MODEL_SUCCESS_TTL_SECONDS)),
+                }
+            if entries:
+                health[str(provider)] = entries
+
     def _configured_provider_names(self) -> set[str] | None:
         try:
             from backend.ai.discovery import scan_provider_configs
@@ -862,6 +1230,7 @@ class ModelMaintenanceService:
             if isinstance(block, dict) and block.get("kind") == "auth"
         }
         deadlines: dict[tuple[str, str], datetime] = {}
+        model_keys: set[tuple[str, str]] = set()
 
         def _configured(provider: str) -> bool:
             if configured is not None and provider not in configured:
@@ -875,11 +1244,38 @@ class ModelMaintenanceService:
             if current is None or until > current:
                 deadlines[key] = until
 
+        gate_next_initial = self._auto_gate_next_at(now)
         for provider, models in self._state["model_waits"].items():
             if not _configured(str(provider)):
                 continue
             for model, info in (models or {}).items():
-                _add((str(provider), str(model)), _parse_dt((info or {}).get("until")))
+                key = (str(provider), str(model))
+                until = _parse_dt((info or {}).get("until"))
+                if until is not None and until <= now and gate_next_initial and gate_next_initial > now:
+                    until = gate_next_initial
+                _add(key, until)
+                model_keys.add(key)
+        for provider, entries in self._models_health().items():
+            provider = str(provider)
+            if not _configured(provider) or not isinstance(entries, dict):
+                continue
+            for model, info in entries.items():
+                if not isinstance(info, dict):
+                    continue
+                if str(info.get("status") or "").upper() == "AVAILABLE":
+                    continue
+                retry_at = _parse_dt(info.get("retry_at"))
+                if retry_at is None:
+                    continue
+                key = (provider, str(model))
+                effective = retry_at
+                if effective <= now:
+                    if gate_next_initial and gate_next_initial > now:
+                        effective = gate_next_initial
+                    else:
+                        effective = now + timedelta(seconds=1)
+                _add(key, effective)
+                model_keys.add(key)
         for provider, block in self._state["provider_blocks"].items():
             if not isinstance(block, dict) or not _configured(str(provider)):
                 continue
@@ -922,7 +1318,18 @@ class ModelMaintenanceService:
                         float(info.get("quarantine_remaining_s") or 0.0),
                     )
                     if remaining > 0:
-                        _add((provider, model), now + timedelta(seconds=remaining))
+                        key = (provider, model)
+                        _add(key, now + timedelta(seconds=remaining))
+                        model_keys.add(key)
+
+        # Model-only recovery can never wake an automatic test before the
+        # global 60-minute gate opens, even if its shorter backoff/cooldown
+        # expires earlier. Provider-level blocks stay independent.
+        gate_next = self._auto_gate_next_at(now)
+        if gate_next is not None:
+            for key in model_keys:
+                if key in deadlines and deadlines[key] < gate_next:
+                    deadlines[key] = gate_next
 
         self._state["recovery_due_at"] = _iso(min(deadlines.values())) if deadlines else None
 
@@ -1159,6 +1566,9 @@ class ModelMaintenanceService:
                 if stored_fp and current_fp and stored_fp != current_fp:
                     blocks.pop(name, None)
                     credential_changed = True
+                    self._mark_validation_pending_locked(
+                        name, "credential_changed", now
+                    )
                 elif automatic:
                     return False, {
                         "provider": name,
@@ -1760,6 +2170,13 @@ class ModelMaintenanceService:
         if only_providers:
             configs = [p for p in configs if p.name in only_providers]
         configs = sorted(configs, key=lambda item: item.name)
+        had_catalog = {
+            status.name: bool(
+                isinstance(self._state["catalogs"].get(status.name), dict)
+                and self._state["catalogs"][status.name].get("models")
+            )
+            for status in configs
+        }
         semaphore = asyncio.Semaphore(_REFRESH_CONCURRENCY)
 
         async def _worker(status):
@@ -1792,6 +2209,16 @@ class ModelMaintenanceService:
         extra_waiting: list[dict[str, Any]] = []
         for entry, status, models in outputs:
             entries.append(entry)
+            added_models = list(entry.get("added") or []) + list(entry.get("returned") or [])
+            if added_models and had_catalog.get(str(entry.get("provider") or ""), False):
+                # A real addition to an existing catalog is a bounded,
+                # observable validation event. Initial bootstrap is not.
+                self._mark_validation_pending_locked(
+                    str(entry.get("provider") or ""),
+                    "new_models",
+                    now,
+                    models=[str(m) for m in added_models],
+                )
             if models is not None:
                 catalogs[entry["provider"]] = models
             if entry.get("waiting"):
@@ -1875,6 +2302,15 @@ class ModelMaintenanceService:
                 until = _parse_dt((info or {}).get("until"))
                 if until and until > now:
                     pairs.add((str(provider), str(model)))
+        for provider, models in self._models_health().items():
+            if str(provider) in auth_providers or not isinstance(models, dict):
+                continue
+            for model, info in models.items():
+                if not isinstance(info, dict):
+                    continue
+                retry = _parse_dt(info.get("retry_at"))
+                if retry and retry > now:
+                    pairs.add((str(provider), str(model)))
         pm = _pm()
         if pm is not None:
             try:
@@ -1921,6 +2357,7 @@ class ModelMaintenanceService:
         existing_summary = payload.get("summary") if isinstance(payload.get("summary"), dict) else {}
         partial = bool(payload.get("partial"))
         pm = _pm()
+        from backend.ai.providers.manager.health import classify_rate_limit_scope
         recovered: list[dict[str, str]] = []
         recovered_seen: set[tuple[str, str]] = set()
         failed_by_provider: dict[str, dict[str, Any]] = {}
@@ -1963,6 +2400,7 @@ class ModelMaintenanceService:
                     if not self._state["model_waits"].get(provider):
                         self._state["model_waits"].pop(provider, None)
                     self._state["provider_blocks"].pop(provider, None)
+                    self._record_health_success_locked(provider, model, now)
                     key = (provider, model)
                     if (key in previous_wait_pairs or provider in before_blocks) and key not in recovered_seen:
                         recovered_seen.add(key)
@@ -1991,9 +2429,29 @@ class ModelMaintenanceService:
             if partial:
                 continue
             retry_after = raw.get("retry_after")
+            provider_wide_rate_limit = False
+            if status == "RATE_LIMITED":
+                raw_scope = str(raw.get("rate_limit_scope") or "").strip().lower()
+                if raw_scope in ("model", "provider"):
+                    rate_scope = raw_scope
+                else:
+                    try:
+                        rate_scope = classify_rate_limit_scope(raw, model)
+                    except Exception:
+                        rate_scope = "unknown"
+                provider_wide_rate_limit = rate_scope != "model"
             if pm is not None and hasattr(pm, "record_maintenance_failure"):
                 try:
-                    pm.record_maintenance_failure(provider, model, status, retry_after)
+                    if status == "RATE_LIMITED" and provider_wide_rate_limit:
+                        pm.record_maintenance_failure(
+                            provider, "", status, retry_after, scope="provider"
+                        )
+                    elif status == "RATE_LIMITED":
+                        pm.record_maintenance_failure(
+                            provider, model, status, retry_after, scope="model"
+                        )
+                    else:
+                        pm.record_maintenance_failure(provider, model, status, retry_after)
                 except Exception:
                     pass
             if status == "AUTH_ERROR":
@@ -2007,12 +2465,37 @@ class ModelMaintenanceService:
                     until=now + timedelta(seconds=max(1.0, wait)),
                 )
                 continue
-            if status == "INVALID_MODEL":
-                self._state["model_waits"].get(provider, {}).pop(model, None)
-                if not self._state["model_waits"].get(provider):
-                    self._state["model_waits"].pop(provider, None)
+            if status == "RATE_LIMITED" and provider_wide_rate_limit:
+                wait = _failure_wait_seconds(status, retry_after)
+                if pm is not None and hasattr(pm, "provider_health_state"):
+                    try:
+                        provider_health = pm.provider_health_state(provider)
+                        wait = max(
+                            wait,
+                            float(provider_health.get("cooldown_remaining_s") or 0.0),
+                            float(provider_health.get("quarantine_remaining_s") or 0.0),
+                        )
+                    except Exception:
+                        pass
+                until = now + timedelta(seconds=max(1.0, wait))
+                self._record_provider_block(
+                    provider, "rate_limited", now, reason="rate_limited",
+                    until=until,
+                )
+                failures = self._next_failure_count_locked(provider, model)
+                retry_at = max(
+                    until,
+                    now + timedelta(
+                        seconds=max(1.0, self._model_failure_backoff(failures))
+                    ),
+                )
+                self._record_health_failure_locked(
+                    provider, model, status, failures, now, retry_at=retry_at
+                )
                 continue
             wait = _failure_wait_seconds(status, retry_after)
+            failures = self._next_failure_count_locked(provider, model)
+            wait = max(wait, self._model_failure_backoff(failures))
             # ProviderManager may escalate repeated failures to a longer model
             # quarantine (or record a longer cooldown); persist the later
             # deadline so Maintenance/Recovery never retests early.
@@ -2026,11 +2509,15 @@ class ModelMaintenanceService:
                     )
                 except Exception:
                     pass
+            until = now + timedelta(seconds=max(1.0, wait))
             waits = self._state["model_waits"].setdefault(provider, {})
             waits[model] = {
-                "until": _iso(now + timedelta(seconds=max(1.0, wait))),
+                "until": _iso(until),
                 "reason": status.lower(),
             }
+            self._record_health_failure_locked(
+                provider, model, status, failures, now, retry_at=until
+            )
 
         if not partial:
             for entry in skipped_reports or []:
@@ -2077,6 +2564,134 @@ class ModelMaintenanceService:
             "pool_updated": bool(not partial and passed >= 0),
         }
 
+    async def _publish_merged_candidates(
+        self,
+        payload: dict[str, Any],
+        configured: list[Any],
+        catalogs: dict[str, list[Any]],
+    ) -> dict[str, Any] | None:
+        """Merge a bounded sweep into the existing candidate contract.
+
+        Only tested pairs change health/candidates; untested healthy models
+        from earlier sweeps stay eligible until their 24h TTL expires and are
+        never re-proven just because another model was tested. A provider-wide
+        rate limit preserves its existing candidates because the limit was not
+        evidence against individual sibling models.
+        """
+        if payload.get("partial"):
+            return None
+        results = [
+            r for r in (payload.get("results") or [])
+            if isinstance(r, dict) and not r.get("cached")
+        ]
+        if not results:
+            return None
+        from backend.ai import candidate_pool
+
+        pm = _pm()
+        tested_by_provider: dict[str, list[dict[str, Any]]] = {}
+        for row in results:
+            tested_by_provider.setdefault(
+                str(row.get("provider") or ""), []
+            ).append(row)
+        successes: dict[str, list[str]] = {}
+        failed_models: dict[str, set[str]] = {}
+        provider_wide_limited: set[str] = set()
+        for provider, rows in tested_by_provider.items():
+            for row in rows:
+                model = str(row.get("model") or "").strip()
+                status = str(row.get("status") or "").upper()
+                if status == "AVAILABLE" and model:
+                    bucket = successes.setdefault(provider, [])
+                    if model not in bucket:
+                        bucket.append(model)
+                elif status == "RATE_LIMITED":
+                    scope = str(row.get("rate_limit_scope") or "").strip().lower()
+                    if scope != "model":
+                        provider_wide_limited.add(provider)
+                elif status in ("NOT_CONFIGURED", "NOT_TESTED", "NOT_ATTEMPTED"):
+                    continue
+                elif model:
+                    failed_models.setdefault(provider, set()).add(model)
+        defaults = {
+            p.name: (getattr(p, "default_model", "") or "").strip()
+            for p in configured
+        }
+        health = self._models_health()
+        now = _now()
+        feed: dict[str, list[str]] = {}
+        all_available: dict[str, list[str]] = {}
+        for p in configured:
+            name = p.name
+            if not getattr(p, "has_key", False) or name == "dummy":
+                continue
+            existing: list[str] = []
+            if pm is not None and hasattr(pm, "get_model_candidates"):
+                try:
+                    existing = list(pm.get_model_candidates(name) or [])
+                except Exception:
+                    existing = []
+            if name not in tested_by_provider or name in provider_wide_limited:
+                feed[name] = existing
+                all_available[name] = existing
+                continue
+            failed = failed_models.get(name, set())
+            provider_health = health.get(name) if isinstance(health.get(name), dict) else {}
+            kept: list[str] = []
+            for model in existing:
+                if model in failed:
+                    continue
+                info = provider_health.get(model) if isinstance(provider_health, dict) else None
+                if isinstance(info, dict):
+                    if str(info.get("status") or "").upper() != "AVAILABLE":
+                        continue
+                    expires = _parse_dt(info.get("expires_at"))
+                    if expires is not None and expires <= now:
+                        continue
+                if model not in kept:
+                    kept.append(model)
+            default_model = defaults.get(name, "")
+            merged: list[str] = []
+            for model in successes.get(name, []) + kept:
+                if model and model != default_model and model not in merged:
+                    merged.append(model)
+            available: list[str] = []
+            for model in successes.get(name, []) + kept:
+                if model and model not in available:
+                    available.append(model)
+            infos = catalogs.get(name) or []
+            if infos:
+                try:
+                    from backend.ai.model_discovery import order_models_for_selector
+
+                    ordered_ids = [m.id for m in order_models_for_selector(infos)]
+                except Exception:
+                    ordered_ids = [getattr(m, "id", "") for m in infos]
+                rank = {model_id: index for index, model_id in enumerate(ordered_ids)}
+                merged.sort(key=lambda m: (0, rank[m]) if m in rank else (1, m))
+                available.sort(key=lambda m: (0, rank[m]) if m in rank else (1, m))
+            feed[name] = merged
+            all_available[name] = available
+        if pm is not None:
+            if hasattr(pm, "replace_tested_models"):
+                try:
+                    pm.replace_tested_models(
+                        {k: v for k, v in all_available.items() if v}
+                    )
+                except Exception:
+                    pass
+            if hasattr(pm, "set_model_candidates"):
+                for name, models in feed.items():
+                    try:
+                        pm.set_model_candidates(name, list(models))
+                    except Exception:
+                        pass
+        saved = await candidate_pool.publish(
+            feed,
+            tested_available={k: v for k, v in all_available.items() if v},
+        )
+        return {"published": bool(saved), "providers": len(feed)}
+
     async def _store_test_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
         payload = dict(payload)
         payload["cached"] = False
@@ -2114,6 +2729,8 @@ class ModelMaintenanceService:
         manual: bool = False,
         source: str = "maintenance",
         skip_if_no_eligible: bool = False,
+        recovery: bool = False,
+        recovery_model_targets: set[tuple[str, str]] | None = None,
     ) -> dict[str, Any]:
         from backend.ai import model_tester
         from backend.ai.discovery import scan_provider_configs
@@ -2181,7 +2798,112 @@ class ModelMaintenanceService:
         skip_pairs = self._active_skip_pairs(now)
         payload_skip_pairs = set(skip_pairs)
         skipped_no_eligible = False
-        if skip_if_no_eligible and allowed_names and catalogs is not None:
+        skip_reason = "no_eligible_models"
+        skipped_gate = False
+        next_allowed_at = None
+        run_skip_pairs = set(payload_skip_pairs)
+        automatic = not manual
+
+        if automatic:
+            self._seed_legacy_health_locked(pm, now)
+            policy = self._policy()
+            pending = policy.get("validation_pending")
+            if not isinstance(pending, dict):
+                pending = {}
+            validation_providers = {
+                p for p in allowed_names if isinstance(pending.get(p), dict)
+            }
+            if recovery:
+                validation_providers = set()
+            gate_open = self._auto_gate_open(now)
+            validation_exception = bool(
+                not gate_open and validation_providers and not recovery
+            )
+            if not gate_open and not validation_exception:
+                skipped_no_eligible = True
+                skipped_gate = True
+                skip_reason = "global_test_gate"
+                next_at = self._auto_gate_next_at(now)
+                next_allowed_at = _iso(next_at) if next_at else None
+            else:
+                if allowed_names:
+                    target_catalogs = catalogs
+                    if recovery:
+                        # Model-only recovery must not trigger Model Refresh.
+                        # Use persisted catalogs; a missing provider gets only
+                        # the local fallback catalog, with no network fetch.
+                        target_catalogs = dict(catalogs or {})
+                        try:
+                            from backend.ai.model_discovery import fallback_models
+
+                            for p in configured:
+                                if p.name in allowed_names and p.name not in target_catalogs:
+                                    target_catalogs[p.name] = fallback_models(p.name)
+                        except Exception:
+                            pass
+                    try:
+                        all_targets, _discovered, complete_models = await model_tester._build_targets(
+                            [p for p in configured if p.name in allowed_names],
+                            catalogs=target_catalogs,
+                            skip_providers=skipped_providers,
+                            skip_pairs=payload_skip_pairs,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "MODEL_MAINTENANCE target_build_failed error=%s",
+                            type(exc).__name__,
+                        )
+                        all_targets, complete_models = [], {}
+                    scope_providers = None
+                    full_targets = list(all_targets)
+                    if recovery and recovery_model_targets is not None:
+                        all_targets = [
+                            t for t in all_targets
+                            if (t.get("provider"), t.get("model")) in recovery_model_targets
+                        ]
+                        scope_providers = {
+                            p for p, _m in recovery_model_targets
+                        }
+                    elif validation_exception:
+                        scope_providers = validation_providers
+                    selected_targets = self._select_bounded_targets(
+                        all_targets,
+                        now,
+                        payload_skip_pairs,
+                        scope_providers=scope_providers,
+                        only_pending=validation_exception,
+                    )
+                    if selected_targets:
+                        selected_set = {
+                            (t.get("provider"), t.get("model"))
+                            for t in selected_targets
+                        }
+                        run_skip_pairs = set(payload_skip_pairs) | {
+                            (t.get("provider"), t.get("model"))
+                            for t in full_targets
+                            if (t.get("provider"), t.get("model")) not in selected_set
+                        }
+                        if complete_models:
+                            catalogs = dict(complete_models)
+                        # Reserve the global gate persistently BEFORE any
+                        # model request, so a crash or Recovery invocation
+                        # cannot bypass it. Empty sweeps do not consume it.
+                        async with self._lock:
+                            self._policy()["last_automatic_sweep_at"] = _iso(now)
+                            if policy.get("validation_pending"):
+                                self._clear_validation_for_targets_locked(
+                                    selected_targets
+                                )
+                            gate_persisted = await self._persist_locked()
+                        if not gate_persisted:
+                            logger.warning("MODEL_MAINTENANCE gate_persist_failed")
+                    else:
+                        skipped_no_eligible = True
+                        skip_reason = "no_eligible_models"
+                else:
+                    skipped_no_eligible = True
+                    skip_reason = "no_eligible_models"
+        elif skip_if_no_eligible and allowed_names and catalogs is not None:
             catalog_ready = all(
                 p.name in catalogs
                 for p in configured
@@ -2219,7 +2941,9 @@ class ModelMaintenanceService:
                 test_result = {
                     "ok": True,
                     "skipped_no_eligible": True,
-                    "reason": "no_eligible_models",
+                    "skipped_gate": skipped_gate,
+                    "next_gate_at": next_allowed_at,
+                    "reason": skip_reason,
                     "discovered": 0,
                     "tested": 0,
                     "passed": 0,
@@ -2260,24 +2984,34 @@ class ModelMaintenanceService:
                     "snapshot_saved": False,
                 }
             else:
+                if manual:
+                    run_skip_pairs = set(payload_skip_pairs)
                 payload = await model_tester.test_all_models(
                     owner_id=0,
                     providers_status=configured,
                     catalogs=catalogs,
                     skip_providers=skipped_providers,
-                    skip_pairs=payload_skip_pairs,
+                    skip_pairs=run_skip_pairs,
                     preserve_providers=preserve,
                     per_provider_concurrency=1,
                     source=source,
+                    publish_candidates=manual,
                 )
                 payload = dict(payload)
                 result_summary = self._apply_test_results(
                     payload,
                     now,
                     skipped_reports=skipped_reports,
-                    skipped_pairs=payload_skip_pairs,
+                    skipped_pairs=run_skip_pairs,
                     previous_wait_pairs=previous_wait_pairs,
                 )
+                if not manual and not payload.get("partial"):
+                    await self._publish_merged_candidates(
+                        payload, configured, catalogs or {}
+                    )
+                if manual and not payload.get("partial"):
+                    async with self._lock:
+                        self._clear_validation_pending_locked(allowed_names)
                 stored = await self._store_test_payload(payload)
                 payload = stored
                 test_result = {"ok": True, **result_summary}
@@ -2327,13 +3061,129 @@ class ModelMaintenanceService:
 
     # ── combined / recovery ──
 
+    def _skipped_recovery_step(self, reason: str, now: datetime) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "skipped": True,
+            "partial": False,
+            "reason": reason,
+            "summary": {},
+            "providers": [],
+            "waiting_for_cooldown": self._waiting_cooldown_entries(now),
+        }
+
     async def _do_combined(
         self,
         *,
         only_providers: set[str] | None = None,
         manual: bool = False,
         recovery: bool = False,
+        recovery_providers: set[str] | None = None,
+        recovery_model_targets: set[tuple[str, str]] | None = None,
     ) -> dict[str, Any]:
+        now = _now()
+        if recovery:
+            provider_scope = set(
+                recovery_providers if recovery_providers is not None else (only_providers or set())
+            )
+            model_targets = set(recovery_model_targets or set())
+            if provider_scope:
+                provider_result, statuses = await self._do_provider_update(
+                    only_providers=provider_scope, manual=False
+                )
+                refresh_result, catalogs = await self._do_model_refresh(
+                    providers_status=statuses,
+                    only_providers=provider_scope,
+                    manual=False,
+                )
+            else:
+                provider_result = self._skipped_recovery_step(
+                    "recovery_model_only", now
+                )
+                refresh_result = self._skipped_recovery_step(
+                    "recovery_model_only", now
+                )
+                statuses, catalogs = [], {}
+            if provider_scope or model_targets:
+                # Model-only recovery tests ONLY the expired/quarantined pairs
+                # that are actually due (no provider update, no model refresh,
+                # no full sweep). Provider-level recovery first did its genuine
+                # Provider Update/Model Refresh, then validates a bounded due
+                # batch through the same gated/rotating test path.
+                model_providers = provider_scope | {p for p, _m in model_targets}
+                catalogs_for_test: dict[str, list[Any]] = {}
+                for name, catalog in (self._state.get("catalogs") or {}).items():
+                    if isinstance(catalog, dict) and catalog.get("models"):
+                        catalogs_for_test[name] = _modelinfo_list(name, catalog)
+                catalogs_for_test.update(catalogs or {})
+                test_statuses = [p for p in statuses if p.has_key] if provider_scope else None
+                test_result = await self._do_model_testing(
+                    providers_status=test_statuses,
+                    catalogs=catalogs_for_test,
+                    only_providers=model_providers,
+                    manual=False,
+                    source="maintenance",
+                    skip_if_no_eligible=True,
+                    recovery=True,
+                    recovery_model_targets=model_targets if model_targets else None,
+                )
+            else:
+                waiting = self._waiting_cooldown_entries(now)
+                recovered = bool(
+                    refresh_result.get("recovered")
+                    or provider_result.get("recovered")
+                )
+                recovery_status = (
+                    "recovered" if recovered else
+                    "waiting_cooldown" if waiting else "healthy"
+                )
+                test_result = {
+                    "ok": True,
+                    "skipped_recovery_decoupled": True,
+                    "skipped_no_eligible": True,
+                    "reason": "recovery_provider_only",
+                    "discovered": 0,
+                    "tested": 0,
+                    "passed": 0,
+                    "failed": 0,
+                    "skipped": 0,
+                    "not_configured": 0,
+                    "not_attempted": 0,
+                    "rate_limited": 0,
+                    "invalid": 0,
+                    "auth_error": 0,
+                    "insufficient_credits": 0,
+                    "partial": False,
+                    "partial_failures": [],
+                    "auth_failures": [],
+                    "recovered": [],
+                    "skipped_providers": [],
+                    "waiting_for_cooldown": waiting,
+                    "recovery_status": recovery_status,
+                    "pool_updated": False,
+                    "snapshot_saved": False,
+                }
+            steps = {
+                "provider_update": provider_result,
+                "model_refresh": refresh_result,
+                "model_testing": test_result,
+            }
+            ok = bool(test_result.get("ok") and provider_result.get("ok", True) and refresh_result.get("ok", True))
+            return {
+                "ok": ok,
+                "partial": bool(
+                    provider_result.get("partial")
+                    or refresh_result.get("partial")
+                    or test_result.get("partial")
+                ),
+                "workflow": ["provider_update", "model_refresh", "model_testing", "pool_update"],
+                "steps": steps,
+                "testing_skipped": bool(test_result.get("skipped_no_eligible")),
+                "recovery_status": (
+                    refresh_result.get("recovery_status")
+                    or test_result.get("recovery_status", "unknown")
+                ),
+            }
         provider_result, statuses = await self._do_provider_update(
             only_providers=only_providers, manual=manual
         )
@@ -2355,7 +3205,7 @@ class ModelMaintenanceService:
             only_providers=only_providers,
             manual=manual,
             source="maintenance",
-            skip_if_no_eligible=recovery,
+            skip_if_no_eligible=False,
         )
         steps = {
             "provider_update": provider_result,
@@ -2428,6 +3278,8 @@ class ModelMaintenanceService:
                     jobs[other]["last_result"] = stored
             if recovery:
                 self._state["last_recovery"] = _compact_recovery_for_storage(result)
+            if result.get("manual") and job in ("model_testing", "combined"):
+                self._policy()["last_manual_test_at"] = _iso(now)
             self._recompute_recovery_due_locked(now)
             if persist:
                 return await self._persist_locked()
@@ -2461,18 +3313,47 @@ class ModelMaintenanceService:
         result["persisted"] = bool(persisted)
         return result
 
-    def _due_recovery_providers(self, now: datetime) -> list[str]:
-        providers: set[str] = set()
+    def _due_recovery_plan(
+        self, now: datetime
+    ) -> tuple[set[str], set[str], set[tuple[str, str]]]:
+        """Split due recovery into provider-level work and targeted model work."""
+        provider_scope: set[str] = set()
+        model_targets: set[tuple[str, str]] = set()
+        auth_providers = {
+            str(provider)
+            for provider, block in self._state["provider_blocks"].items()
+            if isinstance(block, dict) and block.get("kind") == "auth"
+        }
+        configured = self._configured_provider_names()
+
+        def _configured(provider: str) -> bool:
+            if provider in auth_providers:
+                return False
+            return configured is None or provider in configured
+
         for provider, models in self._state["model_waits"].items():
-            if (self._state["provider_blocks"].get(provider) or {}).get("kind") == "auth":
+            provider = str(provider)
+            if provider in auth_providers:
                 continue
-            for info in (models or {}).values():
+            for model, info in (models or {}).items():
                 until = _parse_dt((info or {}).get("until"))
                 if until and until <= now:
-                    providers.add(provider)
-        configured = self._configured_provider_names()
+                    model_targets.add((provider, str(model)))
+        for provider, entries in self._models_health().items():
+            provider = str(provider)
+            if provider in auth_providers or not isinstance(entries, dict):
+                continue
+            for model, info in entries.items():
+                if not isinstance(info, dict):
+                    continue
+                if str(info.get("status") or "").upper() == "AVAILABLE":
+                    continue
+                retry = _parse_dt(info.get("retry_at"))
+                if retry and retry <= now:
+                    model_targets.add((provider, str(model)))
         for provider, block in self._state["provider_blocks"].items():
-            if configured is not None and provider not in configured:
+            provider = str(provider)
+            if not _configured(provider):
                 continue
             if not isinstance(block, dict) or block.get("kind") not in (
                 "rate_limited", "quota", "temporary",
@@ -2480,7 +3361,7 @@ class ModelMaintenanceService:
                 continue
             until = _parse_dt(block.get("until"))
             if until and until <= now:
-                providers.add(provider)
+                provider_scope.add(provider)
         pm = _pm()
         if pm is not None and hasattr(pm, "take_expired_waits"):
             try:
@@ -2489,14 +3370,19 @@ class ModelMaintenanceService:
                 expired_provider_waits, expired_model_waits = set(), set()
             for provider in expired_provider_waits or set():
                 name = str(provider)
-                if configured is None or name in configured:
-                    providers.add(name)
+                if _configured(name):
+                    provider_scope.add(name)
             for key in expired_model_waits or set():
                 if not isinstance(key, tuple) or len(key) != 2:
                     continue
-                name = str(key[0])
-                if configured is None or name in configured:
-                    providers.add(name)
+                name, model = str(key[0]), str(key[1])
+                if name and model and _configured(name):
+                    model_targets.add((name, model))
+        providers = provider_scope | {p for p, _m in model_targets}
+        return providers, provider_scope, model_targets
+
+    def _due_recovery_providers(self, now: datetime) -> list[str]:
+        providers, _provider_scope, _model_targets = self._due_recovery_plan(now)
         return sorted(providers)
 
     def next_due(self, reference: datetime | None = None) -> datetime | None:
@@ -2644,16 +3530,36 @@ class ModelMaintenanceService:
                 and recovery is not None
                 and recovery <= now
             ):
-                providers = self._due_recovery_providers(now)
+                providers, provider_scope, model_targets = self._due_recovery_plan(now)
                 if providers:
-                    if self.try_claim("recovery"):
+                    gate_next = self._auto_gate_next_at(now)
+                    gate_closed = gate_next is not None and gate_next > now
+                    deferred_model_part = False
+                    if model_targets and gate_closed:
+                        # The global gate applies to Recovery too. Provider-level
+                        # recovery (if due) can still refresh its provider; the
+                        # model recovery targets wait for the gate boundary.
+                        deferred_model_part = True
+                        model_targets = set()
+                        if provider_scope:
+                            providers = set(provider_scope)
+                        else:
+                            providers = set()
+                        self._state["recovery_due_at"] = _iso(gate_next)
+                        changed = True
+                    if providers and self.try_claim("recovery"):
                         self._recovery_inflight = True
-                        self._state["recovery_due_at"] = None
+                        if not deferred_model_part:
+                            self._state["recovery_due_at"] = None
                         changed = True
                         actions.append({
                             "kind": "recovery",
                             "source": "recovery",
-                            "providers": providers,
+                            "providers": sorted(providers),
+                            "recovery_providers": sorted(provider_scope & providers),
+                            "recovery_model_targets": sorted(
+                                [p, m] for p, m in model_targets if p in providers
+                            ),
                             "preclaimed": True,
                         })
                 else:
@@ -2679,8 +3585,18 @@ class ModelMaintenanceService:
             try:
                 if kind == "recovery":
                     providers = set(action.get("providers") or [])
+                    recovery_providers = set(action.get("recovery_providers") or [])
+                    recovery_model_targets = {
+                        (str(pair[0]), str(pair[1]))
+                        for pair in (action.get("recovery_model_targets") or [])
+                        if isinstance(pair, (list, tuple)) and len(pair) == 2
+                    }
                     result = await self._do_combined(
-                        only_providers=providers, manual=False, recovery=True
+                        only_providers=providers,
+                        manual=False,
+                        recovery=True,
+                        recovery_providers=recovery_providers,
+                        recovery_model_targets=recovery_model_targets,
                     )
                     result["source"] = "recovery"
                 else:

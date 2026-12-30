@@ -55,6 +55,7 @@ from backend.ai.model_discovery import (
 )
 from backend.ai.providers.base.config import ProviderConfig
 from backend.ai.providers.factory import ProviderFactory
+from backend.ai.providers.manager.health import classify_rate_limit_scope
 from backend.ai.redaction import redact_secrets
 
 logger = logging.getLogger(__name__)
@@ -262,6 +263,39 @@ def _not_attempted_result(target: dict[str, str]) -> dict[str, Any]:
     }
 
 
+def _rate_limited_providers(results: list[dict[str, Any]]) -> set[str]:
+    """Providers whose sweep hit a non-model-scoped 429."""
+    blocked: set[str] = set()
+    for item in results:
+        if item.get("status") != "RATE_LIMITED":
+            continue
+        if str(item.get("rate_limit_scope") or "").strip().lower() == "model":
+            continue
+        provider = str(item.get("provider") or "").strip()
+        if provider:
+            blocked.add(provider)
+    return blocked
+
+
+def _provider_rate_limited_result(target: dict[str, str]) -> dict[str, Any]:
+    """A sibling skipped after a provider-wide rate limit in this sweep."""
+    return {
+        "provider": target.get("provider", "unknown"),
+        "display_name": target.get("display_name", "Unknown"),
+        "icon": target.get("icon", sym.MEDIA_STICKER),
+        "model": target.get("model", "unknown"),
+        "status": "NOT_TESTED",
+        "error": "Skipped after a provider-wide rate limit in this sweep",
+        "latency_s": None,
+        "http_status": None,
+        "retry_after": None,
+        "error_type": "provider_rate_limited_short_circuit",
+        "provider_code": None,
+        "finish_reason": None,
+        "capabilities": [],
+    }
+
+
 def _auth_short_circuit_result(target: dict[str, str]) -> dict[str, Any]:
     """A target skipped because the provider already rejected its credential.
 
@@ -400,6 +434,11 @@ async def test_single_model(
         http_status = metadata.get("http_status")
         err_text = response.text or "Request failed"
         status, clean_err = _classify_failure(metadata, err_text)
+        rate_limit_scope = (
+            classify_rate_limit_scope(metadata, model_id)
+            if status == "RATE_LIMITED"
+            else None
+        )
 
         return {
             "provider": provider_name,
@@ -412,6 +451,7 @@ async def test_single_model(
             "latency_s": latency_s,
             "http_status": http_status,
             "retry_after": metadata.get("retry_after"),
+            "rate_limit_scope": rate_limit_scope,
             "error_type": metadata.get("error_type") or metadata.get("failure_type"),
             "provider_code": metadata.get("provider_error_code"),
             "finish_reason": finish_reason,
@@ -671,6 +711,7 @@ async def _run_targets_bounded(
             name = target["provider"]
             if name not in provider_sems:
                 provider_sems[name] = asyncio.Semaphore(provider_limit)
+    rate_limited_providers: set[str] = set()
     next_index = 0
     index_lock = asyncio.Lock()
 
@@ -683,15 +724,27 @@ async def _run_targets_bounded(
                 index = next_index
                 next_index += 1
             target = targets[index]
-            try:
-                item = await _run_test_with_semaphore(
-                    sem, target, per_model_timeout, auth_blocked,
-                    provider_sems.get(target["provider"]),
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                item = _unknown_error_result(target, exc)
+            provider = target["provider"]
+            if provider in rate_limited_providers:
+                item = _provider_rate_limited_result(target)
+            else:
+                try:
+                    item = await _run_test_with_semaphore(
+                        sem, target, per_model_timeout, auth_blocked,
+                        provider_sems.get(provider),
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    item = _unknown_error_result(target, exc)
+                if (
+                    item.get("status") == "RATE_LIMITED"
+                    and item.get("rate_limit_scope") != "model"
+                ):
+                    # Provider/account limits (and an unproven ambiguous 429)
+                    # stop every remaining model of this provider in this
+                    # sweep. A model-scoped 429 does not block its siblings.
+                    rate_limited_providers.add(provider)
             results[index] = item
             if on_result is not None:
                 await on_result(item)
@@ -828,7 +881,11 @@ def _feed_production_candidates(
         for p in providers_status:
             if p.capability_kind != "chat" or not p.has_key or p.name == "dummy":
                 continue
-            if preserve_providers and p.name in preserve_providers:
+            if (
+                preserve_providers
+                and p.name in preserve_providers
+                and hasattr(pm, "get_model_candidates")
+            ):
                 existing = pm.get_model_candidates(p.name)
                 published[p.name] = list(existing)
                 pm.set_model_candidates(p.name, published[p.name])
@@ -859,6 +916,7 @@ async def test_all_models(
     skip_pairs: set[tuple[str, str]] | None = None,
     preserve_providers: set[str] | None = None,
     per_provider_concurrency: int | None = None,
+    publish_candidates: bool = True,
 ) -> dict[str, Any]:
     """Test every chat-capable model of every chat provider.
 
@@ -920,16 +978,18 @@ async def test_all_models(
         )
 
     annotate_is_free(results, complete_models, providers_status)
-    feed = _feed_production_candidates(
-        results, complete_models, providers_status, partial=partial,
-        preserve_providers=preserve_providers,
-    )
-    if feed is not None:
-        # Persist only a COMPLETE feed; a partial run already refused above.
-        all_available = proven_usable_candidates(
-            results, complete_models, providers_status, include_configured=True,
+    if publish_candidates:
+        effective_preserve = set(preserve_providers or ()) | _rate_limited_providers(results)
+        feed = _feed_production_candidates(
+            results, complete_models, providers_status, partial=partial,
+            preserve_providers=effective_preserve,
         )
-        await candidate_pool.publish(feed, tested_available=all_available)
+        if feed is not None:
+            # Persist only a COMPLETE feed; a partial run already refused above.
+            all_available = proven_usable_candidates(
+                results, complete_models, providers_status, include_configured=True,
+            )
+            await candidate_pool.publish(feed, tested_available=all_available)
 
     summary = _build_summary(results, len(discovered_models))
     logger.info(
@@ -1045,6 +1105,7 @@ async def test_all_models_streaming(
     skip_pairs: set[tuple[str, str]] | None = None,
     preserve_providers: set[str] | None = None,
     per_provider_concurrency: int | None = None,
+    publish_candidates: bool = True,
 ) -> dict[str, Any]:
     """Streaming twin of ``test_all_models`` (same targets, same results).
 
@@ -1135,16 +1196,18 @@ async def test_all_models_streaming(
     # payload cap and the diagnostic budget bound TEST EXECUTION and DISPLAY
     # only — never this feed.
     annotate_is_free(results, complete_models, providers_status)
-    feed = _feed_production_candidates(
-        results, complete_models, providers_status, partial=partial,
-        preserve_providers=preserve_providers,
-    )
-    if feed is not None:
-        # Persist only a COMPLETE feed; a partial run already refused above.
-        all_available = proven_usable_candidates(
-            results, complete_models, providers_status, include_configured=True,
+    if publish_candidates:
+        effective_preserve = set(preserve_providers or ()) | _rate_limited_providers(results)
+        feed = _feed_production_candidates(
+            results, complete_models, providers_status, partial=partial,
+            preserve_providers=effective_preserve,
         )
-        await candidate_pool.publish(feed, tested_available=all_available)
+        if feed is not None:
+            # Persist only a COMPLETE feed; a partial run already refused above.
+            all_available = proven_usable_candidates(
+                results, complete_models, providers_status, include_configured=True,
+            )
+            await candidate_pool.publish(feed, tested_available=all_available)
 
     summary = _build_summary(results, len(discovered_models))
     logger.info(
