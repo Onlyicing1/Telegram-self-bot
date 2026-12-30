@@ -47,6 +47,10 @@ logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
 
+#: Marker for the compact persisted encoding. Legacy full-shape documents
+#: (no marker) stay readable through the same normalization path.
+COMPACT_STORAGE_FORMAT = "compact-v1"
+
 #: The ONE durable document holding the latest snapshot.
 SNAPSHOT_KEY = "ai_test_snapshot:v1"
 
@@ -446,14 +450,151 @@ def _dump(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False, default=str)
 
 
+def _compact_provider(provider: dict[str, Any]) -> dict[str, Any]:
+    """Persisted provider record: omit defaults ``normalize_providers`` restores."""
+    name = str(provider.get("name") or "")
+    out: dict[str, Any] = {"name": name}
+    if provider.get("display_name") != name:
+        out["display_name"] = provider.get("display_name")
+    icon = provider.get("icon")
+    if icon:
+        out["icon"] = icon
+    status = provider.get("status")
+    if status:
+        out["status"] = status
+    if provider.get("has_key"):
+        out["has_key"] = True
+    if provider.get("validated"):
+        out["validated"] = True
+    default_model = provider.get("default_model")
+    if default_model:
+        out["default_model"] = default_model
+    capability = provider.get("capability_kind")
+    if capability != "chat":
+        out["capability_kind"] = capability
+    return out
+
+
+def _compact_model(model: dict[str, Any]) -> dict[str, Any]:
+    """Persisted model record: omit values equal to normalized defaults."""
+    model_id = str(model.get("id") or "")
+    out: dict[str, Any] = {"id": model_id, "provider": str(model.get("provider") or "")}
+    name = model.get("name")
+    if name != model_id:
+        out["name"] = name
+    if model.get("context_length"):
+        out["context_length"] = model.get("context_length")
+    if model.get("is_free"):
+        out["is_free"] = True
+    return out
+
+
+def _compact_result(
+    item: dict[str, Any], provider_meta: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Persisted result record with defaults and provider duplicates removed.
+
+    ``normalize_result`` restores every omitted default. Provider display name
+    and icon are restored from the persisted provider list unless the result
+    carries a distinct override, which is kept verbatim.
+    """
+    provider = str(item.get("provider") or "")
+    out: dict[str, Any] = {
+        "provider": provider,
+        "model": str(item.get("model") or ""),
+        "status": str(item.get("status") or "UNKNOWN_ERROR"),
+    }
+    meta = provider_meta or {}
+    default_display = meta.get("display_name") or provider
+    if item.get("display_name") != default_display:
+        out["display_name"] = item.get("display_name")
+    default_icon = meta.get("icon") or ""
+    if (item.get("icon") or "") != default_icon:
+        out["icon"] = item.get("icon")
+    for key in (
+        "error",
+        "latency_s",
+        "http_status",
+        "retry_after",
+        "error_type",
+        "provider_code",
+        "finish_reason",
+        "tested_at",
+    ):
+        if item.get(key) is not None:
+            out[key] = item.get(key)
+    if item.get("is_free"):
+        out["is_free"] = True
+    return out
+
+
+def _compact_document(document: dict[str, Any]) -> dict[str, Any]:
+    """Build the persisted compact view without changing live snapshot data."""
+    doc = dict(document)
+    providers = list(doc.get("providers") or [])
+    provider_map = {
+        str(provider.get("name") or ""): provider
+        for provider in providers
+        if isinstance(provider, dict)
+    }
+    doc["storage_format"] = COMPACT_STORAGE_FORMAT
+    doc["providers"] = [
+        _compact_provider(provider) if isinstance(provider, dict) else provider
+        for provider in providers
+    ]
+    doc["models"] = [
+        _compact_model(model) if isinstance(model, dict) else model
+        for model in list(doc.get("models") or [])
+    ]
+    for list_key in ("results", "historical"):
+        rows = []
+        for item in list(doc.get(list_key) or []):
+            if isinstance(item, dict):
+                provider_name = str(item.get("provider") or "")
+                rows.append(_compact_result(item, provider_map.get(provider_name)))
+            else:
+                rows.append(item)
+        doc[list_key] = rows
+    return doc
+
+
+def _decode_compact_document(document: dict[str, Any]) -> dict[str, Any]:
+    """Restore the full normalized row shape for a compact stored document."""
+    decoded = dict(document)
+    providers = normalize_providers(document.get("providers"))
+    by_name = {provider["name"]: provider for provider in providers}
+
+    def expand(items: Any) -> list[Any]:
+        rows: list[Any] = []
+        for item in items or []:
+            if not isinstance(item, dict):
+                rows.append(item)
+                continue
+            row = dict(item)
+            provider = _id(row.get("provider"))
+            meta = by_name.get(provider) or {}
+            if "display_name" not in row:
+                row["display_name"] = meta.get("display_name") or provider
+            if "icon" not in row:
+                row["icon"] = meta.get("icon") or ""
+            rows.append(row)
+        return rows
+
+    decoded["providers"] = providers
+    decoded["results"] = expand(document.get("results"))
+    decoded["historical"] = expand(document.get("historical"))
+    return decoded
+
+
 def _fitted(document: dict[str, Any]) -> str:
-    """Serialize within ``MAX_DOCUMENT_BYTES``, trimming results deterministically.
+    """Serialize the compact form within ``MAX_DOCUMENT_BYTES``.
 
     A catalog this large is already exceptional; the trim keeps the durable
     document bounded instead of risking a rejected or slow write. The
-    ``counts.truncated`` marker makes the loss visible in the UI.
+    ``counts.truncated`` marker makes the loss visible in the UI. The input
+    snapshot and all live result objects are left untouched.
     """
-    doc = dict(document)
+    doc = _compact_document(document)
     results = list(doc.get("results") or [])
     counts = dict(doc.get("counts") or {})
     while True:
@@ -515,6 +656,13 @@ def _validated(document: Any) -> dict[str, Any]:
         raise InvalidSnapshot("snapshot schema version is missing")
     if version != SCHEMA_VERSION:
         raise InvalidSnapshot(f"snapshot schema v{version} is not supported")
+    storage_format = document.get("storage_format")
+    if storage_format is not None:
+        if storage_format != COMPACT_STORAGE_FORMAT:
+            raise InvalidSnapshot(
+                f"snapshot storage format {storage_format!r} is not supported"
+            )
+        document = _decode_compact_document(document)
 
     for key in ("created_at", "last_completed_at"):
         if not isinstance(document.get(key), str) or not document.get(key):

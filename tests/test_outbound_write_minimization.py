@@ -602,6 +602,41 @@ def _snapshot_payload(status: str = "AVAILABLE") -> dict:
 
 
 @pytest.mark.asyncio
+async def test_snapshot_compact_encoding_sizes_and_wraps(monkeypatch):
+    store = _store_fixture(monkeypatch)
+    ts._last_snapshot_write = None
+    built = ts.build_snapshot(_snapshot_payload())
+    legacy_doc = ts._dump(built)
+    legacy_wrapped = json.dumps(
+        {"key": ts.SNAPSHOT_KEY, "value": legacy_doc, "value_type": "str"},
+        separators=(",", ":"),
+    )
+
+    assert await ts.save_snapshot(built) is True
+    assert len(store.writes) == 1
+    compact_doc = store.writes[0][1]
+    compact_wrapped = json.dumps(
+        {"key": ts.SNAPSHOT_KEY, "value": compact_doc, "value_type": "str"},
+        separators=(",", ":"),
+    )
+
+    legacy_bytes = _bytes(legacy_doc)
+    compact_bytes = _bytes(compact_doc)
+    assert compact_bytes < legacy_bytes
+    assert _bytes(compact_wrapped) < _bytes(legacy_wrapped)
+    assert len(json.loads(compact_doc)["results"]) == 140
+    assert await ts.load_snapshot() == ts.SnapshotLoad(ts.STATE_OK, built)
+    assert await ts.save_snapshot(ts.build_snapshot(_snapshot_payload())) is True
+    assert len(store.writes) == 1
+
+    print(
+        f"SNAPSHOT compact_doc_before={legacy_bytes} after={compact_bytes} "
+        f"wrapped_before={_bytes(legacy_wrapped)} "
+        f"wrapped_after={_bytes(compact_wrapped)} writes=1 repeat_writes=0"
+    )
+
+
+@pytest.mark.asyncio
 async def test_repeated_snapshot_no_write_and_change_writes_once(monkeypatch):
     store = _store_fixture(monkeypatch)
     ts._last_snapshot_write = None
