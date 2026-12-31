@@ -430,6 +430,105 @@ async def test_edit_interaction_initial_state_uses_one_register_write(monkeypatc
         chat_interaction.reset_for_tests()
 
 
+@pytest.mark.asyncio
+async def test_chat_interaction_generated_companion_compacted_font_restart_and_legacy(monkeypatch):
+    store = _store_fixture(monkeypatch)
+    chat_interaction.reset_for_tests()
+    from backend.services import settings_service
+
+    monkeypatch.setattr(settings_service, "dashboard_font", lambda: "serif_bold")
+    try:
+        prompt = "Explain the release plan for the new helper feature in detail. " * 20
+        body = chat_interaction.companion_text(
+            prompt, chat_interaction.chat_modes.mode_label("edit")
+        )
+        caps = chat_interaction.optimistic_capabilities()
+        record, error = await chat_interaction.register_request(
+            owner_id=10, chat_id=20, message_id=30, mode="edit",
+            prompt=prompt, display_prompt=prompt, show_question=False,
+            capabilities=caps,
+        )
+        assert error == "" and record is not None
+        rid = record["id"]
+        answer = "A" * 8000
+        assert await chat_interaction.update_request(
+            rid, status="completed", companion_text=body,
+            rendered_chunks=[body], response_text=answer, sources=[],
+            capabilities=caps,
+        ) is True
+
+        stored_doc = store.docs[chat_interaction.DOCUMENT_KEY]
+        raw = json.loads(stored_doc)["requests"][rid]
+        assert "companion_text" not in raw
+        assert "rendered_chunks" not in raw
+        assert raw["companion_mode"] == "Default/Edit"
+        assert raw["companion_font"] == "serif_bold"
+        assert raw["response_text"] == answer
+        assert raw["capabilities"] == caps
+
+        explicit = copy.deepcopy(record)
+        explicit.update({
+            "status": "completed", "companion_text": body,
+            "rendered_chunks": [body], "response_text": answer, "sources": [],
+            "capabilities": caps,
+        })
+        legacy_doc = json.dumps(
+            {"schema_version": 1, "requests": {rid: explicit}, "updated_at": "x"},
+            separators=(",", ":"), sort_keys=True,
+        )
+        assert _bytes(stored_doc) < _bytes(legacy_doc)
+
+        # The stored generation font is restored even if the dashboard font changes.
+        monkeypatch.setattr(settings_service, "dashboard_font", lambda: "default")
+        restored = await chat_interaction.get_request(rid)
+        assert restored["companion_text"] == body
+        assert restored["rendered_chunks"] == [body]
+        assert restored["response_text"] == answer
+        assert restored["capabilities"] == caps
+
+        # Restart preserves the reconstructed data; an identical update writes nothing.
+        chat_interaction.reset_for_tests()
+        await chat_interaction.load()
+        restarted = await chat_interaction.get_request(rid)
+        assert restarted["companion_text"] == body
+        assert restarted["rendered_chunks"] == [body]
+        assert restarted["response_text"] == answer
+        writes_before = len(store.writes)
+        assert await chat_interaction.update_request(
+            rid, status="completed", response_text=answer,
+        ) is True
+        assert len(store.writes) == writes_before
+
+        # A failed write does not change local persisted-state assumptions.
+        store.writable = False
+        assert await chat_interaction.update_request(rid, status="failed") is False
+        assert (await chat_interaction.get_request(rid))["status"] == "completed"
+        store.writable = True
+
+        # Legacy explicit companion_text documents remain readable unchanged.
+        legacy_record = copy.deepcopy(explicit)
+        legacy_record["id"] = rid
+        legacy_object = {
+            "schema_version": 1, "updated_at": "x",
+            "requests": {rid: legacy_record},
+        }
+        store.docs[chat_interaction.DOCUMENT_KEY] = json.dumps(
+            legacy_object, separators=(",", ":"), sort_keys=True,
+        )
+        chat_interaction.reset_for_tests()
+        await chat_interaction.load()
+        old_reader = await chat_interaction.get_request(rid)
+        assert old_reader["companion_text"] == body
+        assert old_reader["rendered_chunks"] == [body]
+        assert old_reader["response_text"] == answer
+        print(
+            f"INTERACTION_COMPANION stored_bytes={_bytes(stored_doc)} "
+            f"explicit_bytes={_bytes(legacy_doc)}"
+        )
+    finally:
+        chat_interaction.reset_for_tests()
+
+
 # ── model maintenance ───────────────────────────────────────────────────────
 
 
@@ -558,6 +657,109 @@ async def test_maintenance_unchanged_large_state_zero_writes_and_restart(monkeyp
             f"migration_catalog_bytes={catalog_bytes} "
             f"runtime_state_bytes={changed_bytes} "
             f"repeat_operation_writes=0"
+        )
+    finally:
+        mm.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_maintenance_available_expiry_compacted_restored_and_failure_retry(monkeypatch):
+    store = _store_fixture(monkeypatch)
+    clock = {"now": datetime(2026, 2, 3, 12, 0, tzinfo=timezone.utc)}
+    monkeypatch.setattr(mm, "_now", lambda: clock["now"])
+    monkeypatch.setattr(mm, "_pm", lambda: None)
+    monkeypatch.setattr(
+        mm.ModelMaintenanceService, "_configured_provider_names", lambda self: set()
+    )
+    mm.reset_for_tests()
+    try:
+        service = mm.get_service()
+        await service.ensure_loaded()
+        now = clock["now"]
+        async with service._lock:
+            for index in range(80):
+                service._record_health_success_locked(
+                    "openrouter", f"model-{index:03d}", now,
+                )
+        store.writes.clear()
+        assert await service._persist_locked() is True
+        assert len(store.writes) == 1
+        payload = store.writes[0][1]
+        raw = json.loads(payload)
+        entries = raw["testing_policy"]["models"]["openrouter"]
+        assert len(entries) == 80
+        assert all("expires_at" not in entry for entry in entries.values())
+
+        expanded = copy.deepcopy(raw)
+        expected_expiry = mm._iso(now + timedelta(seconds=mm.MODEL_SUCCESS_TTL_SECONDS))
+        for entry in expanded["testing_policy"]["models"]["openrouter"].values():
+            entry["expires_at"] = expected_expiry
+        expanded_payload = json.dumps(
+            expanded, separators=(",", ":"), sort_keys=True, default=str
+        )
+        assert _bytes(payload) < _bytes(expanded_payload)
+
+        health = service.snapshot()["testing_policy"]["models"]["openrouter"]["model-000"]
+        assert health["status"] == "AVAILABLE"
+        assert health["last_tested_at"] == mm._iso(now)
+        assert health["expires_at"] == expected_expiry
+
+        # Unchanged logical state writes nothing.
+        assert await service._persist_locked() is True
+        assert len(store.writes) == 1
+
+        # A failed write keeps the old persisted assumption; the retry lands.
+        store.writable = False
+        async with service._lock:
+            service._record_health_success_locked(
+                "openrouter", "model-extra", clock["now"],
+            )
+        assert await service._persist_locked() is False
+        assert len(store.writes) == 1
+        store.writable = True
+        assert await service._persist_locked() is True
+        assert len(store.writes) == 2
+        retried = json.loads(store.writes[-1][1])
+        assert "model-extra" in retried["testing_policy"]["models"]["openrouter"]
+        assert "expires_at" not in retried["testing_policy"]["models"]["openrouter"]["model-extra"]
+
+        # Restart restores the derived expiry and does not rewrite.
+        mm.reset_for_tests()
+        await mm.load()
+        restarted = mm.get_service().snapshot()
+        extra = restarted["testing_policy"]["models"]["openrouter"]["model-extra"]
+        assert extra["status"] == "AVAILABLE"
+        assert extra["expires_at"] == mm._iso(
+            clock["now"] + timedelta(seconds=mm.MODEL_SUCCESS_TTL_SECONDS)
+        )
+        writes_before = len(store.writes)
+        await mm.get_service()._persist_locked()
+        assert len(store.writes) == writes_before
+
+        # Legacy explicit expires_at values are preserved exactly on load.
+        legacy = mm.default_state("UTC")
+        legacy["testing_policy"]["models"] = {
+            "openrouter": {
+                "legacy": {
+                    "status": "AVAILABLE",
+                    "last_tested_at": mm._iso(now),
+                    "expires_at": mm._iso(now + timedelta(seconds=100)),
+                },
+            },
+        }
+        store.docs[mm.DOCUMENT_KEY] = json.dumps(
+            {**legacy, "schema_version": mm.SCHEMA_VERSION},
+            separators=(",", ":"), sort_keys=True, default=str,
+        )
+        mm.reset_for_tests()
+        await mm.load()
+        loaded_legacy = mm.get_service().snapshot()
+        assert loaded_legacy["testing_policy"]["models"]["openrouter"]["legacy"]["expires_at"] == (
+            mm._iso(now + timedelta(seconds=100))
+        )
+        print(
+            f"MAINTENANCE_EXPIRY compact_bytes={_bytes(payload)} "
+            f"expanded_bytes={_bytes(expanded_payload)} writes=2"
         )
     finally:
         mm.reset_for_tests()

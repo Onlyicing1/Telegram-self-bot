@@ -1,182 +1,199 @@
-# Implementation report — Test Modules snapshot storage compaction (2026-12-30)
+# Implementation report — P0 `bot_settings` write reduction (2026-12-31)
 
 ## 1. Status, baseline and stage
 
-**Completed stage:** source-verified investigation and smallest safe storage
-compaction for the persisted Test Modules snapshot `ai_test_snapshot:v1`,
-requested on 2026-12-30.
+**Completed stage:** source-verified investigation and smallest safe persisted
+payload reductions for `ai_chat_interaction_requests:v1` and
+`ai_model_maintenance:v1` under the P0 task "Reduce Unnecessary and Oversized
+bot_settings Writes".
 
 **Repository state at start:** `Onlyicing1/Telegram-self-bot`, branch `main`.
 
-- `origin/main` and local `main` were aligned to
-  `36e3114cb494be008b24c374b4f817ae8bab6591`
-  (`fix: compact maintenance snapshots and attribute Telegram egress`) after
-  fast-forwarding clean local `main` from its verified ancestor
-  `b2da0822a52a36d2a35dcfb557ecdcccd4a44988`.
-- Existing stash entry `stash@{0}` and all existing work were preserved.
-- The maintenance snapshot compaction and Telethon RPC attribution changes in
-  `36e3114` were not repeated or undone.
+- Local `main` and `origin/main` were aligned to
+  `dcf44a2e1435be9765d3cf32c977513ca7dd6f79`
+  (`perf: cache scheduler next-run hints with mutation invalidation`) with a
+  clean working tree.
+- Existing stash `stash@{0}` (pre-existing Appearance WIP) and all Git history
+  were preserved. Earlier `bot_settings` optimizations in commits `732a6a1`,
+  `90a0541`, `302532a`, `0037863`, `36e3114`, `95741ac` were not repeated or
+  undone.
 
-**Next stage:** commit/push verification (handled at the end of this task) and
-separately deployment plus live production measurement of the
-`ai_test_snapshot:v1` write body and the `POST /bot_settings` key. No
+**Next stage:** commit/push verification (completed at delivery, see final
+delivery report) and separately deployment plus live, key-attributed
+measurement of `POST /bot_settings` counts and request-body bytes. No
 deployment, production account access, production read/write or bandwidth
 claim is made here.
 
-## 2. Verified root cause
+## 2. Verified write paths, keys and root causes
 
-`backend/ai/test_snapshot.py` stores one bounded JSON document in the existing
-`bot_settings` key `ai_test_snapshot:v1`. Both complete write paths —
-`backend/bot/handlers/ai_test_progress.py::_persist_test_snapshot` (panel
-streaming run) and `backend/ai/model_maintenance.py::_store_test_payload`
-(maintenance `model_testing` / `combined`) — called `build_snapshot` and
-`save_snapshot` once per changed complete result. The persisted document
-contained redundant data that is already reconstructable:
+The full source trace is in `INVESTIGATION.md`. Summary:
 
-- every result/historical row repeated its provider's `display_name` and
-  `icon`, which are stored in the same document's `providers` list;
-- every row serialized null defaults (`error`, `latency_s`, `http_status`,
-  `retry_after`, `error_type`, `provider_code`, `finish_reason`, `tested_at`)
-  and `is_free: false`;
-- historical rows repeated `historical: true`;
-- provider and model rows serialized their normalized defaults;
-- `last_completed_at` was already correctly kept in the no-op signature; only
-  `created_at` was ignored.
-
-The known production snapshot was approximately 15.2 KB. A ~31.7 KB
-`POST /bot_settings` was observed shortly after `MODEL_TEST_COMPLETE`, but
-production logs do not expose the `bot_settings.key`, so that request is **not
-proven** to be the test snapshot. The separate `ai_model_maintenance:v1`
-runtime document is another write on the same path and cannot be distinguished
-from the supplied logs. No production attribution of the 31.7 KB request is
-claimed.
+- `backend/db/client.py::_bot_settings_put_sync` is the single gate: exact
+  known values are skipped within the process (`_bot_settings_known`), writes
+  use atomic upsert when supported, and failed writes forget the known value
+  and return `False`.
+- `ai_chat_interaction_requests:v1` (`backend/ai/chat_interaction.py`): every
+  changed lifecycle update rewrites the entire bounded document
+  (`MAX_REQUESTS = 100`). A successful Default/Edit response writes twice
+  (register/`edit_ready`, completion); Replace writes five times (register,
+  `helper_sent`, `running`, `delivering`, final). `update_request` already
+  suppresses semantically identical updates (ignoring only `updated_at`).
+  **Verified root cause:** generated `companion_text` is a deterministic
+  render of the stored prompt, mode label and active dashboard font, but was
+  persisted verbatim beside the other answer fields and reserialized on every
+  update.
+- `ai_model_maintenance:v1` (`backend/ai/model_maintenance.py`):
+  `_persist_locked` already skips unchanged runtime state via
+  `_state_signature` (excluding catalogs and `updated_at`) and advances its
+  signature only after a successful write. Writes occur on schedule/toggle
+  changes, due-boundary advances before jobs, automatic testing gate, job
+  results, recovery and panel test payload recording. **Verified root cause:**
+  every `AVAILABLE` health entry stored both `last_tested_at` and the derived
+  `expires_at = last_tested_at + 24 h`; health entries dominate the ~13 KB
+  runtime document.
+- `ai_model_maintenance_catalogs:v1` is separate and written only on semantic
+  catalog changes (`_catalog_signature` strips timestamps). Observed stored
+  value ~22 KB.
+- Other keys: `ai_test_snapshot:v1` is already compact with changed-only
+  writes; `ai_model_candidates:v1` is a compact feed refreshed with a
+  meaningful publish timestamp; legacy AED shards compare and write only
+  changed shards (observed 75/26 KB shards exceed the observed 23,622 B max);
+  small settings writers already skip unchanged values and cannot explain 102
+  writes above 10 KB.
+- Supplied production logs lack `bot_settings.key`, so exact per-key
+  attribution is not verified. The ~233 KB stored interaction value also
+  cannot have produced the observed 23,622 B max if it was rewritten in the
+  sample; it may predate earlier compaction or have had no writes in that
+  sample.
 
 ## 3. Exact files changed
 
 | File | Change |
 |---|---|
-| `backend/ai/test_snapshot.py` | Added `COMPACT_STORAGE_FORMAT = "compact-v1"`, storage-only `_compact_document` / provider, model and result encoders, and `_decode_compact_document` reconstruction. `_fitted` now compacts before producing the bounded payload while leaving the input snapshot and live results untouched. `_validated` accepts both compact documents and legacy full documents; unknown storage formats are rejected as malformed. No schema, key, SQL, RPC or external contract changed. |
-| `tests/test_model_tester_snapshot.py` | Added focused regressions for exact compact save/load round trip, shorter persisted bytes, legacy full-snapshot compatibility, NOT_TESTED catalog metadata, historical cached rendering, fresh `last_completed_at` write and no-op repeat, no-op only on genuinely unchanged persisted content, unchanged live results, and write-count tracking in the in-memory store. |
-| `tests/test_outbound_write_minimization.py` | Added a measured snapshot compaction test asserting smaller document and wrapped request-body sizes, exact load round trip, one write for changed compact content and zero writes for an identical repeat. Existing repeated-snapshot test remains valid. |
-| `INVESTIGATION.md` | Replaced in full with the latest verified baseline, source trace, consumers, redundancy proof, offline fixture measurements, write counts, safety boundaries and production attribution limits. |
+| `backend/ai/chat_interaction.py` | Added helpers `_companion_body`, `_current_dashboard_font`, `_styled_with_font`, `_derive_generated_companion`, `_reconstruct_companion`. `_storage_record` omits `companion_text` only on exact generated-render match and stores small `companion_mode`/`companion_font` markers; `_sanitize_record` reconstructs it and missing `rendered_chunks` on read. Legacy explicit/custom companion text remains verbatim and readable. |
+| `backend/ai/model_maintenance.py` | Added storage-only `_compact_testing_policy_for_storage` called in `_document` on the deep-copied state; omits `expires_at` only when an `AVAILABLE` entry's value equals `last_tested_at + MODEL_SUCCESS_TTL_SECONDS`. `_normalize_testing_policy` preserves explicit legacy `expires_at` and reconstructs only the derived missing value. |
+| `tests/test_outbound_write_minimization.py` | Added focused regressions for generated companion compaction, exact restoration with a changed dashboard font, unchanged no-op write suppression, failed-write local-state safety, restart recovery, legacy explicit compatibility and byte-size reduction; and for maintenance derived-expiry compaction, exact restore, unchanged no-op, failed-write retry, restart and legacy explicit expiry compatibility. |
+| `INVESTIGATION.md` | Replaced in full with the current P0 baseline, source-level write-path trace, root causes, safety boundaries, fixture measurements and production gaps. |
 | `IMPLEMENTATION_REPORT.md` | Replaced in full with this actual implementation state. |
 
-No other production source file was changed. `ROADMAP.md` was not changed
-because this task did not request a roadmap update and no stage was skipped or
-renamed.
+No schema, SQL, migration, RPC, `DATABASE_ARCHITECTURE.md`, key format, new
+persistence layer, scheduler, executor or background loop was added or changed.
 
 ## 4. Optimization and why it is safe
 
-### 4.1 Storage-only compact encoding
+### 4.1 Interaction generated companion derivation
 
-The in-memory snapshot returned by `build_snapshot` keeps the exact existing
-shape. `save_snapshot` -> `_fitted` writes a compact JSON document with
-`storage_format: "compact-v1"`:
+Generated companion text is rendered from `_prompt_excerpt(prompt)`, a mode
+label and `apply_font` with the persisted dashboard font. The storage layer
+compares the in-memory companion against the exact deterministic render using
+the current font and known mode labels. Only on an exact match does it store
+`companion_mode` and `companion_font` instead of the full text; arbitrary
+custom text or text generated under a different font is stored verbatim.
+`rendered_chunks` is still dropped only when it exactly equals the original
+`[companion_text]`.
 
-- `providers` rows omit values equal to `normalize_providers` defaults.
-- `models` rows omit `name == id`, `context_length == 0` and `is_free == false`.
-- `results` / `historical` rows omit:
-  - `display_name` when it equals the provider's persisted `display_name`;
-  - `icon` when it equals the provider's persisted `icon`;
-  - every nullable field whose value is `None`;
-  - `is_free` when false;
-  - the redundant `historical` flag (the containing list implies it).
-- A non-default display-name/icon override is persisted verbatim, so rows that
-  genuinely differ from provider metadata are restored exactly.
+On load, the explicit field wins if present, so previously stored legacy
+documents are unchanged. If `companion_text` is absent and the font marker is
+present, the loader reconstructs the exact text with the stored font, then
+reconstructs `rendered_chunks` as before when that key is absent. Capabilities,
+response text, sources, prompts and all lifecycle state remain untouched. The
+in-memory shape returned by `get_request` is unchanged.
 
-On load, `_decode_compact_document` restores missing display-name/icon from the
-normalized provider list, then the existing `normalize_providers`,
-`normalize_models`, `normalize_results` and `_validated` checks produce exactly
-the same full normalized snapshot shape as before. The round-trip test asserts
-`loaded.snapshot == built` on a rich fixture with failures, overrides,
-NOT_TESTED catalog rows and historical rows.
+### 4.2 Maintenance derived expiry omission
 
-Legacy documents without `storage_format` continue through the original
-validation path unchanged; a legacy row missing `display_name`/`icon` still
-gets the previous provider-id/empty-icon defaults. Partial runs,
-cancellation, failed writes, `last_completed_at` freshness, the process-local
-no-op signature (ignoring only `created_at`), 512 KB bound, result truncation
-and redaction behavior are preserved.
+`_document` compacts only a deep copy of the state used for serialization,
+leaving live state and the semantic signature (which includes the full
+logical expiry) unchanged. An `AVAILABLE` entry's expiry is removed only when
+it equals `last_tested_at + MODEL_SUCCESS_TTL_SECONDS`; failed entries with
+`retry_at`/`failures` and any non-derived explicit expiry are stored as-is.
+The loader keeps explicit values and derives the standard 24 h expiry only
+when an `AVAILABLE` entry with `last_tested_at` has no stored expiry. No
+health entry, model result, cooldown, recovery deadline or catalog is lost.
 
-### 4.2 Preserved contracts
+### 4.3 Preserved persistence guarantees
 
-- `snapshot_to_payload` still exposes cached results, historical results,
-  providers, models, summary, counts and provenance.
-- Cached rendering, usable-model pagination, All Results diagnostics,
-  NOT_TESTED reconciliation and historical labels behave as before.
-- `proven_usable_candidates` still ignores cached results; live tester results
-  and candidate-feed behavior are untouched.
-- Provider secrets, environment variable names and provider endpoints remain
-  excluded; errors remain sanitized and bounded.
-- No second database client, scheduler, executor, Telegram client or update
-  loop was added. No `DATABASE_ARCHITECTURE.md`, Render setting, SQL,
-  migration or production data change was made.
+- One atomic `bot_settings` write per changed document, unchanged exact writes
+  still skipped.
+- `update_request`, maintenance runtime/catalog signatures and snapshot
+  signatures still perform semantic no-op suppression; failed writes still
+  return failure without advancing cached persisted-state assumptions.
+- Boundary/handoff/answering durability writes and their order are unchanged.
+- Existing readers load both legacy documents and new compact documents; no
+  user data is truncated, discarded or expired.
 
-## 5. Before/after bytes and write counts (offline fixtures)
+## 5. Before/after bytes and write counts (offline fixtures and estimates)
 
-Wrapped body bytes use the existing request-body shape
-`{"key":"ai_test_snapshot:v1","value":"<document>","value_type":"str"}` with
-compact JSON separators. These are synthetic fixture measurements, not live
-Render/Supabase captures.
+All byte figures are synthetic offline fixtures, not live production captures.
 
-| Fixture | Results | Legacy doc bytes | Compact doc bytes | Reduction | Legacy wrapped bytes | Compact wrapped bytes |
-|---|---:|---:|---:|---:|---:|---:|
-| 140-model outbound fixture (`tests/test_outbound_write_minimization.py::_snapshot_payload`) | 140 | 53,132 | 36,045 | 31.8% | 61,838 | 41,807 |
-| 65-result fixture (`tests/test_model_tester_results.py::_payload`) | 65 | 25,763 | 11,501 | 55.1% | 29,720 | 13,349 |
-| 40-model outbound fixture subset | 40 | 15,726 | 10,839 | 31.1% | 18,332 | 12,601 |
-| Production-like 40-model mixed-status fixture (2 providers, failures, free flags) | 41 | 17,589 | 11,942 | 32.1% | 20,264 | 13,693 |
+| Fixture | Before | After | Reduction |
+|---|---:|---:|---:|
+| Single interaction edit record, 8,000-char answer, 1,220-char prompt, default font: prior formatter vs current formatter | 11,154 B | 9,862 B | 1,292 B (11.6%) |
+| Interaction regression fixture with `serif_bold`: explicit legacy-shape document vs current stored document | 36,248 B | 9,892 B | 26,356 B (72.7%; includes earlier alias duplication and this change) |
+| Maintenance runtime fixture with 80 `AVAILABLE` health entries: expanded explicit expiry vs compact stored | 10,667 B | 7,387 B | 3,280 B (30.8%, 41 B/entry) |
 
-Observed/tested write counts per execution path:
+Observed/source-traced write counts:
 
-| Path | Snapshot reads | Snapshot writes |
-|---|---:|---:|
-| Panel streaming complete run, changed persisted content | 0 | 1 |
-| Panel streaming complete run, identical persisted content (only `created_at` differs) | 0 | 0 |
-| Maintenance `model_testing` complete run, changed persisted content | 0 | 1 |
-| Partial run | 0 | 0 (previous complete snapshot preserved) |
-| Cancellation | 0 | 0 (previous complete snapshot preserved) |
-| Failed durable write | 0 | 0 landed; previous snapshot preserved |
-| Cold Test Modules open | 1 | 0 |
-| Warm open, pagination, All Results details | 0 | 0 |
+| Operation | Writes / result |
+|---|---|
+| Interaction identical `update_request` | 0 (persisted document unchanged) |
+| Interaction failed write | returns `False`; local and persisted state unchanged; retry not suppressed |
+| Interaction restart/load then identical update | 0; companion/chunks/response/capabilities restored exactly |
+| Maintenance unchanged `_persist_locked` | 0 |
+| Maintenance failed write then retry | first returns `False`; retry lands once |
+| Maintenance restart/load then `_persist_locked` | 0; derived expiry restored |
 
-`last_completed_at` is retained in both the persisted document and the no-op
-signature. A new successful test with a new timestamp writes once and renders
-the fresh timestamp; an identical repeat writes zero times.
-
-The maintenance runtime document (`ai_model_maintenance:v1`) remains a
-separate key and can still receive its own single changed-state write. The
-supplied production logs do not expose keys, so the observed ~31.7 KB
-`POST /bot_settings` cannot be attributed to this snapshot or to maintenance
-without runtime key/payload evidence.
+Production estimates (not measured): a ~13 KB maintenance document with about
+100 `AVAILABLE` entries would be roughly 4 KB smaller per runtime write
+(~30% of its health portion). Each generated interaction edit record saves
+about 1.3 KB (default-font fixture; more with decorated fonts) on every
+subsequent write while retained. Total production savings depend on the
+unknown number of records/writes and are not claimed.
 
 ## 6. Checks run and results
 
-All commands were run offline with the repository's existing dependencies.
+All commands ran offline with existing dependencies.
 
-- Focused snapshot/Test Modules and outbound-write suites:
-  `python3 -m pytest tests/test_model_tester_snapshot.py tests/test_model_tester_results.py tests/test_outbound_write_minimization.py tests/test_test_modules_grid.py tests/test_test_modules_details_callback.py tests/test_editor_fallback_catalog_regressions.py -q -s`
-  → **108 passed**, including printed measured output:
-  `SNAPSHOT compact_doc_before=53132 after=36045 wrapped_before=61838 wrapped_after=41807 writes=1 repeat_writes=0`.
-- Full suite: `python3 -m pytest -q`
-  → **9,089 passed, 27 skipped, 5 warnings in 203.27 s** (exit 0).
+- Initial focused suites:
+  `python3 -m pytest -q tests/test_outbound_write_minimization.py tests/test_supabase_bandwidth_hotspots.py tests/test_chat_interaction_modes.py tests/test_model_maintenance.py`
+  → **167 passed**.
+- First full run after adding tests:
+  `python3 -m pytest -q` → **1 failed, 9,136 passed, 27 skipped** in 175.65 s.
+  The failure was an existing raw persisted-shape assertion in
+  `tests/test_auto_delete_mode_and_interactions.py::test_edit_followup_denied_for_unsupported_tool_capabilities`
+  that requires `capabilities.answer_is_wrong == False` to remain present in
+  stored JSON. The small capability-flag pruning was removed to preserve that
+  compatibility; only the larger companion-derivation change remained.
+- Post-fix targeted check:
+  `python3 -m pytest -q tests/test_auto_delete_mode_and_interactions.py::test_edit_followup_denied_for_unsupported_tool_capabilities tests/test_outbound_write_minimization.py::test_chat_interaction_generated_companion_compacted_font_restart_and_legacy -s`
+  → **2 passed**, including
+  `INTERACTION_COMPANION stored_bytes=9892 explicit_bytes=36248`.
+- Maintenance focused compaction test with `-s` printed:
+  `MAINTENANCE_EXPIRY compact_bytes=7387 expanded_bytes=10667 writes=2`
+  (**2 passed** for the two new focused tests with `-k` selection).
+- Final focused re-run after the compatibility fix and report edits:
+  `python3 -m pytest -q tests/test_outbound_write_minimization.py tests/test_supabase_bandwidth_hotspots.py tests/test_chat_interaction_modes.py tests/test_model_maintenance.py`
+  → **167 passed** in 4.76 s (exit 0).
+- Final full suite: `python3 -m pytest -q`
+  → **9,137 passed, 27 skipped, 5 warnings in 174.59 s** (exit 0).
 - `python3 -m compileall -q backend tests` → pass (exit 0).
 - `git diff --check` → pass (exit 0).
 
-Documentation-only report edits do not change runtime behavior. The preserved
-`AI_LATENCY_TRACE` documentation contract line below is kept unchanged so the
-existing latency-report test continues to verify it.
+The preserved `AI_LATENCY_TRACE` documentation contract line below is kept
+unchanged so the existing latency-report test continues to verify it.
 
 ## 7. Remaining production gaps
 
-1. The production logs did not include the `bot_settings.key`; the ~31.7 KB
-   `POST /bot_settings` after `MODEL_TEST_COMPLETE` is not proven to be
-   `ai_test_snapshot:v1` and may come from another setting/maintenance key.
-2. The ~15.2 KB live snapshot value is the supplied baseline, not a value read
-   by this environment. All before/after byte figures are synthetic fixture
-   measurements.
-3. Deployment and live Render/Supabase measurement are required to verify
-   actual production outbound-byte reduction. No production bandwidth decrease
-   is claimed.
+1. Production logs did not include `bot_settings.key`; no exact per-key
+   attribution of the 128 sampled writes (or the ~233 KB stored interaction
+   value's age) is verified.
+2. No live Render/Supabase read or write was performed here; stored-size and
+   request-body figures are supplied baselines or synthetic fixtures.
+3. Deployment plus comparable post-deployment measurement of request counts
+   and request-body bytes per key is required to verify actual production
+   bandwidth reduction. No production bandwidth decrease is claimed.
+4. Current readers load both legacy and compact forms; an older rolled-back
+   reader would treat a compact `AVAILABLE` entry without `expires_at` as due
+   for immediate retesting (freshness only, no data loss).
 
 ## Appendix — preserved latency trace example (unchanged)
 

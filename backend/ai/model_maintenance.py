@@ -532,6 +532,30 @@ def _normalize_job(raw: Any, job: str, tz_name: str) -> dict[str, Any]:
     return base
 
 
+def _compact_testing_policy_for_storage(policy: Any) -> None:
+    """Omit only derived AVAILABLE expiry timestamps from the stored copy."""
+    if not isinstance(policy, dict):
+        return
+    models = policy.get("models")
+    if not isinstance(models, dict):
+        return
+    for entries in models.values():
+        if not isinstance(entries, dict):
+            continue
+        for info in entries.values():
+            if not isinstance(info, dict):
+                continue
+            if str(info.get("status") or "").upper() != "AVAILABLE":
+                continue
+            tested = _parse_dt(info.get("last_tested_at"))
+            expires = _parse_dt(info.get("expires_at"))
+            if (
+                tested is not None
+                and expires == tested + timedelta(seconds=MODEL_SUCCESS_TTL_SECONDS)
+            ):
+                info.pop("expires_at", None)
+
+
 def _normalize_testing_policy(raw: Any) -> dict[str, Any]:
     policy = _default_testing_policy()
     if not isinstance(raw, dict):
@@ -581,6 +605,12 @@ def _normalize_testing_policy(raw: Any) -> dict[str, Any]:
                 expires = _parse_dt(info.get("expires_at"))
                 if expires:
                     entry["expires_at"] = _iso(expires)
+                elif entry["status"] == "AVAILABLE" and tested:
+                    # Compact storage omits the derived success expiry; legacy
+                    # documents with an explicit expires_at above stay exact.
+                    entry["expires_at"] = _iso(
+                        tested + timedelta(seconds=MODEL_SUCCESS_TTL_SECONDS)
+                    )
                 retry = _parse_dt(info.get("retry_at"))
                 if retry:
                     entry["retry_at"] = _iso(retry)
@@ -873,6 +903,7 @@ class ModelMaintenanceService:
         document = copy.deepcopy(self._state)
         document.pop("catalogs", None)
         document["schema_version"] = SCHEMA_VERSION
+        _compact_testing_policy_for_storage(document.get("testing_policy"))
         return json.dumps(document, separators=(",", ":"), sort_keys=True, default=str)
 
     def _catalog_document(self) -> str:

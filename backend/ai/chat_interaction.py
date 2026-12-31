@@ -463,10 +463,20 @@ def _sanitize_record(raw: Any) -> dict[str, Any] | None:
         if "display_prompt" in raw else prompt
     )
     companion = _bounded_text(raw.get("companion_text"), 4096)
+    derived_companion = (
+        "companion_text" not in raw
+        and isinstance(raw.get("companion_font"), str)
+    )
+    if derived_companion:
+        companion = _reconstruct_companion(
+            prompt, raw.get("companion_mode"), raw.get("companion_font")
+        )
     rendered_chunks: list[str] = []
     total = 0
     raw_chunks = raw.get("rendered_chunks")
-    if "rendered_chunks" not in raw and "companion_text" in raw:
+    if "rendered_chunks" not in raw and (
+        "companion_text" in raw or derived_companion
+    ):
         raw_chunks = [companion] if companion else []
     if isinstance(raw_chunks, list):
         for item in raw_chunks:
@@ -551,15 +561,17 @@ def _prune(requests: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
 
 
 def _storage_record(record: dict[str, Any]) -> dict[str, Any]:
-    """Drop only byte-identical duplicates from one persisted record.
+    """Drop only losslessly reconstructible copies from one persisted record.
 
     A request carries both the raw ``response_text`` and the rendered
     ``rendered_chunks`` / ``companion_text`` used by the Telegram surface, and
-    both ``prompt`` and ``display_prompt``. They are frequently identical. The
-    naive document reserialization turned those copies into tens of kilobytes
-    on every small lifecycle update, so the stored JSON keeps one copy and
-    ``_sanitize_record`` reconstructs the missing alias on read. Old documents
-    with both fields remain fully readable.
+    both ``prompt`` and ``display_prompt``. They are frequently identical. A
+    generated companion text is also a deterministic rendering of the stored
+    prompt, its mode label and the dashboard font active at generation time.
+    The stored JSON keeps one copy plus the small mode/font marker and
+    ``_sanitize_record`` reconstructs the missing fields on read. Old documents
+    with explicit fields remain fully readable, and arbitrary custom companion
+    text is still stored verbatim.
     """
     stored = dict(record)
     prompt = stored.get("prompt")
@@ -576,6 +588,12 @@ def _storage_record(record: dict[str, Any]) -> dict[str, Any]:
     ):
         stored.pop("response_text", None)
     companion = stored.get("companion_text")
+    generated = _derive_generated_companion(prompt, companion)
+    if generated is not None:
+        mode_text, font_key = generated
+        stored.pop("companion_text", None)
+        stored["companion_mode"] = mode_text
+        stored["companion_font"] = font_key
     if (
         isinstance(companion, str)
         and companion
@@ -1566,16 +1584,65 @@ def replace_panel_view(record: dict[str, Any]) -> tuple[str, list]:
     return placeholder_text(prompt, "Working..."), reply_answer_rows(record)
 
 
-def companion_text(prompt: str, mode_text: str = "") -> str:
+def _companion_body(prompt: str, mode_text: str = "") -> str:
     excerpt = _prompt_excerpt(prompt)
     mode_line = f"Mode · {mode_text}\n" if mode_text else ""
-    body = (
+    return (
         f"**AI · Response**\n\n"
         f"{mode_line}"
         f"**Request**\n{excerpt}\n\n"
         f"{sym.STATE_COMPLETED} Answer delivered above."
     )
-    return _styled_body(body)[0]
+
+
+def companion_text(prompt: str, mode_text: str = "") -> str:
+    return _styled_body(_companion_body(prompt, mode_text))[0]
+
+
+def _current_dashboard_font() -> str:
+    try:
+        from backend.services import settings_service
+        return str(settings_service.dashboard_font() or "default")
+    except Exception:
+        return "default"
+
+
+def _styled_with_font(body: str, font_key: str) -> str:
+    try:
+        from backend.helper.font_style import apply_font
+        return apply_font(body, font_key)
+    except Exception:
+        return body
+
+
+def _derive_generated_companion(
+    prompt: Any, companion: Any,
+) -> tuple[str, str] | None:
+    """Return ``(mode_text, font_key)`` when *companion* is a generated render."""
+    if not isinstance(prompt, str) or not isinstance(companion, str) or not companion:
+        return None
+    font_key = _current_dashboard_font()
+    seen: set[str] = set()
+    for mode in chat_modes.MODES:
+        mode_text = chat_modes.mode_label(mode)
+        if mode_text in seen:
+            continue
+        seen.add(mode_text)
+        body = _companion_body(prompt, mode_text)
+        if _styled_with_font(body, font_key) == companion:
+            return mode_text, font_key
+    return None
+
+
+def _reconstruct_companion(
+    prompt: str, mode_text: Any, font_key: Any,
+) -> str:
+    label = _bounded_text(mode_text, 64)
+    body = _companion_body(prompt, label)
+    return _bounded_text(
+        _styled_with_font(body, font_key if isinstance(font_key, str) else "default"),
+        4096,
+    )
 
 
 # ── Buttons / views (used by both delivery and callbacks) ───────────────────
