@@ -215,6 +215,12 @@ _LOCAL_RESOURCE_COOLDOWN_SECONDS = 5.0
 # before any reader can observe a stale empty answer.
 _EVENT_EMPTY_CACHE_TTL_SECONDS = 300.0
 _EVENT_EMPTY_CACHE_MAX_OWNERS = 32
+# Bounded owner-scoped next-run hint cache. The deadline is monotonic and the
+# per-owner generation token is allocated from a process-local sequence so an
+# unrelated owner's mutation can never invalidate another owner's hint or an
+# in-flight fill. Only successful, healthy durable reads are stored.
+_NEXT_RUN_HINT_CACHE_TTL_SECONDS = 300.0
+_NEXT_RUN_HINT_CACHE_MAX_OWNERS = 32
 
 
 class LocalResourceCooldown(RuntimeError):
@@ -1112,6 +1118,11 @@ class SupabaseTaskRepository(TaskRepository):
         # and a generation counter that cancels an in-flight empty fill.
         self._event_empty_until={}
         self._event_cache_generation=0
+        # Owner-scoped positive next-run hint cache: deadline + parsed hint per
+        # owner, with per-owner invalidation generations.
+        self._next_run_hint_cache={}
+        self._next_run_hint_generation={}
+        self._next_run_hint_generation_seq=0
     @property
     def fallback_active(self) -> bool:
         """True when the most recent Supabase operation degraded to memory.
@@ -1168,6 +1179,45 @@ class SupabaseTaskRepository(TaskRepository):
             while len(self._event_empty_until) >= _EVENT_EMPTY_CACHE_MAX_OWNERS:
                 self._event_empty_until.pop(next(iter(self._event_empty_until)), None)
         self._event_empty_until[int(owner_id)] = now + _EVENT_EMPTY_CACHE_TTL_SECONDS
+    def _next_run_hint_cached(self, owner_id: int):
+        """Return ``(hit, hint)`` for a healthy, unexpired owner entry."""
+        if self._fallback_active or self._in_local_resource_cooldown():
+            return False, None
+        owner_id = int(owner_id)
+        entry = self._next_run_hint_cache.get(owner_id)
+        if entry is None:
+            return False, None
+        deadline, hint = entry
+        if time.monotonic() >= deadline:
+            self._next_run_hint_cache.pop(owner_id, None)
+            return False, None
+        return True, hint
+    def _invalidate_next_run_hint(self, owner_id: int) -> None:
+        """Drop this owner's hint and disqualify its in-flight hint read."""
+        owner_id = int(owner_id)
+        self._next_run_hint_cache.pop(owner_id, None)
+        self._next_run_hint_generation.pop(owner_id, None)
+        self._next_run_hint_generation_seq += 1
+        self._next_run_hint_generation[owner_id] = self._next_run_hint_generation_seq
+        while len(self._next_run_hint_generation) > _NEXT_RUN_HINT_CACHE_MAX_OWNERS:
+            oldest = next(iter(self._next_run_hint_generation))
+            if oldest == owner_id:
+                break
+            self._next_run_hint_generation.pop(oldest, None)
+    def _remember_next_run_hint(self, owner_id: int, generation: int, hint) -> None:
+        """Store a successful durable hint only if no mutation intervened."""
+        owner_id = int(owner_id)
+        if generation != self._next_run_hint_generation.get(owner_id, 0):
+            return
+        if self._fallback_active or self._in_local_resource_cooldown():
+            return
+        now = time.monotonic()
+        if owner_id not in self._next_run_hint_cache and len(self._next_run_hint_cache) >= _NEXT_RUN_HINT_CACHE_MAX_OWNERS:
+            for key in [k for k, (deadline, _hint) in self._next_run_hint_cache.items() if deadline <= now]:
+                self._next_run_hint_cache.pop(key, None)
+            while len(self._next_run_hint_cache) >= _NEXT_RUN_HINT_CACHE_MAX_OWNERS:
+                self._next_run_hint_cache.pop(next(iter(self._next_run_hint_cache)), None)
+        self._next_run_hint_cache[owner_id] = (now + _NEXT_RUN_HINT_CACHE_TTL_SECONDS, hint)
     def _mark_fallback(self, exc=None) -> None:
         """Enter the degraded state with a TRUTHFUL reason.
 
@@ -1399,6 +1449,7 @@ class SupabaseTaskRepository(TaskRepository):
             record = _task_from_row(row[0] if isinstance(row,list) else row)
             self._observe_durable_task(record)
             self._invalidate_event_tasks(owner_id)
+            self._invalidate_next_run_hint(owner_id)
             logger.info("TASK_PERSIST_CREATE_SUCCESS repository=%s task_id=%s", type(self).__name__, record.id)
             return record
         except (ValueError,TypeError):raise
@@ -1428,6 +1479,7 @@ class SupabaseTaskRepository(TaskRepository):
             record.fallback_backend = type(self._fallback).__name__
             record.fallback_reason = self._fallback_reason
             self._invalidate_event_tasks(owner_id)
+            self._invalidate_next_run_hint(owner_id)
             return record
     async def get_task(self, owner_id, task_id):
         try:
@@ -1472,14 +1524,27 @@ class SupabaseTaskRepository(TaskRepository):
         An empty result is a REAL answer (no active scheduled task exists);
         a failed read is reported as unknown so the scheduler still runs the
         due-task query instead of hiding work behind a transient error.
+        Successful healthy durable answers are cached per owner for a bounded
+        window so consecutive scheduler wakes do not repeat the same read.
         """
+        owner_id=int(owner_id)
+        cached, hint = self._next_run_hint_cached(owner_id)
+        if cached:
+            return hint,True
+        generation=self._next_run_hint_generation.get(owner_id,0)
         try:
             result=await self._run(lambda:self._client.table("ai_tasks").select("next_run_at").eq("owner_id",owner_id).eq("status","active").order("next_run_at").limit(1).execute(),label="scheduler_wake")
         except asyncio.CancelledError:raise
         except Exception:return None,False
         rows=getattr(result,"data",None) or []
-        if not rows:return None,True
-        return _parse_dt(rows[0].get("next_run_at")),True
+        if not rows:
+            self._remember_next_run_hint(owner_id,generation,None)
+            return None,True
+        raw=rows[0].get("next_run_at")
+        hint=_parse_dt(raw)
+        if hint is not None or raw is None:
+            self._remember_next_run_hint(owner_id,generation,hint)
+        return hint,True
     async def next_run_hint(self, owner_id):
         """Earliest active boundary (advisory). Never degrades the store.
 
@@ -1526,7 +1591,9 @@ class SupabaseTaskRepository(TaskRepository):
         if updates.get("status") in _TERMINAL_TASK_STATUSES and current.terminal_at is None:outgoing["terminal_at"]=_now().isoformat()
         try:
             result=await self._run(lambda:self._client.table("ai_tasks").update(outgoing).eq("id",task_id).eq("owner_id",owner_id).eq("version",expected_version).execute());row=getattr(result,"data",None);self._mark_supabase_ok();updated=_task_from_row(row[0] if isinstance(row,list) else row) if row else None
-            if updated is not None:self._invalidate_event_tasks(owner_id)
+            if updated is not None:
+                self._invalidate_event_tasks(owner_id)
+                self._invalidate_next_run_hint(owner_id)
             return updated
         except (ValueError,TypeError):raise
         except Exception as exc:
@@ -1540,7 +1607,9 @@ class SupabaseTaskRepository(TaskRepository):
                 "update_task",
                 lambda: self._fallback.update_task(owner_id,task_id,expected_version,updates),
             )
-            if updated is not None:self._invalidate_event_tasks(owner_id)
+            if updated is not None:
+                self._invalidate_event_tasks(owner_id)
+                self._invalidate_next_run_hint(owner_id)
             return self._annotate_fallback(updated)
     async def advance_next_run(self, owner_id, task_id, expected_version, next_run_at):
         """Advance ONLY the boundary: ONE CAS write, no pre-read.
@@ -1559,7 +1628,9 @@ class SupabaseTaskRepository(TaskRepository):
             raise ValueError("next_run_at must be a datetime or None")
         outgoing={"next_run_at":_serialize(next_run_at),"version":expected_version+1}
         try:
-            result=await self._run(lambda:self._client.table("ai_tasks").update(outgoing).eq("id",task_id).eq("owner_id",owner_id).eq("version",expected_version).neq("schedule_type","todo").execute());row=getattr(result,"data",None);self._mark_supabase_ok();return _task_from_row(row[0] if isinstance(row,list) else row) if row else None
+            result=await self._run(lambda:self._client.table("ai_tasks").update(outgoing).eq("id",task_id).eq("owner_id",owner_id).eq("version",expected_version).neq("schedule_type","todo").execute());row=getattr(result,"data",None);self._mark_supabase_ok();updated=_task_from_row(row[0] if isinstance(row,list) else row) if row else None
+            if updated is not None:self._invalidate_next_run_hint(owner_id)
+            return updated
         except (ValueError,TypeError):raise
         except Exception as exc:
             self._degrade("Supabase task advance failed; using fallback: %s",exc)
@@ -1567,6 +1638,7 @@ class SupabaseTaskRepository(TaskRepository):
                 "advance_next_run",
                 lambda: self._fallback.advance_next_run(owner_id,task_id,expected_version,next_run_at),
             )
+            if updated is not None:self._invalidate_next_run_hint(owner_id)
             return self._annotate_fallback(updated)
     async def transition_task(self, owner_id, task_id, status, expected_version=None):
         current=await self.get_task(owner_id,task_id)
@@ -1590,7 +1662,9 @@ class SupabaseTaskRepository(TaskRepository):
         except Exception as exc:
             self._degrade("Supabase task delete read failed; using fallback: %s",exc,align_ids=True)
             result=await self._fallback.delete_task(owner_id,task_id,expected_version)
-            if result.deleted:self._invalidate_event_tasks(owner_id)
+            if result.deleted:
+                self._invalidate_event_tasks(owner_id)
+                self._invalidate_next_run_hint(owner_id)
             return self._annotate_deletion(result)
         if record is None:
             self._mark_supabase_ok()
@@ -1605,11 +1679,15 @@ class SupabaseTaskRepository(TaskRepository):
         except Exception as exc:
             self._degrade("Supabase task delete failed; using fallback: %s",exc,align_ids=True)
             result=await self._fallback.delete_task(owner_id,task_id,expected_version)
-            if result.deleted:self._invalidate_event_tasks(owner_id)
+            if result.deleted:
+                self._invalidate_event_tasks(owner_id)
+                self._invalidate_next_run_hint(owner_id)
             return self._annotate_deletion(result)
         rows=getattr(deleted,"data",None)
         self._mark_supabase_ok()
-        if rows:self._invalidate_event_tasks(owner_id)
+        if rows:
+            self._invalidate_event_tasks(owner_id)
+            self._invalidate_next_run_hint(owner_id)
         if not rows:
             # The row changed or disappeared between the CAS read and the
             # delete: no durable row removal can be claimed.

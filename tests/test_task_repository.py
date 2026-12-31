@@ -76,12 +76,14 @@ class _DuplicateKeyError(RuntimeError):
 
 
 class FakeQuery:
-    def __init__(self, client, table_name): self.client, self.table_name, self.filters, self.payload, self.single = client, table_name, [], {}, False
+    def __init__(self, client, table_name): self.client, self.table_name, self.filters, self.payload, self.single = client, table_name, [], {}, False; self.lte_filters, self.neq_filters = [], []
     def select(self, *_args, **_kwargs): self.operation = "select"; return self
     def insert(self, payload): self.payload = payload; self.operation = "insert"; return self
     def update(self, payload): self.payload = payload; self.operation = "update"; return self
     def delete(self): self.operation = "delete"; return self
     def eq(self, key, value): self.filters.append((key, value)); return self
+    def lte(self, key, value): self.lte_filters.append((key, value)); return self
+    def neq(self, key, value): self.neq_filters.append((key, value)); return self
     def in_(self, key, values): self.filters.append((key, set(values))); return self
     def order(self, *_args, **_kwargs): return self
     def limit(self, value): self.limit_value = value; return self
@@ -91,7 +93,7 @@ class FakeQuery:
         if self.client.error: raise self.client.error
         if self.client.insert_error and getattr(self, "operation", None) == "insert": raise self.client.insert_error
         rows = self.client.rows[self.table_name]
-        matches = [r for r in rows if all(r.get(k) in v if isinstance(v, set) else r.get(k) == v for k, v in self.filters)]
+        matches = [r for r in rows if all(r.get(k) in v if isinstance(v, set) else r.get(k) == v for k, v in self.filters) and all(r.get(k) is not None and r.get(k) <= v for k, v in self.lte_filters) and all(r.get(k) != v for k, v in self.neq_filters)]
         if getattr(self, "limit_value", None) is not None:
             matches = matches[:self.limit_value]
         if getattr(self, "operation", None) == "insert":
