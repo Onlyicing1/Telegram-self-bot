@@ -1758,7 +1758,11 @@ class ModelMaintenanceService:
     async def _do_provider_update(
         self, *, only_providers: set[str] | None = None, manual: bool = False
     ) -> tuple[dict[str, Any], list[Any]]:
-        from backend.ai.discovery import probe_provider, scan_provider_configs
+        from backend.ai.discovery import (
+            clear_probe_rate_limit,
+            probe_provider,
+            scan_provider_configs,
+        )
 
         now = _now()
         pm = _pm()
@@ -1806,6 +1810,7 @@ class ModelMaintenanceService:
                     waiting.append(skip)
                 entries.append(entry)
                 continue
+            clear_probe_rate_limit(p.name)
             probes.append((p, probe_provider(p.name)))
 
         semaphore = asyncio.Semaphore(_REFRESH_CONCURRENCY)
@@ -1954,7 +1959,7 @@ class ModelMaintenanceService:
         automatic: bool,
         pm: Any,
     ) -> tuple[dict[str, Any], Any | None, list[Any] | None]:
-        from backend.ai import model_discovery
+        from backend.ai import discovery, model_discovery
 
         name = status.name
         had_block_before = name in self._state["provider_blocks"]
@@ -2003,25 +2008,30 @@ class ModelMaintenanceService:
 
         models: list[Any] = []
         fetch_exc = False
-        try:
-            models = await model_discovery.fetch_models(
-                name, api_key, base_url, force_refresh=True
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 — isolate provider failure
-            fetch_exc = True
-            logger.warning(
-                "MODEL_MAINTENANCE refresh_failed provider=%s error=%s",
-                name, type(exc).__name__,
-            )
-        fetch_status = model_discovery.get_last_fetch_status(name)
-        err = model_discovery.get_last_fetch_error(name)
-        if not fetch_status and isinstance(models, list):
-            if fetch_exc:
-                fetch_status = "error"
-            else:
-                fetch_status = "ok" if models else "empty"
+        probe_limit = discovery.consume_probe_rate_limit(name)
+        if probe_limit is not None:
+            fetch_status = "error"
+            err = dict(probe_limit)
+        else:
+            try:
+                models = await model_discovery.fetch_models(
+                    name, api_key, base_url, force_refresh=True
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — isolate provider failure
+                fetch_exc = True
+                logger.warning(
+                    "MODEL_MAINTENANCE refresh_failed provider=%s error=%s",
+                    name, type(exc).__name__,
+                )
+            fetch_status = model_discovery.get_last_fetch_status(name)
+            err = model_discovery.get_last_fetch_error(name)
+            if not fetch_status and isinstance(models, list):
+                if fetch_exc:
+                    fetch_status = "error"
+                else:
+                    fetch_status = "ok" if models else "empty"
         if fetch_status not in ("ok", "empty"):
             http_status = err.get("http_status")
             retry_after = err.get("retry_after")

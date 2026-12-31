@@ -387,6 +387,24 @@ def _missing_model_routing_column(exc) -> bool:
     the value): a task that names a model must not be stored without it.
     """
     return (_missing_column(exc) or "").strip().lower() == "model_routing"
+
+
+def _is_duplicate_key_error(exc) -> bool:
+    """True only for PostgreSQL's unique-violation code ``23505``."""
+    seen: set[int] = set()
+    current = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        for attr in ("code", "pgcode"):
+            if str(getattr(current, attr, "") or "").strip() == "23505":
+                return True
+        if isinstance(current, dict) and str(current.get("code") or "").strip() == "23505":
+            return True
+        for arg in getattr(current, "args", ()) or ():
+            if isinstance(arg, dict) and str(arg.get("code") or "").strip() == "23505":
+                return True
+        current = current.__cause__ or current.__context__
+    return False
 def _copy(value): return copy.deepcopy(value)
 def _json_bytes(value): return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
 def is_todo_schedule_type(value) -> bool:
@@ -1608,13 +1626,6 @@ class SupabaseTaskRepository(TaskRepository):
             data={**data,"model_routing":dict(getattr(task,"model_routing",{}) or {})}
         payload=self._occurrence_payload(owner_id,data)
         try:
-            existing=await self.get_occurrence(owner_id,payload["task_id"],payload["occurrence_key"])
-            if existing:
-                occurrence_trace(
-                    "occurrence_persist_result", outcome="already_exists",
-                    status=existing.status, attempt=existing.attempt,
-                )
-                return existing
             logger.info("TASK_OCCURRENCE_PERSIST_CREATE_ATTEMPT repository=%s owner_id=%s task_id=%s", type(self).__name__, owner_id, payload["task_id"])
             result=await self._run(lambda:self._client.table("ai_task_occurrences").insert(payload).execute());row=getattr(result,"data",None)
             if not row:raise RuntimeError("Supabase occurrence insert returned no row")
@@ -1627,7 +1638,16 @@ class SupabaseTaskRepository(TaskRepository):
             logger.info("TASK_OCCURRENCE_PERSIST_CREATE_SUCCESS repository=%s occurrence_id=%s", type(self).__name__, record.id)
             return record
         except (ValueError,TypeError):raise
+        except asyncio.CancelledError:raise
         except Exception as exc:
+            if _is_duplicate_key_error(exc):
+                existing=await self.get_occurrence(owner_id,payload["task_id"],payload["occurrence_key"])
+                if existing is not None:
+                    occurrence_trace(
+                        "occurrence_persist_result", outcome="already_exists",
+                        status=existing.status, attempt=existing.attempt,
+                    )
+                    return existing
             self._degrade(
                 f"TASK_OCCURRENCE_PERSIST_FALLBACK repository={type(self).__name__} "
                 "operation=create_occurrence exception=%s",

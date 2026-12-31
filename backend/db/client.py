@@ -21,6 +21,7 @@ is pinned below the dispatch budget so a slow call can never pin a
 worker thread longer than the application is willing to wait.
 """
 import asyncio
+import copy
 import logging
 import os
 import random
@@ -29,6 +30,7 @@ import string
 import sys
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -1009,8 +1011,63 @@ async def count_saves(owner_id: int, save_type: str | None = None) -> int:
 
 
 # ── bio_state ──
+_BIO_STATE_CACHE_TTL_SECONDS = 300.0
+_BIO_STATE_CACHE_MAX_ENTRIES = 64
+_bio_state_cache: OrderedDict[int, tuple[float, object]] = OrderedDict()
+_bio_state_cache_generation: dict[int, int] = {}
+_bio_state_cache_lock = threading.Lock()
+
+
+def reset_bio_state_cache() -> None:
+    """Forget cached bio_state values and invalidation generations (tests / restart)."""
+    with _bio_state_cache_lock:
+        _bio_state_cache.clear()
+        _bio_state_cache_generation.clear()
+
+
+def _bio_state_cache_get(owner_id: int) -> tuple[bool, object]:
+    now = time.monotonic()
+    with _bio_state_cache_lock:
+        entry = _bio_state_cache.get(owner_id)
+        if entry is None:
+            return False, None
+        expires_at, value = entry
+        if expires_at <= now:
+            _bio_state_cache.pop(owner_id, None)
+            return False, None
+        _bio_state_cache.move_to_end(owner_id)
+        return True, copy.deepcopy(value)
+
+
+def _bio_state_cache_generation_for(owner_id: int) -> int:
+    with _bio_state_cache_lock:
+        return _bio_state_cache_generation.get(owner_id, 0)
+
+
+def _bio_state_cache_store(owner_id: int, value, *, generation: int | None = None) -> None:
+    expires_at = time.monotonic() + _BIO_STATE_CACHE_TTL_SECONDS
+    with _bio_state_cache_lock:
+        if generation is not None and _bio_state_cache_generation.get(owner_id, 0) != generation:
+            return
+        _bio_state_cache[owner_id] = (expires_at, copy.deepcopy(value))
+        _bio_state_cache.move_to_end(owner_id)
+        while len(_bio_state_cache) > _BIO_STATE_CACHE_MAX_ENTRIES:
+            _bio_state_cache.popitem(last=False)
+
+
+def _invalidate_bio_state_cache(owner_id: int) -> int:
+    with _bio_state_cache_lock:
+        _bio_state_cache.pop(owner_id, None)
+        generation = _bio_state_cache_generation.get(owner_id, 0) + 1
+        _bio_state_cache_generation[owner_id] = generation
+        return generation
+
 
 def _get_bio_state_sync(owner_id: int) -> dict | None:
+    cached_hit, cached = _bio_state_cache_get(owner_id)
+    if cached_hit:
+        return cached
+    generation = _bio_state_cache_generation_for(owner_id)
     db = get_db()
     if db:
         try:
@@ -1021,7 +1078,9 @@ def _get_bio_state_sync(owner_id: int) -> dict | None:
                 .maybe_single()
                 .execute()
             )
-            return result.data
+            value = result.data
+            _bio_state_cache_store(owner_id, value, generation=generation)
+            return copy.deepcopy(value)
         except Exception as exc:
             logger.error("[SAVE_DB] get_bio_state FAILED: %s", exc)
     return _fallback["bio_state"].get(owner_id)
@@ -1050,6 +1109,7 @@ def _get_or_create_bio_state_sync(owner_id: int) -> dict:
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
 
+    generation = _invalidate_bio_state_cache(owner_id)
     db = get_db()
     if db:
         try:
@@ -1062,10 +1122,12 @@ def _get_or_create_bio_state_sync(owner_id: int) -> dict:
                 .execute()
             )
             if result.data:
-                return result.data
+                _bio_state_cache_store(owner_id, result.data, generation=generation)
+                return copy.deepcopy(result.data)
         except Exception as exc:
             logger.error("[SAVE_DB] get_or_create_bio_state FAILED: %s", exc)
     _fallback["bio_state"][owner_id] = default
+    _invalidate_bio_state_cache(owner_id)
     return default
 
 
@@ -1074,6 +1136,7 @@ async def get_or_create_bio_state(owner_id: int) -> dict:
         return await _run_sync(_get_or_create_bio_state_sync, owner_id)
     except Exception as exc:
         logger.error("[SAVE_DB] get_or_create_bio_state FAILED: %s", exc)
+        _invalidate_bio_state_cache(owner_id)
         return _fallback["bio_state"].get(owner_id) or {
             "owner_id": owner_id,
             "template": sym.BIO_DEFAULT_TEMPLATE,
@@ -1090,12 +1153,14 @@ def _update_bio_state_sync(owner_id: int, updates: dict) -> None:
     if db:
         try:
             db.table("bio_state").update(updates).eq("owner_id", owner_id).execute()
+            _invalidate_bio_state_cache(owner_id)
             return
         except Exception as exc:
             logger.error("[SAVE_DB] update_bio_state FAILED: %s", exc)
     state = _fallback["bio_state"].get(owner_id, {})
     state.update(updates)
     _fallback["bio_state"][owner_id] = state
+    _invalidate_bio_state_cache(owner_id)
 
 
 async def update_bio_state(owner_id: int, updates: dict) -> None:
@@ -1103,6 +1168,7 @@ async def update_bio_state(owner_id: int, updates: dict) -> None:
         await _run_sync(_update_bio_state_sync, owner_id, updates)
     except Exception as exc:
         logger.error("[SAVE_DB] update_bio_state FAILED: %s", exc)
+        _invalidate_bio_state_cache(owner_id)
 
 
 # ── username_state ──

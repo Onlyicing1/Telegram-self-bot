@@ -2703,9 +2703,9 @@ async def test_combined_429_is_not_false_success_and_records_cooldown(env, monke
             request=request,
         )
 
-    service, pm, calls, _clock = await _ws2_service(env, monkeypatch, responder)
+    service, pm, calls, clock = await _ws2_service(env, monkeypatch, responder)
     result = await service.run_manual("combined")
-    assert calls == ["GET /models", "GET /models"]
+    assert calls == ["GET /models"], "a confirmed probe 429 must not trigger a second /models request"
     probe = result["steps"]["provider_update"]["providers"][0]
     assert probe["status"] == "available" and probe["validated"] is False
     refresh_provider = result["steps"]["model_refresh"]["providers"][0]
@@ -2713,8 +2713,55 @@ async def test_combined_429_is_not_false_success_and_records_cooldown(env, monke
     assert refresh_provider["error_class"] == "rate_limited"
     assert refresh_provider["reason"] == "rate_limited"
     assert refresh_provider["http_status"] == 429
-    assert service.snapshot()["provider_blocks"]["openrouter"]["kind"] == "rate_limited"
+    assert refresh_provider["retry_after"] == 120
+    block = service.snapshot()["provider_blocks"]["openrouter"]
+    assert block["kind"] == "rate_limited"
+    assert block["until"] == ISO(clock["now"] + timedelta(seconds=120))
     assert pm.provider_health_state("openrouter")["available"] is False
+
+
+@pytest.mark.asyncio
+async def test_probe_429_makes_no_second_models_request_and_preserves_lkg(env, monkeypatch):
+    state = {"rate_limited": False}
+
+    def responder(request):
+        if state["rate_limited"]:
+            return httpx.Response(
+                429,
+                headers={"retry-after": "120"},
+                json={"error": "rate limited"},
+                request=request,
+            )
+        return httpx.Response(
+            200,
+            json={"data": [{"id": "model-a", "context_length": 4096}]},
+            request=request,
+        )
+
+    service, pm, calls, clock = await _ws2_service(env, monkeypatch, responder)
+    first = await service.run_manual("combined")
+    assert calls == ["GET /models", "GET /models"]
+    assert service.snapshot()["catalogs"]["openrouter"]["models"] == ["model-a"]
+
+    state["rate_limited"] = True
+    second = await service.run_manual("combined")
+    assert calls == ["GET /models"] * 3, "only the probe ran; the refresh reused its 429"
+    probe = second["steps"]["provider_update"]["providers"][0]
+    assert probe["status"] == "available" and probe["validated"] is False
+    refresh_provider = second["steps"]["model_refresh"]["providers"][0]
+    assert refresh_provider["error_class"] == "rate_limited"
+    assert refresh_provider["http_status"] == 429
+    assert refresh_provider["retry_after"] == 120
+    assert refresh_provider["preserved_last_known_good"] is True
+    assert service.snapshot()["catalogs"]["openrouter"]["models"] == ["model-a"]
+    block = service.snapshot()["provider_blocks"]["openrouter"]
+    assert block["kind"] == "rate_limited"
+    assert block["until"] == ISO(clock["now"] + timedelta(seconds=120))
+    assert pm.provider_health_state("openrouter")["available"] is False
+
+    skipped = await service.run_manual("model_refresh")
+    assert skipped["providers"][0]["status"] == "skipped"
+    assert calls == ["GET /models"] * 3
 
 
 @pytest.mark.asyncio
@@ -2764,7 +2811,7 @@ async def test_quarantine_blocks_requests_then_recovery_resumes_after_600s(env, 
 
     def responder(request):
         attempts["count"] += 1
-        if attempts["count"] <= 10:
+        if attempts["count"] <= 5:
             return httpx.Response(429, json={"error": "rate limited"}, request=request)
         return httpx.Response(
             200,
@@ -2781,7 +2828,7 @@ async def test_quarantine_blocks_requests_then_recovery_resumes_after_600s(env, 
         provider = result["steps"]["model_refresh"]["providers"][0]
         assert provider["error_class"] == "rate_limited"
     failure_at = clock["now"]
-    assert calls == ["GET /models"] * 10
+    assert calls == ["GET /models"] * 5
     health = pm.provider_health_state("openrouter")
     assert health["state"] == "quarantined"
     assert health["quarantine_remaining_s"] == 600.0
@@ -2790,18 +2837,18 @@ async def test_quarantine_blocks_requests_then_recovery_resumes_after_600s(env, 
     # expiry still obeys the ProviderManager quarantine without any request.
     result = await service.run_manual("combined")
     assert result["steps"]["model_refresh"]["providers"][0]["skipped"] is True
-    assert calls == ["GET /models"] * 10
+    assert calls == ["GET /models"] * 5
     clock["now"] = failure_at + timedelta(seconds=599)
     result = await service.run_manual("combined")
     assert result["steps"]["model_refresh"]["providers"][0]["skipped"] is True
-    assert calls == ["GET /models"] * 10
+    assert calls == ["GET /models"] * 5
 
     clock["now"] = failure_at + timedelta(seconds=601)
     actions = await service.take_due(clock["now"])
     assert [action["kind"] for action in actions] == ["recovery"]
     assert actions[0]["providers"] == ["openrouter"]
     await service.execute_actions(actions)
-    assert calls == ["GET /models"] * 12
+    assert calls == ["GET /models"] * 7
     assert pm.provider_health_state("openrouter")["state"] == "healthy"
     after = service.snapshot()
     assert after["last_recovery"]["ok"] is True

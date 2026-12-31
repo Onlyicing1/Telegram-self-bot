@@ -71,6 +71,10 @@ async def test_bounded_json_and_malformed_payloads_are_rejected():
     with pytest.raises(ValueError): await repo.create_occurrence(10, occurrence_data(task.id, error_metadata=[]))
 
 
+class _DuplicateKeyError(RuntimeError):
+    code = "23505"
+
+
 class FakeQuery:
     def __init__(self, client, table_name): self.client, self.table_name, self.filters, self.payload, self.single = client, table_name, [], {}, False
     def select(self, *_args, **_kwargs): self.operation = "select"; return self
@@ -91,6 +95,10 @@ class FakeQuery:
         if getattr(self, "limit_value", None) is not None:
             matches = matches[:self.limit_value]
         if getattr(self, "operation", None) == "insert":
+            if self.table_name == "ai_task_occurrences":
+                key = (self.payload.get("task_id"), self.payload.get("occurrence_key"))
+                if any((r.get("task_id"), r.get("occurrence_key")) == key for r in rows):
+                    raise _DuplicateKeyError("duplicate key value violates unique constraint")
             row = dict(self.payload); row.setdefault("id", self.client.next_id[self.table_name]); self.client.next_id[self.table_name] += 1
             # Mirror the database defaults the app never sends explicitly.
             if self.table_name == "ai_tasks": row.setdefault("status", "active"); row.setdefault("version", 1)
