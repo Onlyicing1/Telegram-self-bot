@@ -1,199 +1,175 @@
-# Implementation report — P0 `bot_settings` write reduction (2026-12-31)
+# Implementation report — P0 Failed Occurrence Retry Query (2026-12-31)
 
 ## 1. Status, baseline and stage
 
-**Completed stage:** source-verified investigation and smallest safe persisted
-payload reductions for `ai_chat_interaction_requests:v1` and
-`ai_model_maintenance:v1` under the P0 task "Reduce Unnecessary and Oversized
-bot_settings Writes".
+**Completed stage:** source-verified investigation and focused regression tests
+for the P0 Failed Occurrence Retry Query task, requested on 2026-12-31.
 
-**Repository state at start:** `Onlyicing1/Telegram-self-bot`, branch `main`.
+**Repository state at start:** `Onlyicing1/Telegram-self-bot`, worktree branch
+`fix/conservative-model-testing` at
+`8fb6002ff0a3e134b983697db1eed92b7746773b`, clean working tree. `origin/main`
+was `275316c4be955311c25e931980fe7ed0308e4a16`
+(`perf: compact interaction companion and maintenance expiry storage`). The
+current branch was fast-forwarded to `275316c4` before editing; existing
+history and stash entries were preserved. Local `main` remains at
+`90065e05a0b46f45570b5d079d1ab9d7b17ee6f8` in another chat's prunable
+worktree and was not touched.
 
-- Local `main` and `origin/main` were aligned to
-  `dcf44a2e1435be9765d3cf32c977513ca7dd6f79`
-  (`perf: cache scheduler next-run hints with mutation invalidation`) with a
-  clean working tree.
-- Existing stash `stash@{0}` (pre-existing Appearance WIP) and all Git history
-  were preserved. Earlier `bot_settings` optimizations in commits `732a6a1`,
-  `90a0541`, `302532a`, `0037863`, `36e3114`, `95741ac` were not repeated or
-  undone.
+**Result:** no application-code change was needed. The optimization is
+exclusively a proposed database index, which remains unapplied pending
+explicit owner approval. No SQL was executed against Supabase and no migration
+was created or applied.
 
-**Next stage:** commit/push verification (completed at delivery, see final
-delivery report) and separately deployment plus live, key-attributed
-measurement of `POST /bot_settings` counts and request-body bytes. No
-deployment, production account access, production read/write or bandwidth
-claim is made here.
+**Next stage:** obtain explicit approval, apply the proposed index in Supabase,
+recheck the actual query plan with `EXPLAIN (ANALYZE, BUFFERS)`, update
+`DATABASE_ARCHITECTURE.md` and migration records for the approved database
+change, and measure production results. Commit/push verification is completed
+at delivery and recorded in the final delivery report.
 
-## 2. Verified write paths, keys and root causes
+## 2. Verified root cause, query and call site
 
-The full source trace is in `INVESTIGATION.md`. Summary:
+Full source trace is in `INVESTIGATION.md`. Summary:
 
-- `backend/db/client.py::_bot_settings_put_sync` is the single gate: exact
-  known values are skipped within the process (`_bot_settings_known`), writes
-  use atomic upsert when supported, and failed writes forget the known value
-  and return `False`.
-- `ai_chat_interaction_requests:v1` (`backend/ai/chat_interaction.py`): every
-  changed lifecycle update rewrites the entire bounded document
-  (`MAX_REQUESTS = 100`). A successful Default/Edit response writes twice
-  (register/`edit_ready`, completion); Replace writes five times (register,
-  `helper_sent`, `running`, `delivering`, final). `update_request` already
-  suppresses semantically identical updates (ignoring only `updated_at`).
-  **Verified root cause:** generated `companion_text` is a deterministic
-  render of the stored prompt, mode label and active dashboard font, but was
-  persisted verbatim beside the other answer fields and reserialized on every
-  update.
-- `ai_model_maintenance:v1` (`backend/ai/model_maintenance.py`):
-  `_persist_locked` already skips unchanged runtime state via
-  `_state_signature` (excluding catalogs and `updated_at`) and advances its
-  signature only after a successful write. Writes occur on schedule/toggle
-  changes, due-boundary advances before jobs, automatic testing gate, job
-  results, recovery and panel test payload recording. **Verified root cause:**
-  every `AVAILABLE` health entry stored both `last_tested_at` and the derived
-  `expires_at = last_tested_at + 24 h`; health entries dominate the ~13 KB
-  runtime document.
-- `ai_model_maintenance_catalogs:v1` is separate and written only on semantic
-  catalog changes (`_catalog_signature` strips timestamps). Observed stored
-  value ~22 KB.
-- Other keys: `ai_test_snapshot:v1` is already compact with changed-only
-  writes; `ai_model_candidates:v1` is a compact feed refreshed with a
-  meaningful publish timestamp; legacy AED shards compare and write only
-  changed shards (observed 75/26 KB shards exceed the observed 23,622 B max);
-  small settings writers already skip unchanged values and cannot explain 102
-  writes above 10 KB.
-- Supplied production logs lack `bot_settings.key`, so exact per-key
-  attribution is not verified. The ~233 KB stored interaction value also
-  cannot have produced the observed 23,622 B max if it was rewritten in the
-  sample; it may predate earlier compaction or have had no writes in that
-  sample.
+- The scheduler call site is `TaskScheduler.run_once` →
+  `_run_due_retries` → `SupabaseTaskRepository.list_due_retry_occurrences(
+  self.owner_id, reference, MAX_RETRIES_PER_WAKE)` with
+  `MAX_RETRIES_PER_WAKE = 10`.
+- The actual PostgREST query is:
+
+```python
+self._client.table("ai_task_occurrences") \
+    .select("*") \
+    .eq("owner_id", owner_id) \
+    .eq("status", "retry_pending") \
+    .lte("retry_at", _serialize(now)) \
+    .order("retry_at") \
+    .limit(limit) \
+    .execute()
+```
+
+- The equivalent SQL is:
+
+```sql
+SELECT *
+FROM public.ai_task_occurrences
+WHERE owner_id = <owner_id>
+  AND status = 'retry_pending'
+  AND retry_at <= <reference>
+ORDER BY retry_at
+LIMIT <limit>;
+```
+
+- The previously tested SQL used the same owner equality, `retry_at <=`
+  comparison, `ORDER BY retry_at`, `LIMIT 10`, and `SELECT *`, but filtered
+  `status = 'failed'`. The application never issues that failed-row retry
+  query: `failed` is terminal; retries use `retry_pending`, with the schema
+  CHECK requiring `retry_at IS NOT NULL`.
+- The verified reason for the tested Sequential Scan is the absence of any
+  index containing `status` and `retry_at` (or a matching partial predicate).
+  Existing indexes cannot provide the status equality plus `retry_at`
+  range/order access path. The tested plan does not by itself attribute all
+  observed GET/406/PATCH traffic.
 
 ## 3. Exact files changed
 
 | File | Change |
 |---|---|
-| `backend/ai/chat_interaction.py` | Added helpers `_companion_body`, `_current_dashboard_font`, `_styled_with_font`, `_derive_generated_companion`, `_reconstruct_companion`. `_storage_record` omits `companion_text` only on exact generated-render match and stores small `companion_mode`/`companion_font` markers; `_sanitize_record` reconstructs it and missing `rendered_chunks` on read. Legacy explicit/custom companion text remains verbatim and readable. |
-| `backend/ai/model_maintenance.py` | Added storage-only `_compact_testing_policy_for_storage` called in `_document` on the deep-copied state; omits `expires_at` only when an `AVAILABLE` entry's value equals `last_tested_at + MODEL_SUCCESS_TTL_SECONDS`. `_normalize_testing_policy` preserves explicit legacy `expires_at` and reconstructs only the derived missing value. |
-| `tests/test_outbound_write_minimization.py` | Added focused regressions for generated companion compaction, exact restoration with a changed dashboard font, unchanged no-op write suppression, failed-write local-state safety, restart recovery, legacy explicit compatibility and byte-size reduction; and for maintenance derived-expiry compaction, exact restore, unchanged no-op, failed-write retry, restart and legacy explicit expiry compatibility. |
-| `INVESTIGATION.md` | Replaced in full with the current P0 baseline, source-level write-path trace, root causes, safety boundaries, fixture measurements and production gaps. |
+| `tests/test_task_occurrence_retry_query.py` | New focused tests for the actual Supabase query shape, `retry_pending` versus terminal `failed` exclusion, owner/due/ASC order/LIMIT behavior, fallback semantics, read-only retry discovery plus claim CAS preservation, and scheduler call-site limit `MAX_RETRIES_PER_WAKE = 10`. |
+| `INVESTIGATION.md` | Replaced in full with the current P0 baseline, exact query/call-site trace, comparison to the supplied SQL, existing index/RLS findings, index evaluation, proposed SQL and remaining gaps. |
 | `IMPLEMENTATION_REPORT.md` | Replaced in full with this actual implementation state. |
 
-No schema, SQL, migration, RPC, `DATABASE_ARCHITECTURE.md`, key format, new
-persistence layer, scheduler, executor or background loop was added or changed.
+No production Python source file was changed. No SQL, migration, RLS policy,
+`DATABASE_ARCHITECTURE.md`, or occurrence state transition was changed. The
+unique duplicate-prevention index and all claim/transition/retry/recovery
+semantics remain untouched.
 
-## 4. Optimization and why it is safe
+## 4. Proposed database optimization and why it is safe
 
-### 4.1 Interaction generated companion derivation
+### 4.1 Exact proposed SQL — pending approval, not applied
 
-Generated companion text is rendered from `_prompt_excerpt(prompt)`, a mode
-label and `apply_font` with the persisted dashboard font. The storage layer
-compares the in-memory companion against the exact deterministic render using
-the current font and known mode labels. Only on an exact match does it store
-`companion_mode` and `companion_font` instead of the full text; arbitrary
-custom text or text generated under a different font is stored verbatim.
-`rendered_chunks` is still dropped only when it exactly equals the original
-`[companion_text]`.
+```sql
+CREATE INDEX IF NOT EXISTS idx_ai_task_occurrences_retry_due
+    ON public.ai_task_occurrences (owner_id, retry_at)
+    WHERE status = 'retry_pending';
+```
 
-On load, the explicit field wins if present, so previously stored legacy
-documents are unchanged. If `companion_text` is absent and the font marker is
-present, the loader reconstructs the exact text with the stored font, then
-reconstructs `rendered_chunks` as before when that key is absent. Capabilities,
-response text, sources, prompts and all lifecycle state remain untouched. The
-in-memory shape returned by `get_request` is unchanged.
+### 4.2 Why existing indexes are insufficient
 
-### 4.2 Maintenance derived expiry omission
+Existing indexes are the primary key `(id)`, unique
+`(task_id, occurrence_key)`, `(owner_id, scheduled_for DESC)`, and
+`(task_id, scheduled_for DESC)`. None contains `status` or `retry_at`.
+`owner_id` is a single-owner column and is not selective; the owner-scheduled
+index cannot provide the `status = 'retry_pending'` filter or ordered
+`retry_at <=` access.
 
-`_document` compacts only a deep copy of the state used for serialization,
-leaving live state and the semantic signature (which includes the full
-logical expiry) unchanged. An `AVAILABLE` entry's expiry is removed only when
-it equals `last_tested_at + MODEL_SUCCESS_TTL_SECONDS`; failed entries with
-`retry_at`/`failures` and any non-derived explicit expiry are stored as-is.
-The loader keeps explicit values and derives the standard 24 h expiry only
-when an `AVAILABLE` entry with `last_tested_at` has no stored expiry. No
-health entry, model result, cooldown, recovery deadline or catalog is lost.
+### 4.3 Why the partial index is the smallest safe choice
 
-### 4.3 Preserved persistence guarantees
+- `owner_id` equality is the leading key.
+- `retry_at` is the range and ascending-order key, allowing the query to stop
+  after the `LIMIT 10` rows.
+- `status = 'retry_pending'` is a fixed query constant and matches the partial
+  predicate; the existing `ai_task_occurrences_retry_state` CHECK guarantees
+  those rows have non-null `retry_at`.
+- Terminal `failed`/`succeeded`/`cancelled`/`expired` rows are excluded from
+  index storage. Storage and write overhead apply only to retry-pending rows
+  entering/leaving the partial index or changing `retry_at`; terminal history
+  adds no entries.
+- RLS and ownership behavior are unchanged: the index does not bypass RLS,
+  does not change the explicit `owner_id` filter, and does not replace the
+  unique duplicate-prevention index.
+- A larger full composite `(owner_id, status, retry_at)` index is an
+  alternative if parameterized plan-cache matching ever prevents partial-index
+  use, but it indexes all ~16k rows and has higher storage/write cost.
+- Indexing the tested terminal `status = 'failed'` query is not recommended:
+  the application does not issue it as a retry path.
 
-- One atomic `bot_settings` write per changed document, unchanged exact writes
-  still skipped.
-- `update_request`, maintenance runtime/catalog signatures and snapshot
-  signatures still perform semantic no-op suppression; failed writes still
-  return failure without advancing cached persisted-state assumptions.
-- Boundary/handoff/answering durability writes and their order are unchanged.
-- Existing readers load both legacy documents and new compact documents; no
-  user data is truncated, discarded or expired.
+No application-code change was made because the query already expresses the
+required filter/order/limit and all selected columns are consumed by the
+existing occurrence mapping and execution contract.
 
-## 5. Before/after bytes and write counts (offline fixtures and estimates)
+## 5. Actual implementation results and unverified items
 
-All byte figures are synthetic offline fixtures, not live production captures.
-
-| Fixture | Before | After | Reduction |
-|---|---:|---:|---:|
-| Single interaction edit record, 8,000-char answer, 1,220-char prompt, default font: prior formatter vs current formatter | 11,154 B | 9,862 B | 1,292 B (11.6%) |
-| Interaction regression fixture with `serif_bold`: explicit legacy-shape document vs current stored document | 36,248 B | 9,892 B | 26,356 B (72.7%; includes earlier alias duplication and this change) |
-| Maintenance runtime fixture with 80 `AVAILABLE` health entries: expanded explicit expiry vs compact stored | 10,667 B | 7,387 B | 3,280 B (30.8%, 41 B/entry) |
-
-Observed/source-traced write counts:
-
-| Operation | Writes / result |
-|---|---|
-| Interaction identical `update_request` | 0 (persisted document unchanged) |
-| Interaction failed write | returns `False`; local and persisted state unchanged; retry not suppressed |
-| Interaction restart/load then identical update | 0; companion/chunks/response/capabilities restored exactly |
-| Maintenance unchanged `_persist_locked` | 0 |
-| Maintenance failed write then retry | first returns `False`; retry lands once |
-| Maintenance restart/load then `_persist_locked` | 0; derived expiry restored |
-
-Production estimates (not measured): a ~13 KB maintenance document with about
-100 `AVAILABLE` entries would be roughly 4 KB smaller per runtime write
-(~30% of its health portion). Each generated interaction edit record saves
-about 1.3 KB (default-font fixture; more with decorated fonts) on every
-subsequent write while retained. Total production savings depend on the
-unknown number of records/writes and are not claimed.
+- Application query verified: `status = 'retry_pending'`, owner scoped,
+  `retry_at <= reference`, ordered by `retry_at`, `LIMIT 10` at the scheduler
+  call site, `SELECT *`.
+- Database index proposal: pending explicit approval; **not applied**.
+- Production plan after index: **not checked**; no claim that the query is
+  optimized in production.
+- Tests added: 4 focused tests covering the actual query builder shape and
+  relevant repository semantics.
+- No measured production request or byte reduction is claimed.
 
 ## 6. Checks run and results
 
-All commands ran offline with existing dependencies.
+All commands ran offline with the repository's existing dependencies.
 
-- Initial focused suites:
-  `python3 -m pytest -q tests/test_outbound_write_minimization.py tests/test_supabase_bandwidth_hotspots.py tests/test_chat_interaction_modes.py tests/test_model_maintenance.py`
-  → **167 passed**.
-- First full run after adding tests:
-  `python3 -m pytest -q` → **1 failed, 9,136 passed, 27 skipped** in 175.65 s.
-  The failure was an existing raw persisted-shape assertion in
-  `tests/test_auto_delete_mode_and_interactions.py::test_edit_followup_denied_for_unsupported_tool_capabilities`
-  that requires `capabilities.answer_is_wrong == False` to remain present in
-  stored JSON. The small capability-flag pruning was removed to preserve that
-  compatibility; only the larger companion-derivation change remained.
-- Post-fix targeted check:
-  `python3 -m pytest -q tests/test_auto_delete_mode_and_interactions.py::test_edit_followup_denied_for_unsupported_tool_capabilities tests/test_outbound_write_minimization.py::test_chat_interaction_generated_companion_compacted_font_restart_and_legacy -s`
-  → **2 passed**, including
-  `INTERACTION_COMPANION stored_bytes=9892 explicit_bytes=36248`.
-- Maintenance focused compaction test with `-s` printed:
-  `MAINTENANCE_EXPIRY compact_bytes=7387 expanded_bytes=10667 writes=2`
-  (**2 passed** for the two new focused tests with `-k` selection).
-- Final focused re-run after the compatibility fix and report edits:
-  `python3 -m pytest -q tests/test_outbound_write_minimization.py tests/test_supabase_bandwidth_hotspots.py tests/test_chat_interaction_modes.py tests/test_model_maintenance.py`
-  → **167 passed** in 4.76 s (exit 0).
-- Final full suite: `python3 -m pytest -q`
-  → **9,137 passed, 27 skipped, 5 warnings in 174.59 s** (exit 0).
-- `python3 -m compileall -q backend tests` → pass (exit 0).
+- Focused task repository/scheduler/retry suites:
+  `.venv/bin/python -m pytest -q tests/test_task_occurrence_retry_query.py tests/test_task_repository.py tests/test_task_scheduler.py tests/test_task_reliability_repair.py tests/test_task_durable_wait.py tests/test_task_durable_answer.py tests/test_task_scheduler_next_hint.py`
+  → **161 passed, 1 warning in 3.94 s** (exit 0).
+- Full suite: `.venv/bin/python -m pytest -q`
+  → **9,141 passed, 27 skipped, 5 warnings in 196.43 s** (exit 0).
+- `.venv/bin/python -m compileall -q backend tests` → pass (exit 0).
 - `git diff --check` → pass (exit 0).
 
 The preserved `AI_LATENCY_TRACE` documentation contract line below is kept
 unchanged so the existing latency-report test continues to verify it.
 
-## 7. Remaining production gaps
+## 7. Remaining actions and gaps
 
-1. Production logs did not include `bot_settings.key`; no exact per-key
-   attribution of the 128 sampled writes (or the ~233 KB stored interaction
-   value's age) is verified.
-2. No live Render/Supabase read or write was performed here; stored-size and
-   request-body figures are supplied baselines or synthetic fixtures.
-3. Deployment plus comparable post-deployment measurement of request counts
-   and request-body bytes per key is required to verify actual production
-   bandwidth reduction. No production bandwidth decrease is claimed.
-4. Current readers load both legacy and compact forms; an older rolled-back
-   reader would treat a compact `AVAILABLE` entry without `expires_at` as due
-   for immediate retesting (freshness only, no data loss).
+1. Owner must approve the exact `CREATE INDEX` SQL above.
+2. After approval, apply it in Supabase (no deployment or migration was
+   applied here) and recheck the actual `retry_pending` query plan with
+   `EXPLAIN (ANALYZE, BUFFERS)`.
+3. Update `DATABASE_ARCHITECTURE.md` and migration records only as part of
+   the approved database change; the current §16 statement that no
+   `(status, retry_at)` index exists because the repository does not issue
+   that query is stale and was intentionally left unchanged here.
+4. Production attribution of the 2,335 GET / 386 HTTP 406 / 3,507 PATCH
+   sample remains unproven, and the production `retry_pending` row count and
+   post-index plan are unknown until verified.
+5. Local `main` parity is constrained by the existing prunable worktree in
+   another chat; remote `main` and current worktree HEAD are verified at
+   delivery.
 
 ## Appendix — preserved latency trace example (unchanged)
 
