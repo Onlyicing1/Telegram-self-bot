@@ -38,9 +38,11 @@ class _Client:
     chunks: list[bytes] = [b"{}"]
     calls: list[tuple] = []
     error: Exception | None = None
+    last_kwargs: dict = {}
 
-    def __init__(self, *, timeout):
+    def __init__(self, *, timeout, **kwargs):
         self.timeout = timeout
+        type(self).last_kwargs = dict(kwargs)
 
     async def __aenter__(self):
         return self
@@ -61,6 +63,7 @@ def _reset_client():
     _Client.chunks = [b"{}"]
     _Client.calls = []
     _Client.error = None
+    _Client.last_kwargs = {}
     yield
     _Client.error = None
 
@@ -158,6 +161,32 @@ async def test_only_the_exact_value_one_enables_the_run(monkeypatch, value):
     assert result["ran"] is False
     assert result["reason"] == "disabled"
     assert _Client.calls == []
+
+
+@pytest.mark.asyncio
+async def test_render_api_client_opts_into_egress_attribution_when_enabled(monkeypatch):
+    from backend.observability import egress_attribution as egress
+
+    _install(monkeypatch, _payload(SPLIT))
+    monkeypatch.setenv(egress.ENV_FLAG, "1")
+
+    result = await diag.run_if_enabled()
+
+    assert result["ok"] is True
+    hooks = _Client.last_kwargs.get("event_hooks")
+    assert isinstance(hooks, dict)
+    assert hooks.get("request") and hooks.get("response")
+
+
+@pytest.mark.asyncio
+async def test_disabled_egress_adds_no_client_hooks(monkeypatch):
+    _install(monkeypatch, _payload(SPLIT))
+    monkeypatch.delenv("RENDER_EGRESS_ATTRIBUTION", raising=False)
+
+    result = await diag.run_if_enabled()
+
+    assert result["ok"] is True
+    assert _Client.last_kwargs == {}
 
 
 @pytest.mark.asyncio

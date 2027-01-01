@@ -453,13 +453,25 @@ class RuntimeSupervisor:
                 "Media engines provisioned (configured=%s, model=%s)",
                 status.get("configured"), status.get("model") or "-",
             )
-            await self._apply_persisted_stt_settings()
-            await self._apply_persisted_tts_settings()
+            # One config snapshot for both startup applies: STT and TTS read
+            # the SAME ai_config row, so the second read added no authority
+            # and only repeated the same request. A failed read stays None so
+            # each helper keeps its existing read/degradation path.
+            config = None
+            if self.owner_id:
+                try:
+                    from backend.ai import config_store
+
+                    config = await config_store.get_config(self.owner_id)
+                except Exception:  # noqa: BLE001 — helpers keep their own path
+                    config = None
+            await self._apply_persisted_stt_settings(config=config)
+            await self._apply_persisted_tts_settings(config=config)
         except Exception as exc:  # noqa: BLE001 — engine wiring is never fatal
             trace_exception("MEDIA_ENGINES_PROVISION_FAILED", exc)
             logger.warning("Media engine provisioning failed: %s", exc)
 
-    async def _apply_persisted_stt_settings(self) -> None:
+    async def _apply_persisted_stt_settings(self, config: dict | None = None) -> None:
         """Install the owner's persisted STT settings onto the live STT engine.
 
         The owner's stored selection is resolved by the STT CONTROL PLANE
@@ -479,7 +491,8 @@ class RuntimeSupervisor:
                 return
             from backend.ai import config_store
             from backend.services.stt_engine_factory import apply_stt_config_async
-            config = await config_store.get_config(self.owner_id)
+            if config is None:
+                config = await config_store.get_config(self.owner_id)
             if config.get(config_store.DEGRADED_READ_KEY):
                 logger.warning(
                     "STT settings: durable AI config unreadable — keeping the "
@@ -499,7 +512,7 @@ class RuntimeSupervisor:
             trace_exception("STT_SETTINGS_APPLY_FAILED", exc)
             logger.warning("STT settings apply failed: %s", exc)
 
-    async def _apply_persisted_tts_settings(self) -> None:
+    async def _apply_persisted_tts_settings(self, config: dict | None = None) -> None:
         """Install the owner's persisted Text-to-Speech selection at startup.
 
         The owner's stored provider/model/voice triple is resolved by the TTS
@@ -517,7 +530,8 @@ class RuntimeSupervisor:
                 return
             from backend.ai import config_store
             from backend.services.tts_service import apply_tts_settings_async
-            config = await config_store.get_config(self.owner_id)
+            if config is None:
+                config = await config_store.get_config(self.owner_id)
             if config.get(config_store.DEGRADED_READ_KEY):
                 logger.warning(
                     "TTS settings: durable AI config unreadable — keeping the "

@@ -128,7 +128,8 @@ class TaskEventDispatcher:
     async def _execute_one(self, task: Any, occurrence: Any) -> None:
         coordinator = self.execution_coordinator
         claimed = await self.repository.claim_occurrence(
-            self.owner_id, occurrence.task_id, occurrence.occurrence_key
+            self.owner_id, occurrence.task_id, occurrence.occurrence_key,
+            occurrence=occurrence,
         )
         if claimed is None or claimed.status != "running":
             return
@@ -218,7 +219,7 @@ class TaskEventDispatcher:
                 "definition_version": task.version,
                 "action_snapshot": task.actions,
                 "scheduled_for": date,
-            })
+            }, task=task)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

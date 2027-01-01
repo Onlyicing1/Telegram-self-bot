@@ -9,6 +9,7 @@ REAL streaming tester wiring are exercised.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -32,6 +33,8 @@ class _MemoryStore:
         self.docs: dict[str, str] = {}
         self.readable = True
         self.writable = True
+        self.writes: list[tuple[str, str]] = []
+        self.attempts = 0
 
 
 @pytest.fixture
@@ -44,9 +47,11 @@ def store(monkeypatch):
         return mem.docs.get(key), True
 
     async def _write(key, value):
+        mem.attempts += 1
         if not mem.writable:
             return False
         mem.docs[key] = value
+        mem.writes.append((key, value))
         return True
 
     monkeypatch.setattr(db_client, "settings_document_state", _read)
@@ -143,6 +148,184 @@ async def test_save_and_load_round_trip(store):
     assert [r["model"] for r in loaded.snapshot["results"]] == ["m1", "m2", "m3"]
     assert loaded.snapshot["last_completed_at"] == "2026-11-05T10:00:00+00:00"
     assert loaded.snapshot["complete"] is True
+
+
+@pytest.mark.asyncio
+async def test_compact_storage_round_trip_is_exact_and_shorter(store):
+    payload = _payload(
+        models=("m1", "m2"),
+        statuses={"m2": "RATE_LIMITED"},
+        catalog=("m1", "m2", "m3"),
+    )
+    payload["models"][2].update({
+        "name": "Pretty Model",
+        "is_free": True,
+        "context_length": 8192,
+    })
+    payload["results"][0]["tested_at"] = "2026-11-05T10:00:01+00:00"
+    payload["results"][1]["error"] = "rate limited by provider"
+    payload["results"].append({
+        "provider": "groq",
+        "display_name": "Groq",
+        "icon": "◇",
+        "model": "gone-model",
+        "status": "INVALID_MODEL",
+        "error": "model not found",
+        "latency_s": 1.2,
+        "http_status": 404,
+        "retry_after": None,
+        "error_type": "invalid_request_error",
+        "provider_code": "model_not_found",
+        "finish_reason": None,
+        "is_free": False,
+    })
+    built = ts.build_snapshot(payload)
+    legacy_document = ts._dump(built)
+
+    assert await ts.save_snapshot(built) is True
+    raw = store.docs[ts.SNAPSHOT_KEY]
+    stored = json.loads(raw)
+
+    assert stored["storage_format"] == ts.COMPACT_STORAGE_FORMAT
+    assert len(raw.encode("utf-8")) < len(legacy_document.encode("utf-8"))
+    # Defaults, provider duplicates and historical flags are not persisted.
+    assert "display_name" not in stored["results"][0]
+    assert "icon" not in stored["results"][0]
+    assert "error" not in stored["results"][0]
+    assert "retry_after" not in stored["results"][0]
+    assert "is_free" not in stored["results"][0]
+    assert all("historical" not in row for row in stored["historical"])
+    # Distinct metadata overrides and NOT_TESTED catalog labels are kept.
+    not_tested = next(row for row in stored["results"] if row["model"] == "m3")
+    assert not_tested["display_name"] == "Pretty Model"
+    assert not_tested.get("is_free") is True
+
+    loaded = await ts.load_snapshot()
+    assert loaded.ok is True
+    assert loaded.snapshot == built
+
+
+@pytest.mark.asyncio
+async def test_legacy_full_snapshot_document_still_loads(store):
+    payload = _payload(models=("m1", "m2"), statuses={"m2": "RATE_LIMITED"})
+    built = ts.build_snapshot(payload)
+    legacy = ts._dump(built)
+    assert "storage_format" not in json.loads(legacy)
+
+    store.docs[ts.SNAPSHOT_KEY] = legacy
+    loaded = await ts.load_snapshot()
+    assert loaded.ok is True
+    assert loaded.snapshot == built
+
+    # A legacy row without display_name/icon keeps the old provider-id default.
+    legacy_doc = json.loads(legacy)
+    for row in legacy_doc["results"]:
+        row.pop("display_name", None)
+        row.pop("icon", None)
+    store.docs[ts.SNAPSHOT_KEY] = json.dumps(legacy_doc, separators=(",", ":"))
+    old_default = await ts.load_snapshot()
+    assert old_default.ok is True
+    assert old_default.snapshot["results"][0]["display_name"] == "groq"
+    assert old_default.snapshot["results"][0]["icon"] == ""
+
+
+@pytest.mark.asyncio
+async def test_historical_result_round_trip_is_rendered_from_cache(store):
+    built = ts.build_snapshot(_payload(models=("m1",)))
+    historical_row = ts.normalize_result({
+        "provider": "groq",
+        "display_name": "Groq",
+        "icon": "◇",
+        "model": "removed-model",
+        "status": "INVALID_MODEL",
+        "error": "model not found",
+        "latency_s": 1.1,
+        "http_status": 404,
+        "retry_after": None,
+        "error_type": "invalid_request_error",
+        "provider_code": "model_not_found",
+        "finish_reason": None,
+        "is_free": False,
+    })
+    assert historical_row is not None
+    built["historical"] = [{**historical_row, "historical": True}]
+    built["counts"]["historical"] = 1
+    assert await ts.save_snapshot(built) is True
+    loaded = await ts.load_snapshot()
+    assert loaded.ok is True
+    assert loaded.snapshot == built
+    assert [r["model"] for r in loaded.snapshot["historical"]] == ["removed-model"]
+    assert loaded.snapshot["historical"][0]["historical"] is True
+
+    ai_module._last_test_payload = ts.snapshot_to_payload(loaded.snapshot)
+    _title, body, _buttons = await ai_module._ai_test_details_action(None, "", 0)
+    assert "Historical (not in the latest catalog): 1" in body
+    assert "`removed-model`" in body
+    assert "INVALID_MODEL (CACHED)" in body
+
+
+@pytest.mark.asyncio
+async def test_fresh_completion_time_is_persisted_rendered_and_noop_repeat(store):
+    first = await ai_test_progress._persist_test_snapshot(
+        _payload(tested_at="2026-11-05T10:00:00+00:00")
+    )
+    assert first["snapshot_last_completed_at"] == "2026-11-05T10:00:00+00:00"
+    assert len(store.writes) == 1
+
+    fresh = await ai_test_progress._persist_test_snapshot(
+        _payload(tested_at="2026-11-06T12:30:00+00:00")
+    )
+    assert len(store.writes) == 2
+    assert fresh["snapshot_last_completed_at"] == "2026-11-06T12:30:00+00:00"
+    body, _buttons = ai_module._render_test_results(fresh)
+    assert "2026-11-06 12:30 UTC" in body
+
+    repeated = await ai_test_progress._persist_test_snapshot(
+        _payload(tested_at="2026-11-06T12:30:00+00:00")
+    )
+    assert repeated["snapshot_last_completed_at"] == "2026-11-06T12:30:00+00:00"
+    assert len(store.writes) == 2
+
+
+@pytest.mark.asyncio
+async def test_noop_only_when_persisted_content_is_unchanged(store):
+    first = ts.build_snapshot(_payload())
+    assert await ts.save_snapshot(first) is True
+    assert len(store.writes) == 1
+
+    same_content_new_created_at = copy.deepcopy(first)
+    same_content_new_created_at["created_at"] = "2030-01-01T00:00:00+00:00"
+    assert await ts.save_snapshot(same_content_new_created_at) is True
+    assert len(store.writes) == 1
+
+    changed_provider = copy.deepcopy(first)
+    changed_provider["providers"][0]["display_name"] = "Groq Prime"
+    assert await ts.save_snapshot(changed_provider) is True
+    assert len(store.writes) == 2
+
+    changed_result = copy.deepcopy(changed_provider)
+    changed_result["results"][1]["error"] = "different error"
+    assert await ts.save_snapshot(changed_result) is True
+    assert len(store.writes) == 3
+
+
+@pytest.mark.asyncio
+async def test_live_results_are_unchanged_by_storage_compaction(store):
+    payload = _payload(statuses={"m2": "RATE_LIMITED"})
+    payload["results"][0]["capabilities"] = ["tools"]
+    payload["results"][0]["requested_model"] = "m1"
+    before = copy.deepcopy(payload)
+
+    built = ts.build_snapshot(payload)
+    assert payload == before
+    assert await ts.save_snapshot(built) is True
+    assert payload == before
+
+    returned = await ai_test_progress._persist_test_snapshot(payload)
+    assert payload == before
+    assert returned["results"] == before["results"]
+    assert returned["results"][0]["capabilities"] == ["tools"]
+    assert returned["results"][0]["requested_model"] == "m1"
 
 
 @pytest.mark.asyncio

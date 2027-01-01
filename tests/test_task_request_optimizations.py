@@ -286,12 +286,12 @@ async def test_an_unconfirmed_outcome_is_still_not_notified():
     assert service.sent == []
 
 
-async def test_a_caller_without_a_row_keeps_the_existing_reads():
+async def test_a_caller_without_a_row_proves_opt_out_before_reading_the_occurrence():
     repo = _NotificationRepo(occurrence=_occurrence(), task=_task())
     notifier = TaskOutcomeNotifier(repo, _Service(), OWNER)
 
     assert await notifier.notify_persisted(5, "k", "succeeded") is False
-    assert repo.calls == ["get_occurrence", "get_task"]
+    assert repo.calls == ["get_task"], "opt-out needs the task read only, never the occurrence read"
 
 
 async def test_a_foreign_row_is_never_trusted():
@@ -304,8 +304,9 @@ async def test_a_foreign_row_is_never_trusted():
     foreign = _task(owner_id=OWNER + 1)
 
     assert await notifier.notify_persisted(5, "k", "succeeded", task=foreign) is True
-    # The foreign row proved nothing, so both reads still happened.
-    assert repo.calls == ["get_occurrence", "get_task"]
+    # The foreign row proved nothing, so the task opt-in and occurrence
+    # confirmation reads both still happened.
+    assert repo.calls == ["get_task", "get_occurrence"]
     assert len(service.sent) == 1
 
 

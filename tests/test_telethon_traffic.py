@@ -10,6 +10,9 @@ import contextlib
 import inspect
 import logging
 import struct
+import threading
+import time
+from types import SimpleNamespace
 from zlib import crc32
 
 import pytest
@@ -413,14 +416,22 @@ async def test_log_contains_only_bounded_byte_totals(caplog):
         for record in caplog.records
         if record.name == traffic.__name__
     ]
-    assert messages == [
+    assert len(messages) == 2
+    assert messages[0] == (
         f"TELETHON_TRAFFIC interval_s=300.0 outbound_bytes={len(secret_out) + 12} "
         f"inbound_bytes={len(secret_in) + 12} "
         f"total_bytes={len(secret_out) + len(secret_in) + 24} "
         f"self_outbound_bytes={len(secret_out) + 12} "
         f"self_inbound_bytes={len(secret_in) + 12} "
         "helper_outbound_bytes=0 helper_inbound_bytes=0"
-    ]
+    )
+    assert messages[1] == (
+        f"TELETHON_RPC_ATTRIBUTION interval_s=300.0 role=self "
+        f"total_payload_bytes={len(secret_out)} total_packets=1 "
+        "exact_payload_bytes=0 estimated_payload_bytes=0 mixed_batches=0 "
+        f"mixed_payload_bytes=0 unclassified_payload_bytes={len(secret_out)} "
+        "categories=- note=encrypted_mtproto_payload_excludes_tcpfull_framing_tls_tcpip"
+    )
     assert secret_out.decode() not in caplog.text
     assert secret_in.decode() not in caplog.text
 
@@ -452,3 +463,212 @@ def test_diagnostics_loop_emits_the_traffic_report():
 
     source = inspect.getsource(diagnostics._diagnostics_loop)
     assert "_emit_telethon_traffic()" in source
+
+
+# ── RPC category attribution ────────────────────────────────────────────────
+
+
+class _RequestState:
+    def __init__(self, request_name: str, size: int):
+        self.request = type(request_name, (), {})()
+        self.data = b"p" * size
+
+
+class _Packer:
+    def __init__(self, items):
+        self.items = list(items)
+
+    async def get(self):
+        if not self.items:
+            await asyncio.sleep(0)
+            return [], b""
+        return self.items.pop(0)
+
+
+class _Sender:
+    def __init__(self, connection, items=()):
+        self._connection = connection
+        self._send_queue = _Packer(items)
+
+
+class _TestConnection:
+    def __init__(self):
+        self._connected = False
+        self._reader = None
+        self._writer = None
+        self.sent: list[bytes] = []
+        self.raise_on_send: Exception | None = None
+
+    async def _connect(self, timeout=None, ssl=None):
+        self._connected = True
+
+    async def send(self, data):
+        if self.raise_on_send is not None:
+            raise self.raise_on_send
+        self.sent.append(data)
+
+
+@pytest.mark.asyncio
+async def test_rpc_attribution_exact_estimated_unclassified_and_sanitized_log(caplog):
+    traffic._reset()
+    conn = _TestConnection()
+    assert traffic.instrument_connection(traffic.ROLE_SELF, conn) is True
+    sender = _Sender(
+        conn,
+        [
+            ([_RequestState("SendMessageRequest", 40)], b"a" * 60),
+            (
+                [
+                    _RequestState("SendMessageRequest", 10),
+                    _RequestState("GetHistoryRequest", 30),
+                ],
+                b"b" * 100,
+            ),
+        ],
+    )
+    assert traffic.instrument_client(traffic.ROLE_SELF, sender) is False
+    assert traffic._instrument_sender(traffic.ROLE_SELF, sender) is True
+
+    _batch, payload = await sender._send_queue.get()
+    await conn.send(payload)
+    _batch, payload = await sender._send_queue.get()
+    await conn.send(payload)
+    await conn.send(b"c" * 7)  # direct raw send without a queued RPC batch
+
+    snapshot = traffic._rpc_snapshot()["self"]
+    assert snapshot["total_payload_bytes"] == 167
+    assert snapshot["total_packets"] == 3
+    assert snapshot["mixed_batches"] == 1
+    assert snapshot["mixed_payload_bytes"] == 100
+    assert snapshot["unclassified_payload_bytes"] == 7
+    send_bucket = snapshot["categories"]["message_send"]
+    assert send_bucket == {
+        "operations": 2,
+        "plaintext_bytes": 50,
+        "exact_payload_bytes": 60,
+        "estimated_payload_bytes": 25,
+    }
+    history_bucket = snapshot["categories"]["history"]
+    assert history_bucket == {
+        "operations": 1,
+        "plaintext_bytes": 30,
+        "exact_payload_bytes": 0,
+        "estimated_payload_bytes": 75,
+    }
+    total = (
+        sum(b["exact_payload_bytes"] for b in snapshot["categories"].values())
+        + sum(b["estimated_payload_bytes"] for b in snapshot["categories"].values())
+        + snapshot["unclassified_payload_bytes"]
+    )
+    assert total == snapshot["total_payload_bytes"]
+
+    traffic._last_report_at = 1000.0
+    with caplog.at_level(logging.INFO, logger=traffic.__name__):
+        emitted = traffic.maybe_emit(now=1300.0)
+    assert emitted is not None
+    assert emitted["rpc"]["self"]["total_payload_bytes"] == 167
+    rpc_lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("TELETHON_RPC_ATTRIBUTION")
+    ]
+    assert len(rpc_lines) == 1
+    line = rpc_lines[0]
+    assert "total_payload_bytes=167 total_packets=3 exact_payload_bytes=60 " in line
+    assert "estimated_payload_bytes=100 mixed_batches=1 mixed_payload_bytes=100 " in line
+    assert "unclassified_payload_bytes=7" in line
+    assert "message_send:ops=2,plaintext_bytes=50,exact_payload_bytes=60,estimated_payload_bytes=25" in line
+    assert "b" * 50 not in caplog.text
+    assert traffic._rpc_snapshot()["self"]["total_payload_bytes"] == 0
+
+
+@pytest.mark.asyncio
+async def test_failed_send_does_not_count_rpc_payload():
+    traffic._reset()
+    conn = _TestConnection()
+    traffic.instrument_connection(traffic.ROLE_SELF, conn)
+    sender = _Sender(conn, [([_RequestState("SendMessageRequest", 20)], b"d" * 30)])
+    traffic._instrument_sender(traffic.ROLE_SELF, sender)
+    _batch, payload = await sender._send_queue.get()
+    conn.raise_on_send = ConnectionError("closed")
+    with pytest.raises(ConnectionError):
+        await conn.send(payload)
+    assert traffic._rpc_snapshot()["self"]["total_payload_bytes"] == 0
+    assert traffic._rpc_snapshot()["self"]["total_packets"] == 0
+
+
+def test_rpc_batch_queue_and_categories_are_bounded():
+    traffic._reset()
+    conn = _TestConnection()
+    traffic.instrument_connection(traffic.ROLE_SELF, conn)
+    sender = _Sender(conn)
+    for index in range(1000):
+        name = f"Synthetic{index % 17}Request"
+        traffic._remember_batch(sender, [_RequestState(name, index % 7)])
+    pending = getattr(conn, traffic._PENDING_BATCH_ATTR)
+    assert len(pending) == traffic._MAX_PENDING_BATCHES
+    for index in range(500):
+        traffic._record_sent_payload(
+            traffic.ROLE_SELF,
+            11,
+            {"message_send": (1, 5), "unknown_request": (2, 20)},
+        )
+    snapshot = traffic._rpc_snapshot()["self"]
+    assert tuple(snapshot["categories"]) == traffic.RPC_CATEGORIES
+    assert set(snapshot["categories"]) == set(traffic.RPC_CATEGORIES)
+    assert snapshot["categories"]["other"]["operations"] == 1000
+    assert snapshot["total_packets"] == 500
+
+
+def test_rpc_attribution_is_thread_safe_and_bounded_overhead(caplog):
+    traffic._reset()
+
+    def worker():
+        for _ in range(200):
+            traffic._record_sent_payload(traffic.ROLE_SELF, 2, None)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    snapshot = traffic._rpc_snapshot()["self"]
+    assert snapshot["total_packets"] == 800
+    assert snapshot["total_payload_bytes"] == 1600
+    assert snapshot["unclassified_payload_bytes"] == 1600
+
+    traffic._reset()
+    started = time.perf_counter()
+    for _ in range(5000):
+        traffic._record_sent_payload(
+            traffic.ROLE_SELF, 100, {"message_send": (1, 90)}
+        )
+    elapsed = time.perf_counter() - started
+    snapshot = traffic._rpc_snapshot()["self"]
+    assert snapshot["total_packets"] == 5000
+    assert snapshot["categories"]["message_send"]["exact_payload_bytes"] == 500000
+    assert elapsed < 2.0
+    assert [r for r in caplog.records if r.name == traffic.__name__] == []
+
+
+@pytest.mark.asyncio
+async def test_exported_sender_from_existing_client_is_instrumented():
+    traffic._reset()
+    exported = _Sender(None)
+
+    class _FakeClient:
+        _connection = ConnectionTcpFull
+
+        def __init__(self):
+            self._sender = _Sender(None)
+            self.exported = exported
+
+        async def _create_exported_sender(self, dc_id):
+            return self.exported
+
+    client = _FakeClient()
+    assert traffic.instrument_client(traffic.ROLE_SELF, client) is True
+    sender = await client._create_exported_sender(2)
+    assert sender is exported
+    assert getattr(sender, traffic._RPC_SENDER_MARKER, None) == traffic.ROLE_SELF
+    assert getattr(client, traffic._RPC_EXPORTED_MARKER, None) == traffic.ROLE_SELF

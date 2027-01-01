@@ -1,280 +1,237 @@
-# Investigation — Supabase outbound-bandwidth hotspots (2026-12-28)
+# Investigation — Remaining P1 Bandwidth Optimizations (2027-01-01)
 
-## 1. Scope, evidence baseline and canonical state
+## 1. Scope, baseline and evidence limits
 
-This investigation started from repository `main` at
-`e4a03e09dd0d90a058788e525ecd08ce40dbb039`. Three pre-existing unstaged
-Appearance edits (`backend/services/appearance_service.py`,
-`backend/helper/inline_engine.py`, `backend/helper/panels.py`) were present and
-preserved; they are not part of this task and are not staged in its commit.
+Repository: `Onlyicing1/Telegram-self-bot`, branch `main`.
 
-The production figures below were **supplied with the task**. No Render,
-Supabase, live-log or production-metric access was used, and no live write or
-deployment was performed. They are logged HTTP body sizes for approximately
-2026-12-27 22:34 UTC to 2026-12-28 22:34 UTC, not wire-level captures:
+Baseline at the start of this task: `main` and `origin/main` were both
+`2a6dc6c` (includes P0-1 `275316c4be955311c25e931980fe7ed0308e4a16` and the
+P0-2 partial index state). No history was rewritten; unrelated pre-existing
+untracked test files were preserved.
 
-- `bot_settings` PATCH: 1,943 requests, 92,330,415 request-body bytes
-  (~92.33 MB), average ~47.5 KB; 1,461 bodies ~42–74 KB and 482 bodies ~318 B.
-- Other high-frequency endpoints: 5,606 `POST /rpc/api_credential_pool`,
-  5,240 `GET /ai_tasks`, 3,548 `PATCH /ai_task_occurrences`, 2,721
-  `GET /bot_settings`, 1,977 `GET /ai_task_occurrences`, 1,796
-  `GET /panel_settings`, 1,459 `GET /bio_state`, 1,443
-  `GET /username_state`.
-- Overall logged traffic: 32,155 requests, 107,345,051 request-body bytes and
-  33,197,208 response-body bytes.
+Constraints followed: no SQL/schema/migration/RPC/production Supabase change,
+no `DATABASE_ARCHITECTURE.md` edit, no Render configuration, environment
+variable, secret or deployment change, and no second scheduler/executor/client
+or configuration authority.
 
-The canonical reports recorded the low-priority database request work as B6
-(R1–R3 and the 2026-12-02 recurring hot-path follow-up, plus the event-task
-negative cache and Supabase quota-restriction breaker). This task is the next
-targeted Supabase traffic investigation on top of that state. No existing stage
-was skipped, and no schema, migration, `DATABASE_ARCHITECTURE.md`, scheduler
-count or polling cadence was changed.
+The 24-hour endpoint totals in the task request are observed endpoint-level
+metrics, not caller attribution. Production request logs, Render destination
+composition and Render outbound byte attribution were not available in this
+workspace. Therefore this report separates:
 
-## 2. Priority A — why `bot_settings` PATCH carries large bodies
+- **source-proven mechanisms** (exact call sites and repository requests);
+- **local test measurements** (fake clients/fixtures);
+- **projections** (calculated from cadence/TTL, not production measurements).
 
-### 2.1 Call path and document model
+No production bandwidth savings are claimed.
 
-`backend/ai/chat_interaction.py` stores every AI interaction request in one
-`bot_settings` row, key `ai_chat_interaction_requests:v1`. The whole document
-is a JSON object with up to 100 request records
-(`MAX_STORED_REQUESTS`). Every `register_request`, `update_request`, and
-delivery/lifecycle transition under the module lock serializes that entire
-document and calls `db_client.settings_document_write`, which reaches
-`backend/db/client.py::_bot_settings_put_sync` and issues a PostgREST PATCH or
-INSERT against `bot_settings`.
+## 2. P1.1 — AI tasks / occurrences
 
-There is no partial update of one request inside the JSON value: a write always
-sends the full current document string. Because the supplied PATCH average is
-~47.5 KB and 1,461 bodies are ~42–74 KB, the large traffic is therefore
-explained by the size of that full document combined with the number of
-lifecycle writes per request, not by a single settings-object update for
-unrelated settings.
+### 2.1 Point-read 406 responses (implemented)
 
-### 2.2 The duplicated payload fields
+`SupabaseTaskRepository.get_task`, `get_occurrence` and `delete_task`'s read
+used `.maybe_single().execute()`. PostgREST singular responses return HTTP 406
+(PGRST116, "JSON object requested, multiple (or no) rows returned") when a
+legitimate lookup finds no row. The repository already maps a list, a dict or
+`None` via `_map_record` / row handling. All three now use `.limit(1)`.
 
-Before this change, each stored record serialized redundant copies of the same
-large user-visible text:
+- Effect: legitimate missing-row lookups receive a normal 200 empty list
+  instead of a 406 error response. Request count is unchanged (one request).
+- Scope limit: the observed 360 errors on `ai_task_occurrences` GET cannot all
+  be attributed to this path from source alone; failed/other requests are not
+  proven to be absent. The source-level 406 mechanism is removed for these
+  three lookups.
 
-- `display_prompt` duplicated `prompt` when both were identical.
-- `response_text` duplicated the concatenated `rendered_chunks` for Replace
-  results.
-- `rendered_chunks` duplicated `[companion_text]` for Edit-mode companion
-  results.
+### 2.2 Scheduler retry discovery polling (implemented)
 
-A real response can be tens of kilobytes (the UI's Replace answer and the
-stored response are bounded separately from the 4 KB prompt). Every later
-lifecycle write re-sent all of those duplicate bytes again. A single
-interaction also performs several full-document writes:
+`TaskScheduler.run_once` calls `_run_due_retries` on every wake and that always
+issued `list_due_retry_occurrences` (`SELECT * ... status='retry_pending'
+retry_at <= reference ORDER BY retry_at LIMIT 10`, label `scheduler_wake`).
+Each idle wake therefore paid one full-row occurrence GET even when no retry
+was pending.
 
-- Replace: register, Helper/placeholder sent, running, delivering and completed
-  updates (plus delivery/failure transitions as applicable).
-- Edit attach: `attach_edit_interaction` previously called
-  `register_request` (full write), then `update_request(... edit_ready ...
-  response_text ...)` (a second full write carrying the large answer), then
-  `completed` after the Helper send (a third full write).
+Implemented:
 
-The Edit attach path alone therefore sent the large answer-bearing document
-more than necessary, and subsequent status updates kept re-sending the
-duplicate aliases for every retained request in the document.
+- `TaskRepository.retry_hint_state` (default `(None, False)` = unknown).
+- `InMemoryTaskRepository` returns earliest `retry_pending.retry_at`, known.
+- `SupabaseTaskRepository` reads only `retry_at` with
+  `status='retry_pending'`, ordered ascending, `limit(1)`, label
+  `scheduler_wake`. Healthy durable results are cached per owner for 300 s;
+  at most 32 owners. Failed/ambiguous reads return `(None, False)` and are
+  never cached.
+- Write-through invalidation on `create_occurrence`, `claim_occurrence`,
+  `transition_occurrence`, `resume_waiting_for_answer`, `delete_task`,
+  `list_due_retry_occurrences`, including fallback writes. A generation token
+  cancels in-flight stale fills.
+- `TaskScheduler._run_due_retries` skips the full due query only when the hint
+  is known and is either `None` (no retry_pending row) or strictly in the
+  future. A due hint, unknown repository, or failure still runs the
+  authoritative query and existing claim CAS.
 
-### 2.3 Small PATCH bodies and exact limits of attribution
+### 2.3 Waiting-answer empty reads (implemented)
 
-The same table also holds independent small documents with separate keys
-(`ai_chat_interaction_mode:v1`, `ai_content_language:v1`,
-`ai_automatic_fallback:v1`, `ai_model_maintenance:v1`,
-`optional_traffic_controls`, candidate-pool and Anti-Edit documents). Their
-values are small and do not contain the interaction list. A short interaction
-record/update also produces a small body. The supplied logs do not carry the
-`bot_settings.key` or response body for each PATCH, so the exact split of the
-482 ~318 B requests between these small documents and small interaction states
-cannot be proven from source alone. What is proven is that they cannot be
-explained by resending the 42–74 KB interaction document.
+`TaskAnswerResolver` calls `list_waiting_answer_occurrences` for owner replies.
+When no occurrence is parked on `waiting_answer`, every reply repeated the GET.
 
-### 2.4 Concurrency and persistence properties
+Implemented: `SupabaseTaskRepository` caches only healthy durable empty results
+for 300 s per owner (32-owner bound), invalidated write-through by occurrence
+mutations/resume/delete via the shared generation token. Non-empty results are
+never cached; failed reads are never cached and still degrade through the
+existing path.
 
-The document service keeps a process-local lock/cache and serializes read-modify-
-write transitions before writing; this is unchanged. `_bot_settings_put_sync`
-previously did a `SELECT key` followed by `UPDATE` or `INSERT`. That extra read
-was visible as part of the high `GET /bot_settings` count and left a
-row-existence race between the two HTTP requests. The new atomic
-`.upsert(..., on_conflict="key")` keeps one request for both the insert and
-update cases while preserving synchronous durable-write semantics. A fake
-client without `upsert` still follows the original select-then-insert/update
-fallback, so existing test doubles and error paths remain compatible. No
-partial-document cache or distributed lock was introduced.
+### 2.4 Outcome notifier on untrusted callers (implemented)
 
-## 3. Priority B — other high-frequency endpoints
+For retry outcomes the scheduler has no task row (`task=None`), so
+`TaskOutcomeNotifier.notify_persisted` read the occurrence and then the task.
+Most tasks do not opt into outcome notifications. The notifier now reads the
+task first for an untrusted caller and proves `_enabled(task)` before reading
+the occurrence. An opted-out/deleted task therefore ends after one task GET
+instead of an occurrence GET plus a task GET. An eligible task still reads the
+occurrence to confirm the persisted status before sending; trusted callers and
+the foreign-row rule are unchanged.
 
-### 3.1 `POST /rpc/api_credential_pool` — 5,606 requests (unchanged)
+### 2.5 Occurrence PATCH traffic (investigated, not changed)
 
-Source inspection finds the RPC at exactly one boundary:
-`backend/ai/credential_source.py::_vault_rows_sync` calls
-`db.rpc("api_credential_pool", ...)`. Its callers are the STT/TTS credential
-pools' `prepare()` calls from startup/settings-apply paths and credential
-management, plus explicit credential-management refresh paths. No per-message,
-per-media-request or polling call site was found. `credential_source.load()`
-also returns the environment credential and falls back without raising when
-the RPC is missing or fails.
+Observed `ai_task_occurrences` PATCH 3,543. Source call sites are claim CAS
+(`status` guard + owner/task/key filters), terminal transition CAS, and
+per-action checkpoints. `task_execution.py` already skips per-action
+`_persist_runs` for single-action chains; multi-action chains preserve crash
+checkpoints. No write of unchanged occurrence values was proven in the
+lifecycle code. Suppressing CAS writes or checkpoints would weaken duplicate
+protection or crash recovery, so no PATCH reduction was made.
 
-The supplied 5,606 count therefore cannot be fully attributed to a proven source
-call pattern from this tree; repeated settings-apply/credential-management
-invocations or runtime deployment behavior not visible in source could account
-for it. Changing or caching this path without that evidence would risk stale
-credentials or change the documented pool refresh/fallback contract, so it was
-left unchanged. Regression coverage confirms one lookup and correct fallback on
-failure.
+## 3. P1.2 — username_state PATCH (investigated, not changed)
 
-### 3.2 `GET /ai_tasks` — 5,240 requests (partially optimized)
+Observed 1,437 PATCH requests (~200 KB). Source trace: `ProfileEngine.updater`
+renders the `{time}` template every minute; when the rendered value changes,
+`username_service` persists the state. Unchanged values are already
+semantic-deduped, so the remaining PATCHes correspond to intentional visible
+content changes (the time display). `get_username_state` is intentionally not
+cached (pinned by `tests/test_bio_state_cache.py::test_username_state_is_not_cached`),
+and no invalidation-safe cross-caller consolidation was proven. The minor
+post-write reads in `username_service.do_on` were inspected; they are not a
+large traffic source and changing them does not reduce PATCH payloads. Left
+unchanged; production payloads to confirm unchanged-write frequency were not
+available.
 
-`TaskScheduler.run_once` always processes due retries, then reads the advisory
-`next_run_hint` and previously always ran `list_due_tasks` as well. For a future
-boundary or an empty active-task set, that due query was redundant but the
-scheduler could not distinguish “known no active task” from “hint read failed”.
-`SupabaseTaskRepository.next_run_hint_state()` now returns `(None, True)` for a
-successful empty result, `(None, False)` on read failure, and the existing
-`next_run_hint()` remains advisory and never degrades the repository.
+## 4. P1.3 — ai_config / panel_settings / credential pool
 
-The scheduler skips the due sweep only when the task hint is known and either
-empty or in the future. A failed/unknown hint still runs the due sweep, retries
-are never skipped, and due boundaries execute and refresh as before. The
-source-derived idle/future wake cost falls from three repository reads
-(retries + hint + due) to two (retries + hint). Remaining `ai_tasks` reads are
-required hint/due, recovery/list and task UI/creation reads; no polling cadence
-or task semantics were changed.
+### 4.1 Startup STT/TTS config reuse (implemented)
 
-### 3.3 `PATCH /ai_task_occurrences` — 3,548 and `GET /ai_task_occurrences` — 1,977 (unchanged)
+`RuntimeSupervisor._provision_media_engines` called
+`_apply_persisted_stt_settings()` and `_apply_persisted_tts_settings()`, each
+of which called `config_store.get_config(owner_id)` for the same `ai_config`
+row. It now reads the config once and passes the snapshot to both helpers.
+The helpers still read themselves when called without a snapshot, and a failed
+snapshot stays `None` so degraded-read behaviour is preserved. Other call
+sites (initial engine apply, handlers, web endpoints, trigger cache) are
+unchanged.
 
-These are occurrence state transitions (claim/transition retries, CAS updates,
-waiting-answer/result persistence) and reads needed for occurrence idempotency,
-recovery, history and scheduler execution. The existing R1–R6 optimizations
-already pass the current task/occurrence snapshots through execution to avoid
-redundant reads. Source review found no safe, general removal of the remaining
-calls without weakening CAS, retry or recovery guarantees, so they are left
-unchanged. The task/occurrence regression suites pass.
+### 4.2 panel_settings GET 521 (investigated, not changed)
 
-### 3.4 `GET /bot_settings` — 2,721 requests (partially optimized)
+`refresh_policy_snapshot` already caches for 5 minutes and is read from the
+heartbeat path. Reservation accounting requires the fail-closed precheck read
+plus authoritative reserve/confirm read; `_record_policy_floor` reads, writes
+and confirms. Removing any of these would weaken fail-closed authority or
+change error ordering. No safe reduction proven.
 
-These reads are document loads for the various `bot_settings` JSON keys, plus
-the pre-write `SELECT key` in `_bot_settings_put_sync`. The latter is removed by
-the atomic upsert. Remaining reads are required to load documents into their
-caches (startup, cache misses/explicit reloads) and to support the existing
-readable/error distinction; no stale-cache bypass or removal of necessary reads
-was introduced.
+### 4.3 rpc/api_credential_pool 1,564 (investigated, not changed / blocker)
 
-### 3.5 `GET /panel_settings` — 1,796 requests (unchanged)
+Source callers are `stt_credential_pool.prepare()` (all registered STT
+providers), `tts_credential_pool.prepare(targets)` (all implemented TTS
+providers in canonical fallback order) from the settings-apply paths, and
+`credential_service.refresh_provider` from credential-management actions.
+`credential_source.load` intentionally performs an RPC each time (reloading is
+the refresh mechanism; snapshots are process-local, bounded and marked stale
+on credential failure). At startup the STT and TTS apply loops can request
+overlapping providers (Gemini and Speechmatics) twice in the same boot
+sequence, but sharing those loads without a refresh/invalidation contract
+would risk serving a stale credential after a management update. No such
+change was made. Exact production boot/reconnect/settings-change split is not
+available from source, so the 1,564 total cannot be attributed to one caller.
 
-`panel_settings_repository.load()` is used by `settings_service` startup/
-write-through reloads and by the fail-closed outbound-bandwidth accounting path
-(read-before-reserve/confirm). These reads are required for the documented
-cache consistency and bandwidth governor guarantees. Skipping or caching them
-would change persistence/fail-closed behavior without proof that the calls are
-redundant; they were left unchanged.
+### 4.4 ai_config GET 738 (investigated, not changed beyond 4.1)
 
-### 3.6 `GET /bio_state` — 1,459 and `GET /username_state` — 1,443 (unchanged)
+Call sites include the 30-second trigger cache in `ai_unified._load_triggers`
+(already reuses its snapshot), handlers, web endpoints and engine restore.
+No duplicate read was proven safe to remove beyond the startup STT/TTS pair;
+no cross-request config cache was added because runtime config updates require
+proven invalidation and no new configuration authority is allowed.
 
-The Bio and Username `ProfileEngine` updaters call their per-field state read
-once per shared Profile Scheduler minute tick (plus startup/resume/web uses).
-That cadence is owner-facing behavior and the reads are required to detect
-inactive state and deduplicate unchanged rendered values. No polling or profile
-behavior was changed.
+## 5. P1.4 — bot_settings / AI tool history
 
-## 4. Implemented fixes and source-level effects
+### 5.1 Candidate pool repeated publication (implemented)
 
-1. `backend/ai/chat_interaction.py`
-   - `_storage_record()` omits only byte-identical duplicate fields before JSON
-     serialization: `display_prompt == prompt`, `response_text ==
-     "".join(rendered_chunks)`, and `rendered_chunks == [companion_text]`.
-   - `_sanitize_record()` reconstructs omitted aliases on read, preserving old
-     document compatibility and existing callers.
-   - `register_request()` accepts initial fields; `attach_edit_interaction()`
-     now performs one register+`edit_ready` write before the Helper send and the
-     completion write after it (two writes instead of three).
-   - `update_request()` returns success with no database write when no field
-     except `updated_at` changed.
-2. `backend/db/client.py::_bot_settings_put_sync`
-   - Uses one atomic Supabase upsert on `key` when the client supports it;
-     falls back to the original select+insert/update path for clients without
-     `upsert`.
-3. `backend/ai/database/task_repository.py`
-   - Adds `next_run_hint_state()` for base/in-memory and Supabase repositories;
-     Supabase distinguishes an empty successful read from a failed read.
-4. `backend/ai/task_scheduler.py`
-   - Uses the known/unknown hint state so an idle or future wake skips the
-     redundant due-task query, while a failed hint still falls back to it.
-5. Tests
-   - New `tests/test_supabase_bandwidth_hotspots.py` (14 tests).
-   - Updated the existing Anti-Edit fake upsert shape and scheduler idle-wake
-     expectations to match the intended new behavior.
+`candidate_pool.publish` rewrites the full candidate document on every
+complete Test Modules run, including identical feeds. Observed `bot_settings`
+POST 128 (~1.77 MB) is not assumed to be one key or one caller.
 
-No workaround touches Saved Messages, introduces another client/loop/scheduler,
-changes schema/SQL/migrations, or accesses production accounts.
+Implemented: a semantic signature of the built document excluding
+`published_at` (includes `providers` and `tested_available`) is remembered
+after a successful write together with the write function identity and a
+monotonic timestamp. An identical feed is skipped while the last successful
+publication is younger than `_REFRESH_AFTER_S = MAX_AGE_S - 3600` (23 h), and
+is rewritten before the 24 h freshness boundary. Failed writes are never
+remembered, so the next publish retries; any content change rewrites
+immediately. This is process-local memory only and does not create a new
+persistent authority.
 
-## 5. Reproducible test evidence
+Other inspected `bot_settings` writers (`test_snapshot.save_snapshot`,
+`model_maintenance._persist_locked`, `_bot_settings_put_sync` known-value
+skip/upsert) already perform semantic/known-value checks. P0-1 already removed
+reconstructable companion text and maintenance expiry timestamps; those
+documents were not re-changed. Exact attribution of the 1.77 MB across keys
+needs production payload/key logs, which were not available.
 
-The new tests drive the real application paths with transport doubles. They
-measured these exact payload sizes (UTF-8 bytes of the serialized document and
-of the wrapped `{"value": ...}` HTTP body shape; the test helper is reproducible
-in `tests/test_supabase_bandwidth_hotspots.py`):
+### 5.2 ai_tool_history POST 796 (~237 KB) (investigated, not changed)
 
-| Scenario | Legacy full record | Optimized stored record | Reduction |
-|---|---:|---:|---:|
-| Replace: 4,096-char prompt + 20,000-char answer (`display_prompt == prompt`, `response_text == rendered_chunks[0]`) | 48,822 B document / 48,918 B body | 24,694 B document / 24,782 B body | 49.3% body |
-| Edit companion: 4,096-char prompt + 12,000-char distinct answer + short companion body (`rendered_chunks == [companion_text]`) | 20,917 B document / 21,019 B body | 16,736 B document / 16,827 B body | 19.9% body |
+`ToolExecutor` schedules exactly one `record_tool_call` insert per executed
+tool call after execution; no duplicate, unchanged-value or reconstructable
+write was found. The endpoint is insert-only audit history, so reducing it
+would drop audit records. Left unchanged.
 
-A later small status update (`closed`) on the Replace document sent a 24,779 B
-body, confirming the large duplicate fields are not reintroduced. Edit attach
-writes dropped from three document writes to two, with the first write before
-the Helper send and the second after it. A no-op `update_request` performs zero
-writes; reopening a callback view performs zero writes.
+## 6. P1.5 — Outbound attribution audit and gaps
 
-Other test-verified counts:
+Source review found backend `httpx` client/request instantiations
+instrumented through `egress.async_client_kwargs` / `sync_client_kwargs` or
+`request_category` (providers, discovery, model discovery, Exa, STT/TTS,
+web_fetch, DB PostgREST transport, Render API, disabled diagnostic), ASGI
+responses instrumented, and Telethon self/helper connection classes
+instrumented. Telegram media upload/download call sites use
+`egress.telegram_upload` / `record_telegram_download`.
 
-- `_bot_settings_put_sync`: 1 upsert per write with no pre-write select (was
-  1 select + 1 insert/update); fallback still uses select then insert/update;
-  one failed upsert is reported once without a second write attempt.
-- Idle scheduler wake with no active task: 2 repository reads (`retries` 1,
-  `hint` 1, `due` 0), down from 3 (the previous due query is skipped).
-- A failed hint read still runs the due query; a known future hint also keeps
-  its existing skip behavior.
-- Credential lookup on an RPC failure records one attempt and returns the
-  environment credential.
-- Concurrent updates to two interaction records preserve both records; a
-  failed write leaves the cache unchanged and one later retry succeeds without
-  a duplicate write.
-- A small `content_language` setting write sends a small isolated document and
-  leaves the large interaction document byte-for-byte unchanged.
+Known source-level gaps:
 
-## 6. Verification results and limits
+- Supabase Storage `storage3` client calls (`appearance_service` list/download/
+  remove, `anti_edit_delete` remove) bypass the httpx egress hooks; storage
+  uploads are only manually `record_exact` in appearance/AED paths.
+- MTProto framing, TLS, DNS, TCP retransmissions and kernel-buffered bytes are
+  not measured by HTTP request counters.
+- The historical Render measurement (~99.8% NAT) is not current evidence and
+  its destination composition was never established. The
+  `render_sources_diagnostic` remains disabled and was not enabled or changed.
+- No production caller/payload log breakdown was available to attribute the
+  observed endpoint totals to specific loops or restarts.
 
-- Focused new + scheduler tests: 23 passed.
-- Broader relevant suite (chat interaction, Anti-Edit, scheduler/task
-  efficiency/optimizations/reliability, Todo lifecycle, STT credential pool,
-  credential vault): 464 passed.
-- Post-integration focused suite including the remote Appearance fixes
-  (`test_appearance_video.py`, `test_history_panel.py`,
-  `test_panel_update_delivery.py`, task suites and the new hotspot suite):
-  587 passed.
-- Full suite after the forward-only merge of `origin/main` `84c2b97`:
-  **9,032 passed, 27 skipped, 0 failed** in 188.51 s.
-- `python3 -m compileall -q backend tests` and `git diff --check` passed.
+## 7. Local measurements and test evidence
 
-These are offline source/test results only. No live Render/Supabase measurement
-was available, so no production bandwidth decrease is claimed. The supplied
-92.33 MB PATCH-window figure is evidence of the problem, not a post-fix
-measurement.
+All figures below are local fake-client/fixture measurements or projections,
+not production measurements.
 
-## 7. Remaining uncertainty and production verification
+| Optimization | Local before | Local after | Test |
+|---|---|---|---|
+| Point reads (`get_task`/`get_occurrence`/`delete_task`) | 1 GET, 406 on missing via `maybe_single` | 1 GET, `limit(1)` accepted, 200 empty shape | `tests/test_p1_bandwidth_optimizations.py` |
+| Idle scheduler wake (3 wake test) | 4 hint/retry GETs (3 retry + 1 next-run) | 2 hint/retry GETs (1 retry hint + 1 task hint) | `tests/test_task_next_run_hint_cache.py`, `test_p1_bandwidth_optimizations.py` |
+| Idle retry discovery | 1 full occurrence GET per wake | 1 narrow `retry_at` GET per 300 s TTL (projection at 60 s wakes: 1,440 -> 288/day) | `test_p1_bandwidth_optimizations.py` |
+| Empty waiting-answer lookup (2 replies) | 2 occurrence GETs | 1 occurrence GET | `test_p1_bandwidth_optimizations.py` |
+| Untrusted opt-out outcome notification | 2 GETs (occurrence + task) | 1 task GET | `test_task_request_optimizations.py`, `test_p1_bandwidth_optimizations.py` |
+| Identical candidate pool publish | 2 writes | 1 write; refresh/changed/failed paths exercised | `test_p1_bandwidth_optimizations.py`, `test_model_candidate_pool.py` |
+| Startup persisted STT+TTS config reads | 2 `ai_config` GETs | 1 `ai_config` GET | `test_p1_bandwidth_optimizations.py` |
 
-- Exact per-key/per-reason attribution of all 1,943 PATCH bodies (especially
-  the 482 small bodies) requires production request logs with keys or payload
-  samples; it cannot be derived from source alone.
-- The 5,606 `POST /rpc/api_credential_pool` calls have no proven per-request
-  source trigger in this tree; production call-stack/runtime instrumentation is
-  needed before any further change.
-- After a separate deployment, production logs should compare `bot_settings`
-  PATCH counts and body bytes, `GET /bot_settings`, `GET /ai_tasks` idle-wake
-  `list_due_tasks` attempts, and overall Supabase/request-body totals over
-  comparable windows. Only that comparison can confirm a bandwidth change.
-- Existing production settings, task scheduling, credential fallback and retry
-  behavior should be spot-checked after deployment; offline tests preserve them
-  but are not live verification.
+Invalidation, failure and concurrency-sensitive paths covered: retry hint
+skip/query matrix (idle/future/due/unknown/failure), cache TTL and owner
+isolation, write-through invalidation on create/claim/transition/resume/delete/
+due list, generation cancellation of stale fills, waiting-answer empty vs
+non-empty/failure/TTL/invalidation, candidate pool changed
+`tested_available`/23 h refresh/failed write not cached, and supervisor failed
+config fallback.

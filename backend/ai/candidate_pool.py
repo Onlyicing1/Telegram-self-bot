@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -50,6 +51,15 @@ MAX_MODEL_CHARS = 200
 
 #: Clock skew tolerated on ``published_at`` (a future timestamp is not "fresh").
 _FUTURE_SKEW_S = 300.0
+
+#: Rewrite an identical feed once the stored publication is within this margin
+#: of MAX_AGE_S, so the freshness contract is preserved without resending the
+#: same document on every complete Test Modules run.
+_REFRESH_AFTER_S = MAX_AGE_S - 3600.0
+
+#: Last successful write for this process: (writer, semantic signature, time).
+#: A failed write is never remembered, so the next publish retries it.
+_last_publish: tuple[object, str, float] | None = None
 
 
 def _now() -> datetime:
@@ -144,6 +154,13 @@ def _parse_document(raw: str) -> tuple[dict[str, list[str]], str]:
     return pool, reason
 
 
+def _semantic_signature(document: dict[str, Any]) -> str:
+    """The published candidate content, excluding its freshness timestamp."""
+    content = dict(document)
+    content.pop("published_at", None)
+    return json.dumps(content, separators=(",", ":"), sort_keys=True, default=str)
+
+
 async def publish(
     feed: dict[str, list[str]],
     *,
@@ -153,23 +170,50 @@ async def publish(
 
     A failure never changes in-memory routing (the caller already armed the
     live ``ProviderManager``); it only means the next restart falls back to the
-    previous document.
+    previous document. An identical feed is not retransmitted while the last
+    successful publication is comfortably fresh; it is rewritten before its
+    MAX_AGE_S boundary so the freshness contract stays intact.
     """
+    global _last_publish
     try:
         from backend.db import client as db_client
 
         document = build_document(feed, tested_available=tested_available)
         payload = json.dumps(document, separators=(",", ":"), sort_keys=True)
-        saved = await db_client.settings_document_write(POOL_KEY, payload)
+        writer = db_client.settings_document_write
+        signature = _semantic_signature(document)
+        now = time.monotonic()
+        cached = _last_publish
+        if (
+            cached is not None
+            and cached[0] is writer
+            and cached[1] == signature
+            and now - cached[2] < _REFRESH_AFTER_S
+        ):
+            models = sum(len(models) for models in document["providers"].values())
+            logger.info(
+                "CANDIDATE_POOL_PUBLISH_SKIPPED providers=%d models=%d reason=unchanged",
+                len(document["providers"]), models,
+            )
+            return True
+        saved = await writer(POOL_KEY, payload)
     except Exception as exc:  # noqa: BLE001 — persistence never breaks a run
         logger.warning("CANDIDATE_POOL_PUBLISH_FAILED error=%s", type(exc).__name__)
         return False
+    if not saved:
+        models = sum(len(models) for models in document["providers"].values())
+        logger.info(
+            "CANDIDATE_POOL_PUBLISHED providers=%d models=%d saved=%s",
+            len(document["providers"]), models, False,
+        )
+        return False
+    _last_publish = (writer, signature, now)
     models = sum(len(models) for models in document["providers"].values())
     logger.info(
         "CANDIDATE_POOL_PUBLISHED providers=%d models=%d saved=%s",
-        len(document["providers"]), models, bool(saved),
+        len(document["providers"]), models, True,
     )
-    return bool(saved)
+    return True
 
 
 async def load_with_tested() -> tuple[dict[str, list[str]], dict[str, list[str]], str]:

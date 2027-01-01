@@ -320,7 +320,7 @@ def _task_row(**overrides: Any) -> dict[str, Any]:
 async def test_create_occurrence_with_loaded_task_skips_task_reread():
     memory = InMemoryTaskRepository()
     task = await memory.create_task(OWNER, _task_data())
-    client = _FakeSupabaseClient([None, [_occurrence_row(task_id=task.id)]])
+    client = _FakeSupabaseClient([[_occurrence_row(task_id=task.id)]])
     repo = SupabaseTaskRepository(client)
 
     created = await repo.create_occurrence(OWNER, {
@@ -333,9 +333,8 @@ async def test_create_occurrence_with_loaded_task_skips_task_reread():
 
     assert created.status == "claimed"
     assert [(call["table"], call["op"]) for call in client.calls] == [
-        ("ai_task_occurrences", "select"),  # idempotency read (still required)
         ("ai_task_occurrences", "insert"),
-    ], "the already-loaded task must not be fetched again"
+    ], "create is insert-first with no pre-insert existence read"
 
 
 @pytest.mark.asyncio

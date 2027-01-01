@@ -27,6 +27,7 @@ no new client, listener, scheduler, task or worker is created.
 from __future__ import annotations
 
 import asyncio
+import collections
 import logging
 import threading
 import time
@@ -44,10 +45,89 @@ _CLIENT_MARKER = "_lifeos_traffic_role"
 _CLASS_MARKER = "_lifeos_traffic_class_role"
 _STREAM_MARKER = "_lifeos_traffic_stream_role"
 _CDN_MARKER = "_lifeos_traffic_cdn_role"
+_RPC_SENDER_MARKER = "_lifeos_rpc_sender_role"
+_RPC_SEND_MARKER = "_lifeos_rpc_send_role"
+_RPC_EXPORTED_MARKER = "_lifeos_rpc_exported_role"
+_PENDING_BATCH_ATTR = "_lifeos_rpc_pending_batches"
+_MAX_PENDING_BATCHES = 8
+
+#: Fixed category vocabulary for outbound MTProto request attribution.
+RPC_CATEGORIES = (
+    "upload",
+    "download",
+    "message_send",
+    "message_edit",
+    "history",
+    "updates_sync",
+    "protocol_ack",
+    "keepalive",
+    "auth_session",
+    "other",
+)
+_RPC_METHOD_CATEGORY = {
+    "SaveFilePartRequest": "upload",
+    "SaveBigFilePartRequest": "upload",
+    "GetFileRequest": "download",
+    "GetCdnFileRequest": "download",
+    "ReuploadCdnFileRequest": "download",
+    "SendMessageRequest": "message_send",
+    "SendMediaRequest": "message_send",
+    "SendMultiMediaRequest": "message_send",
+    "ForwardMessagesRequest": "message_send",
+    "SendInlineBotResultRequest": "message_send",
+    "EditMessageRequest": "message_edit",
+    "EditInlineBotMessageRequest": "message_edit",
+    "GetHistoryRequest": "history",
+    "SearchRequest": "history",
+    "GetMessagesRequest": "history",
+    "GetDialogsRequest": "history",
+    "GetStateRequest": "updates_sync",
+    "GetDifferenceRequest": "updates_sync",
+    "GetChannelDifferenceRequest": "updates_sync",
+    "MsgsAck": "protocol_ack",
+    "MsgsStateReq": "protocol_ack",
+    "MsgsStateInfo": "protocol_ack",
+    "MsgResendReq": "protocol_ack",
+    "MsgsAllInfo": "protocol_ack",
+    "PingRequest": "keepalive",
+    "PingDelayDisconnectRequest": "keepalive",
+    "Pong": "keepalive",
+    "InvokeWithLayerRequest": "auth_session",
+    "InvokeWithoutUpdatesRequest": "auth_session",
+    "InitConnectionRequest": "auth_session",
+    "GetConfigRequest": "auth_session",
+    "ExportAuthorizationRequest": "auth_session",
+    "ImportAuthorizationRequest": "auth_session",
+    "SendCodeRequest": "auth_session",
+    "SignInRequest": "auth_session",
+}
 
 _state = {
     role: {"outbound_bytes": 0, "inbound_bytes": 0} for role in ROLES
 }
+
+
+def _blank_rpc_category() -> dict:
+    return {
+        "operations": 0,
+        "plaintext_bytes": 0,
+        "exact_payload_bytes": 0,
+        "estimated_payload_bytes": 0,
+    }
+
+
+def _blank_rpc_role() -> dict:
+    return {
+        "total_payload_bytes": 0,
+        "total_packets": 0,
+        "unclassified_payload_bytes": 0,
+        "mixed_batches": 0,
+        "mixed_payload_bytes": 0,
+        "categories": {category: _blank_rpc_category() for category in RPC_CATEGORIES},
+    }
+
+
+_rpc_state = {role: _blank_rpc_role() for role in ROLES}
 _lock = threading.Lock()
 _last_report_at = time.monotonic()
 _warned_roles: set[str] = set()
@@ -62,6 +142,100 @@ def _add(role: str, direction: str, size: int) -> None:
             return
         with _lock:
             _state[role][direction] += amount
+    except Exception:
+        pass
+
+
+def _rpc_category(request) -> str:
+    try:
+        name = type(request).__name__
+    except Exception:
+        return "other"
+    return _RPC_METHOD_CATEGORY.get(name, "other")
+
+
+def _remember_batch(sender, batch) -> None:
+    """Attach one outbound batch's request categories to its connection."""
+    try:
+        if not batch:
+            return
+        entries = batch if isinstance(batch, (list, tuple)) else [batch]
+        per_category: dict[str, list[int]] = {}
+        for entry in entries:
+            states = entry if isinstance(entry, (list, tuple)) else [entry]
+            for state in states:
+                request = getattr(state, "request", state)
+                category = _rpc_category(request)
+                try:
+                    plaintext = len(getattr(state, "data", b"") or b"")
+                except Exception:
+                    plaintext = 0
+                bucket = per_category.setdefault(category, [0, 0])
+                bucket[0] += 1
+                bucket[1] += plaintext
+        if not per_category:
+            return
+        connection = getattr(sender, "_connection", None)
+        if connection is None:
+            return
+        pending = getattr(connection, _PENDING_BATCH_ATTR, None)
+        if pending is None:
+            pending = collections.deque(maxlen=_MAX_PENDING_BATCHES)
+            setattr(connection, _PENDING_BATCH_ATTR, pending)
+        pending.append(
+            {category: (ops, plain) for category, (ops, plain) in per_category.items()}
+        )
+    except Exception:
+        pass
+
+
+def _record_sent_payload(role: str, payload_bytes: int, pending) -> None:
+    if role not in _rpc_state:
+        return
+    try:
+        amount = max(0, int(payload_bytes))
+        with _lock:
+            state = _rpc_state[role]
+            state["total_payload_bytes"] += amount
+            state["total_packets"] += 1
+            categories = state["categories"]
+            if not isinstance(pending, dict) or not pending:
+                state["unclassified_payload_bytes"] += amount
+                return
+            safe_pending: dict[str, tuple[int, int]] = {}
+            for category, value in pending.items():
+                name = category if category in categories else "other"
+                try:
+                    ops, plain = int(value[0]), int(value[1])
+                except Exception:
+                    ops, plain = 0, 0
+                current = safe_pending.get(name, (0, 0))
+                safe_pending[name] = (current[0] + max(0, ops), current[1] + max(0, plain))
+            if not safe_pending:
+                state["unclassified_payload_bytes"] += amount
+                return
+            for category, (ops, plain) in safe_pending.items():
+                bucket = categories[category]
+                bucket["operations"] += ops
+                bucket["plaintext_bytes"] += plain
+            if len(safe_pending) == 1:
+                category = next(iter(safe_pending))
+                categories[category]["exact_payload_bytes"] += amount
+                return
+            state["mixed_batches"] += 1
+            state["mixed_payload_bytes"] += amount
+            ordered = [category for category in RPC_CATEGORIES if category in safe_pending]
+            total_plain = sum(safe_pending[category][1] for category in ordered)
+            allocated = 0
+            for index, category in enumerate(ordered):
+                if index == len(ordered) - 1:
+                    share = amount - allocated
+                elif total_plain > 0:
+                    share = amount * safe_pending[category][1] // total_plain
+                else:
+                    share = amount // len(ordered)
+                allocated += share
+                categories[category]["estimated_payload_bytes"] += share
     except Exception:
         pass
 
@@ -184,6 +358,103 @@ def _wrap_streams(role: str, connection) -> None:
         pass
 
 
+def _wrap_send(role: str, connection) -> bool:
+    """Attribute each successful connection payload to its queued RPC batch."""
+    if connection is None:
+        return False
+    existing = getattr(connection, _RPC_SEND_MARKER, None)
+    if existing is not None:
+        return existing == role
+    original = getattr(connection, "send", None)
+    if not callable(original):
+        return False
+
+    async def counted_send(data):
+        try:
+            size = len(data)
+        except Exception:
+            size = 0
+        pending = None
+        try:
+            queue = getattr(connection, _PENDING_BATCH_ATTR, None)
+            if queue:
+                pending = queue.popleft()
+        except Exception:
+            pending = None
+        result = await original(data)
+        try:
+            _record_sent_payload(role, size, pending)
+        except Exception:
+            pass
+        return result
+
+    try:
+        connection.send = counted_send
+        setattr(connection, _RPC_SEND_MARKER, role)
+    except Exception:
+        try:
+            connection.send = original
+        except Exception:
+            pass
+        return False
+    return True
+
+
+def _instrument_sender(role: str, sender) -> bool:
+    """Wrap the existing sender's packer queue getter to label batches."""
+    if sender is None:
+        return False
+    existing = getattr(sender, _RPC_SENDER_MARKER, None)
+    if existing is not None:
+        return existing == role
+    queue = getattr(sender, "_send_queue", None)
+    getter = getattr(queue, "get", None)
+    if not callable(getter):
+        return False
+
+    async def counted_get(*args, **kwargs):
+        result = await getter(*args, **kwargs)
+        try:
+            if isinstance(result, (tuple, list)) and len(result) == 2 and result[0]:
+                _remember_batch(sender, result[0])
+        except Exception:
+            pass
+        return result
+
+    try:
+        queue.get = counted_get
+        setattr(sender, _RPC_SENDER_MARKER, role)
+    except Exception:
+        try:
+            queue.get = getter
+        except Exception:
+            pass
+        return False
+    return True
+
+
+def _wrap_exported_sender_factory(role: str, client) -> None:
+    if getattr(client, _RPC_EXPORTED_MARKER, None) is not None:
+        return
+    factory = getattr(client, "_create_exported_sender", None)
+    if not callable(factory):
+        return
+
+    async def counted_create(*args, **kwargs):
+        sender = await factory(*args, **kwargs)
+        try:
+            _instrument_sender(role, sender)
+        except Exception:
+            pass
+        return sender
+
+    try:
+        client._create_exported_sender = counted_create
+        setattr(client, _RPC_EXPORTED_MARKER, role)
+    except Exception:
+        pass
+
+
 def instrument_connection(role: str, connection) -> bool:
     """Instrument one existing Telethon connection without changing behavior.
 
@@ -218,6 +489,10 @@ def instrument_connection(role: str, connection) -> bool:
             pass
         return False
 
+    try:
+        _wrap_send(role, connection)
+    except Exception:
+        pass
     try:
         if getattr(connection, "_connected", False):
             _wrap_streams(role, connection)
@@ -290,8 +565,13 @@ def instrument_client(role: str, client) -> bool:
         _warn_client_wrap(role)
         return False
 
+    sender = getattr(client, "_sender", None)
     try:
-        sender_connection = getattr(getattr(client, "_sender", None), "_connection", None)
+        _instrument_sender(role, sender)
+    except Exception:
+        pass
+    try:
+        sender_connection = getattr(sender, "_connection", None)
         if sender_connection is not None:
             instrument_connection(role, sender_connection)
     except Exception:
@@ -299,6 +579,10 @@ def instrument_client(role: str, client) -> bool:
 
     try:
         _wrap_cdn_factory(role, client)
+    except Exception:
+        pass
+    try:
+        _wrap_exported_sender_factory(role, client)
     except Exception:
         pass
     return True
@@ -340,6 +624,67 @@ def _snapshot() -> dict:
         }
 
 
+def _rpc_snapshot() -> dict:
+    with _lock:
+        out = {}
+        for role in ROLES:
+            info = _rpc_state[role]
+            out[role] = {
+                "total_payload_bytes": info["total_payload_bytes"],
+                "total_packets": info["total_packets"],
+                "unclassified_payload_bytes": info["unclassified_payload_bytes"],
+                "mixed_batches": info["mixed_batches"],
+                "mixed_payload_bytes": info["mixed_payload_bytes"],
+                "categories": {
+                    category: dict(bucket)
+                    for category, bucket in info["categories"].items()
+                },
+            }
+        return out
+
+
+def _log_rpc_attribution(interval_s: float, snapshot: dict) -> None:
+    for role in ROLES:
+        info = snapshot.get(role) or {}
+        categories = info.get("categories") or {}
+        if not info.get("total_packets") and not any(
+            bucket.get("operations") for bucket in categories.values()
+        ):
+            continue
+        exact = sum(bucket.get("exact_payload_bytes", 0) for bucket in categories.values())
+        estimated = sum(
+            bucket.get("estimated_payload_bytes", 0) for bucket in categories.values()
+        )
+        parts = []
+        for category in RPC_CATEGORIES:
+            bucket = categories.get(category) or {}
+            if not any(bucket.values()):
+                continue
+            parts.append(
+                f"{category}:ops={bucket.get('operations', 0)},"
+                f"plaintext_bytes={bucket.get('plaintext_bytes', 0)},"
+                f"exact_payload_bytes={bucket.get('exact_payload_bytes', 0)},"
+                f"estimated_payload_bytes={bucket.get('estimated_payload_bytes', 0)}"
+            )
+        logger.info(
+            "TELETHON_RPC_ATTRIBUTION interval_s=%.1f role=%s "
+            "total_payload_bytes=%d total_packets=%d exact_payload_bytes=%d "
+            "estimated_payload_bytes=%d mixed_batches=%d mixed_payload_bytes=%d "
+            "unclassified_payload_bytes=%d categories=%s "
+            "note=encrypted_mtproto_payload_excludes_tcpfull_framing_tls_tcpip",
+            interval_s,
+            role,
+            info.get("total_payload_bytes", 0),
+            info.get("total_packets", 0),
+            exact,
+            estimated,
+            info.get("mixed_batches", 0),
+            info.get("mixed_payload_bytes", 0),
+            info.get("unclassified_payload_bytes", 0),
+            ";".join(parts) if parts else "-",
+        )
+
+
 def maybe_emit(now: float | None = None) -> dict | None:
     """Emit one bounded aggregate line when the five-minute interval is due.
 
@@ -358,9 +703,23 @@ def maybe_emit(now: float | None = None) -> dict | None:
             "self": dict(_state[ROLE_SELF]),
             "helper": dict(_state[ROLE_HELPER]),
         }
+        rpc_snapshot = {}
         for role in ROLES:
             _state[role]["outbound_bytes"] = 0
             _state[role]["inbound_bytes"] = 0
+            info = _rpc_state[role]
+            rpc_snapshot[role] = {
+                "total_payload_bytes": info["total_payload_bytes"],
+                "total_packets": info["total_packets"],
+                "unclassified_payload_bytes": info["unclassified_payload_bytes"],
+                "mixed_batches": info["mixed_batches"],
+                "mixed_payload_bytes": info["mixed_payload_bytes"],
+                "categories": {
+                    category: dict(bucket)
+                    for category, bucket in info["categories"].items()
+                },
+            }
+            _rpc_state[role] = _blank_rpc_role()
         _last_report_at = current
 
     outbound = sum(snapshot[role]["outbound_bytes"] for role in ROLES)
@@ -382,6 +741,8 @@ def maybe_emit(now: float | None = None) -> dict | None:
         snapshot[ROLE_HELPER]["outbound_bytes"],
         snapshot[ROLE_HELPER]["inbound_bytes"],
     )
+    snapshot["rpc"] = rpc_snapshot
+    _log_rpc_attribution(elapsed, rpc_snapshot)
     return snapshot
 
 
@@ -392,5 +753,6 @@ def _reset() -> None:
         for role in ROLES:
             _state[role]["outbound_bytes"] = 0
             _state[role]["inbound_bytes"] = 0
+            _rpc_state[role] = _blank_rpc_role()
         _last_report_at = time.monotonic()
     _warned_roles.clear()

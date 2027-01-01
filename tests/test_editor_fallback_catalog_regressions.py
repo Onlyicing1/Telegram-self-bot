@@ -201,6 +201,10 @@ class _FakeUpdateQuery:
         self.single = True
         return self
 
+    def limit(self, value):
+        self.limit_value = value
+        return self
+
     def execute(self):
         rows = self.client.rows[self.table_name]
         matches = [

@@ -53,6 +53,12 @@ _CACHE_TTL = 300  # 5 minutes
 _cache: dict[str, Any] = {"timestamp": 0.0, "results": []}
 _validate_lock = asyncio.Lock()
 
+# A confirmed probe 429 is remembered briefly so an immediately following
+# refresh of the SAME provider reuses its Retry-After state instead of issuing
+# a second /models request. Consumed once by the refresh flow.
+_PROBE_RATE_LIMIT_TTL_SECONDS = 300.0
+_probe_rate_limits: dict[str, dict[str, Any]] = {}
+
 #: HTTP statuses that genuinely mean "this key is rejected". Every other
 #: probe outcome (redirect, rate limit, server error, timeout, connection
 #: error) is an availability/transport failure — never an invalid key — and
@@ -372,7 +378,9 @@ def _scan_provider(p: dict[str, Any]) -> ProviderStatus:
     )
 
 
-async def _validate_provider(status: ProviderStatus) -> ProviderStatus:
+async def _validate_provider(
+    status: ProviderStatus, *, record_rate_limit: bool = False
+) -> ProviderStatus:
     """Make a lightweight API call to validate the API key."""
     if not status.has_key:
         return status
@@ -405,8 +413,22 @@ async def _validate_provider(status: ProviderStatus) -> ProviderStatus:
             **egress.async_client_kwargs("ai_discovery", status.name),
         ) as client:
             resp = await client.get(url, headers=headers, params=params)
+        if record_rate_limit:
+            if resp.status_code == 429:
+                from backend.ai.model_discovery import _parse_retry_after
+                raw_headers = getattr(resp, "headers", None)
+                retry_header = raw_headers.get("retry-after") if hasattr(raw_headers, "get") else None
+                _probe_rate_limits[status.name] = {
+                    "http_status": 429,
+                    "retry_after": _parse_retry_after(retry_header),
+                    "recorded_at": time.monotonic(),
+                }
+            else:
+                _probe_rate_limits.pop(status.name, None)
         return _classify_probe(status, resp.status_code, url)
     except Exception as exc:
+        if record_rate_limit:
+            _probe_rate_limits.pop(status.name, None)
         # A transport failure (timeout, connection error, ...) says nothing
         # about the key: the provider stays configured and selectable.
         _trace_probe(
@@ -551,10 +573,30 @@ async def probe_provider(name: str) -> ProviderStatus | None:
     info = get_provider_info(name)
     if info is None:
         return None
+    _probe_rate_limits.pop(name, None)
     status = _scan_provider(info)
     if not status.has_key:
         return status
-    return await _validate_provider(status)
+    return await _validate_provider(status, record_rate_limit=True)
+
+
+def consume_probe_rate_limit(name: str) -> dict[str, Any] | None:
+    """Take the recent probe 429 result for one provider, if any."""
+    entry = _probe_rate_limits.pop(name, None)
+    if not isinstance(entry, dict):
+        return None
+    recorded_at = float(entry.get("recorded_at") or 0.0)
+    if time.monotonic() - recorded_at > _PROBE_RATE_LIMIT_TTL_SECONDS:
+        return None
+    return {
+        "http_status": entry.get("http_status", 429),
+        "retry_after": entry.get("retry_after"),
+    }
+
+
+def clear_probe_rate_limit(name: str) -> None:
+    """Drop any remembered probe 429 for one provider."""
+    _probe_rate_limits.pop(name, None)
 
 
 def get_provider_info(name: str) -> dict[str, Any] | None:

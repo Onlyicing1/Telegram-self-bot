@@ -26,6 +26,8 @@ from typing import Any
 
 import httpx
 
+from backend.observability import egress_attribution as egress
+
 logger = logging.getLogger(__name__)
 
 ENABLE_ENV = "RENDER_BANDWIDTH_SOURCES_DIAGNOSTIC"
@@ -351,7 +353,10 @@ async def _fetch(api_key: str, params: dict[str, str]) -> tuple[int | None, Any,
         "Accept": "application/json",
     }
     status: int | None = None
-    async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+    async with httpx.AsyncClient(
+        timeout=_TIMEOUT,
+        **egress.async_client_kwargs(egress.RENDER_API, "render"),
+    ) as client:
         async with client.stream(
             "GET", _API_URL, params=params, headers=headers
         ) as response:
