@@ -12,7 +12,8 @@ Contract under test:
 - an idle wake (no active task) reads the hint once and skips the due query;
 - a due boundary still runs the query and executes the task at its boundary;
 - a due wake that advanced a boundary refreshes the hint before the sleep;
-- retry processing is never skipped, even while the boundary is ahead;
+- retry processing is never skipped when a retry is due, even while the
+  boundary is ahead (an idle retry hint now skips only the empty query);
 - a hint read failure falls back to the query (never hides due work);
 - the in-memory hint includes a boundary that is already due.
 """
@@ -187,24 +188,23 @@ async def test_a_hint_failure_falls_back_to_the_due_task_query():
 
 
 @pytest.mark.asyncio
-@pytest.mark.asyncio
-async def test_a_future_boundary_wake_costs_two_reads():
+async def test_a_future_boundary_wake_costs_one_read():
     repo = _CountingRepo()
     await repo.create_task(OWNER, task_data())
     scheduler = TaskScheduler(repo, OWNER)
 
     reads = await _wake_reads(scheduler, repo, BASE)
-    assert reads == {"retries": 1, "hint": 1, "due": 0}
+    assert reads == {"retries": 0, "hint": 1, "due": 0}
 
 
 @pytest.mark.asyncio
-async def test_an_idle_wake_with_no_task_costs_two_reads():
+async def test_an_idle_wake_with_no_task_costs_one_read():
     repo = _CountingRepo()
     scheduler = TaskScheduler(repo, OWNER)
 
     reads = await _wake_reads(scheduler, repo, BASE)
-    assert reads == {"retries": 1, "hint": 1, "due": 0}
-    assert repo.total == 2, "an idle wake must not re-read the hint or query due tasks"
+    assert reads == {"retries": 0, "hint": 1, "due": 0}
+    assert repo.total == 1, "an idle wake must not query due retries/tasks or re-read the hint"
     assert await scheduler._sleep_seconds() == WAKE_INTERVAL_SECONDS
 
 

@@ -102,7 +102,7 @@ async def test_consecutive_wake_cycles_reuse_cached_hint(labels):
         if query.table_name == "ai_tasks" and query.operation == "select"
     ]
     assert len(hint_queries) == 1
-    assert labels.count("scheduler_wake") == 4  # 3 retry reads + 1 hint read
+    assert labels.count("scheduler_wake") == 2  # 1 retry-hint read + 1 task-hint read
 
 
 async def test_cache_expiry_forces_a_fresh_durable_read(labels, clock):

@@ -221,6 +221,15 @@ _EVENT_EMPTY_CACHE_MAX_OWNERS = 32
 # in-flight fill. Only successful, healthy durable reads are stored.
 _NEXT_RUN_HINT_CACHE_TTL_SECONDS = 300.0
 _NEXT_RUN_HINT_CACHE_MAX_OWNERS = 32
+# Bounded owner-scoped retry-hint cache and negative waiting-answer cache.
+# Both are invalidated write-through by every occurrence mutation that can
+# change retry_pending/waiting_answer rows, and an in-flight fill is cancelled
+# by the shared per-owner generation token. Only healthy durable answers are
+# cached; a degraded/failed read stays unknown so no due work is hidden.
+_RETRY_HINT_CACHE_TTL_SECONDS = 300.0
+_RETRY_HINT_CACHE_MAX_OWNERS = 32
+_WAITING_ANSWER_EMPTY_TTL_SECONDS = 300.0
+_WAITING_ANSWER_EMPTY_MAX_OWNERS = 32
 
 
 class LocalResourceCooldown(RuntimeError):
@@ -704,6 +713,13 @@ class TaskRepository:
     async def list_occurrences(self, owner_id, task_id=None, limit=100): raise NotImplementedError
     async def list_recoverable_occurrences(self, owner_id, limit=100): raise NotImplementedError
     async def list_due_retry_occurrences(self, owner_id, now, limit=10): raise NotImplementedError
+    async def retry_hint_state(self, owner_id):
+        """``(hint, known)`` for repositories without a state-aware read.
+
+        Unknown keeps the scheduler's due-retry query intact; a repository
+        that can prove the earliest retry_pending instant overrides this.
+        """
+        return None, False
     async def list_waiting_answer_occurrences(self, owner_id, limit=10): raise NotImplementedError
     async def resume_waiting_for_answer(
         self, owner_id, task_id, occurrence_key, *, answer, answer_metadata
@@ -1004,6 +1020,9 @@ class InMemoryTaskRepository(TaskRepository):
     async def list_recoverable_occurrences(self, owner_id, limit=100): return [_copy(r) for r in self._occurrences.values() if r.owner_id==owner_id and r.status in {"claimed","running","interrupted"}][:max(0,limit)]
     async def list_due_retry_occurrences(self, owner_id, now, limit=10):
         ref=_parse_dt(now); return sorted([_copy(r) for r in self._occurrences.values() if r.owner_id==owner_id and r.status=="retry_pending" and r.retry_at is not None and r.retry_at<=ref], key=lambda r:(r.retry_at,r.id))[:max(0,limit)]
+    async def retry_hint_state(self, owner_id):
+        pending=[r.retry_at for r in self._occurrences.values() if r.owner_id==owner_id and r.status=="retry_pending" and r.retry_at is not None]
+        return (min(pending) if pending else None), True
     async def list_waiting_answer_occurrences(self, owner_id, limit=10):
         """The owner's occurrences parked on an open question (order-stable)."""
         return sorted([_copy(r) for r in self._occurrences.values() if r.owner_id==owner_id and r.status==WAITING_ANSWER_STATUS], key=lambda r:(r.updated_at,r.id))[:max(0,limit)]
@@ -1123,6 +1142,12 @@ class SupabaseTaskRepository(TaskRepository):
         self._next_run_hint_cache={}
         self._next_run_hint_generation={}
         self._next_run_hint_generation_seq=0
+        # Owner-scoped retry-hint cache and waiting-answer negative cache,
+        # sharing one per-owner generation token for in-flight fill safety.
+        self._retry_hint_cache={}
+        self._waiting_answer_empty_until={}
+        self._occurrence_cache_generation={}
+        self._occurrence_cache_generation_seq=0
     @property
     def fallback_active(self) -> bool:
         """True when the most recent Supabase operation degraded to memory.
@@ -1218,6 +1243,62 @@ class SupabaseTaskRepository(TaskRepository):
             while len(self._next_run_hint_cache) >= _NEXT_RUN_HINT_CACHE_MAX_OWNERS:
                 self._next_run_hint_cache.pop(next(iter(self._next_run_hint_cache)), None)
         self._next_run_hint_cache[owner_id] = (now + _NEXT_RUN_HINT_CACHE_TTL_SECONDS, hint)
+    def _bump_occurrence_cache_generation(self, owner_id: int) -> None:
+        owner_id=int(owner_id)
+        self._occurrence_cache_generation_seq+=1
+        self._occurrence_cache_generation[owner_id]=self._occurrence_cache_generation_seq
+        while len(self._occurrence_cache_generation)>_NEXT_RUN_HINT_CACHE_MAX_OWNERS:
+            oldest=next(iter(self._occurrence_cache_generation))
+            if oldest==owner_id: break
+            self._occurrence_cache_generation.pop(oldest,None)
+    def _invalidate_retry_hint(self, owner_id: int) -> None:
+        self._retry_hint_cache.pop(int(owner_id),None)
+        self._bump_occurrence_cache_generation(owner_id)
+    def _invalidate_waiting_answer_empty(self, owner_id: int) -> None:
+        self._waiting_answer_empty_until.pop(int(owner_id),None)
+        self._bump_occurrence_cache_generation(owner_id)
+    def _invalidate_occurrence_caches(self, owner_id: int) -> None:
+        owner_id=int(owner_id)
+        self._retry_hint_cache.pop(owner_id,None)
+        self._waiting_answer_empty_until.pop(owner_id,None)
+        self._bump_occurrence_cache_generation(owner_id)
+    def _retry_hint_cached(self, owner_id: int):
+        if self._fallback_active or self._in_local_resource_cooldown():
+            return False,None
+        owner_id=int(owner_id)
+        entry=self._retry_hint_cache.get(owner_id)
+        if entry is None: return False,None
+        deadline,hint=entry
+        if time.monotonic()>=deadline:
+            self._retry_hint_cache.pop(owner_id,None)
+            return False,None
+        return True,hint
+    def _remember_retry_hint(self, owner_id: int, generation: int, hint) -> None:
+        owner_id=int(owner_id)
+        if generation!=self._occurrence_cache_generation.get(owner_id,0): return
+        if self._fallback_active or self._in_local_resource_cooldown(): return
+        now=time.monotonic()
+        if owner_id not in self._retry_hint_cache and len(self._retry_hint_cache)>=_RETRY_HINT_CACHE_MAX_OWNERS:
+            for key in [k for k,(deadline,_hint) in self._retry_hint_cache.items() if deadline<=now]:
+                self._retry_hint_cache.pop(key,None)
+            while len(self._retry_hint_cache)>=_RETRY_HINT_CACHE_MAX_OWNERS:
+                self._retry_hint_cache.pop(next(iter(self._retry_hint_cache)),None)
+        self._retry_hint_cache[owner_id]=(now+_RETRY_HINT_CACHE_TTL_SECONDS,hint)
+    def _waiting_answer_negatively_cached(self, owner_id: int) -> bool:
+        if self._fallback_active or self._in_local_resource_cooldown(): return False
+        deadline=self._waiting_answer_empty_until.get(int(owner_id))
+        return deadline is not None and time.monotonic()<deadline
+    def _remember_empty_waiting_answers(self, owner_id: int, generation: int) -> None:
+        owner_id=int(owner_id)
+        if generation!=self._occurrence_cache_generation.get(owner_id,0): return
+        if self._fallback_active or self._in_local_resource_cooldown(): return
+        now=time.monotonic()
+        if owner_id not in self._waiting_answer_empty_until and len(self._waiting_answer_empty_until)>=_WAITING_ANSWER_EMPTY_MAX_OWNERS:
+            for key in [k for k,deadline in self._waiting_answer_empty_until.items() if deadline<=now]:
+                self._waiting_answer_empty_until.pop(key,None)
+            while len(self._waiting_answer_empty_until)>=_WAITING_ANSWER_EMPTY_MAX_OWNERS:
+                self._waiting_answer_empty_until.pop(next(iter(self._waiting_answer_empty_until)),None)
+        self._waiting_answer_empty_until[owner_id]=now+_WAITING_ANSWER_EMPTY_TTL_SECONDS
     def _mark_fallback(self, exc=None) -> None:
         """Enter the degraded state with a TRUTHFUL reason.
 
@@ -1483,7 +1564,7 @@ class SupabaseTaskRepository(TaskRepository):
             return record
     async def get_task(self, owner_id, task_id):
         try:
-            result=await self._run(lambda:self._client.table("ai_tasks").select("*").eq("id",task_id).eq("owner_id",owner_id).maybe_single().execute())
+            result=await self._run(lambda:self._client.table("ai_tasks").select("*").eq("id",task_id).eq("owner_id",owner_id).limit(1).execute())
         except asyncio.CancelledError:raise
         except Exception as exc:
             self._degrade("Supabase task read failed; using fallback: %s",exc)
@@ -1553,6 +1634,31 @@ class SupabaseTaskRepository(TaskRepository):
         """
         hint,_known=await self.next_run_hint_state(owner_id)
         return hint
+    async def retry_hint_state(self, owner_id):
+        """Earliest retry_pending instant plus whether the read is trustworthy.
+
+        Successful healthy durable answers are cached per owner for a bounded
+        window so idle scheduler wakes skip the due-retry query entirely. A
+        failed/ambiguous read is unknown and never hides a due retry.
+        """
+        owner_id=int(owner_id)
+        cached,hint=self._retry_hint_cached(owner_id)
+        if cached: return hint,True
+        generation=self._occurrence_cache_generation.get(owner_id,0)
+        try:
+            result=await self._run(lambda:self._client.table("ai_task_occurrences").select("retry_at").eq("owner_id",owner_id).eq("status","retry_pending").order("retry_at").limit(1).execute(),label="scheduler_wake")
+        except asyncio.CancelledError:raise
+        except Exception:return None,False
+        rows=getattr(result,"data",None) or []
+        if not rows:
+            self._remember_retry_hint(owner_id,generation,None)
+            return None,True
+        raw=rows[0].get("retry_at")
+        hint=_parse_dt(raw)
+        if hint is None and raw is not None:
+            return None,False
+        self._remember_retry_hint(owner_id,generation,hint)
+        return hint,True
     async def discard_unstarted_occurrences(self, owner_id, task_id, reference):
         """Delete the task's future, never-started occurrences (edit path)."""
         try:
@@ -1655,7 +1761,7 @@ class SupabaseTaskRepository(TaskRepository):
         failure is never reported as a durable deletion.
         """
         try:
-            result=await self._run_checked(lambda:self._client.table("ai_tasks").select("*").eq("id",task_id).eq("owner_id",owner_id).maybe_single().execute())
+            result=await self._run_checked(lambda:self._client.table("ai_tasks").select("*").eq("id",task_id).eq("owner_id",owner_id).limit(1).execute())
             row=getattr(result,"data",None)
             record=_task_from_row(row[0] if isinstance(row,list) else row) if row else None
         except asyncio.CancelledError:raise
@@ -1665,6 +1771,7 @@ class SupabaseTaskRepository(TaskRepository):
             if result.deleted:
                 self._invalidate_event_tasks(owner_id)
                 self._invalidate_next_run_hint(owner_id)
+                self._invalidate_occurrence_caches(owner_id)
             return self._annotate_deletion(result)
         if record is None:
             self._mark_supabase_ok()
@@ -1682,9 +1789,11 @@ class SupabaseTaskRepository(TaskRepository):
             if result.deleted:
                 self._invalidate_event_tasks(owner_id)
                 self._invalidate_next_run_hint(owner_id)
+                self._invalidate_occurrence_caches(owner_id)
             return self._annotate_deletion(result)
         rows=getattr(deleted,"data",None)
         self._mark_supabase_ok()
+        self._invalidate_occurrence_caches(owner_id)
         if rows:
             self._invalidate_event_tasks(owner_id)
             self._invalidate_next_run_hint(owner_id)
@@ -1708,6 +1817,7 @@ class SupabaseTaskRepository(TaskRepository):
             result=await self._run(lambda:self._client.table("ai_task_occurrences").insert(payload).execute());row=getattr(result,"data",None)
             if not row:raise RuntimeError("Supabase occurrence insert returned no row")
             self._mark_supabase_ok()
+            self._invalidate_occurrence_caches(owner_id)
             record = _occurrence_from_row(row[0] if isinstance(row,list) else row)
             occurrence_trace(
                 "occurrence_persist_result", outcome="created",
@@ -1721,6 +1831,7 @@ class SupabaseTaskRepository(TaskRepository):
             if _is_duplicate_key_error(exc):
                 existing=await self.get_occurrence(owner_id,payload["task_id"],payload["occurrence_key"])
                 if existing is not None:
+                    self._invalidate_occurrence_caches(owner_id)
                     occurrence_trace(
                         "occurrence_persist_result", outcome="already_exists",
                         status=existing.status, attempt=existing.attempt,
@@ -1731,13 +1842,15 @@ class SupabaseTaskRepository(TaskRepository):
                 "operation=create_occurrence exception=%s",
                 exc,
             )
-            return await self._fallback_for(
+            created=await self._fallback_for(
                 "create_occurrence",
                 lambda: self._fallback.create_occurrence(owner_id,data),
             )
+            self._invalidate_occurrence_caches(owner_id)
+            return created
     async def get_occurrence(self, owner_id, task_id, occurrence_key):
         try:
-            result=await self._run(lambda:self._client.table("ai_task_occurrences").select("*").eq("task_id",task_id).eq("occurrence_key",occurrence_key).eq("owner_id",owner_id).maybe_single().execute())
+            result=await self._run(lambda:self._client.table("ai_task_occurrences").select("*").eq("task_id",task_id).eq("occurrence_key",occurrence_key).eq("owner_id",owner_id).limit(1).execute())
         except asyncio.CancelledError:raise
         except Exception as exc:
             self._degrade("Supabase occurrence read failed; using fallback: %s",exc)
@@ -1782,15 +1895,22 @@ class SupabaseTaskRepository(TaskRepository):
         except asyncio.CancelledError:raise
         except Exception as exc:
             self._degrade("Supabase retry query failed; using fallback: %s",exc)
-            return await self._fallback_for(
+            due=await self._fallback_for(
                 "list_due_retry_occurrences",
                 lambda: self._fallback.list_due_retry_occurrences(owner_id,now,limit),
                 result_kind="rows",
             )
+            self._invalidate_retry_hint(owner_id)
+            return due
         self._mark_supabase_ok()
+        self._invalidate_retry_hint(owner_id)
         return _map_rows(getattr(result,"data",None),_occurrence_from_row,"list_due_retry_occurrences")
     async def list_waiting_answer_occurrences(self, owner_id, limit=10):
         """The owner's parked questions (oldest first); degrades to the fallback."""
+        owner_id=int(owner_id)
+        if self._waiting_answer_negatively_cached(owner_id):
+            return []
+        generation=self._occurrence_cache_generation.get(owner_id,0)
         try:
             result=await self._run(lambda:self._client.table("ai_task_occurrences").select("*").eq("owner_id",owner_id).eq("status",WAITING_ANSWER_STATUS).order("updated_at").limit(limit).execute())
         except asyncio.CancelledError:raise
@@ -1802,7 +1922,12 @@ class SupabaseTaskRepository(TaskRepository):
                 result_kind="rows",
             )
         self._mark_supabase_ok()
-        return _map_rows(getattr(result,"data",None),_occurrence_from_row,"list_waiting_answer_occurrences")
+        records=_map_rows(getattr(result,"data",None),_occurrence_from_row,"list_waiting_answer_occurrences")
+        if records:
+            self._invalidate_waiting_answer_empty(owner_id)
+        else:
+            self._remember_empty_waiting_answers(owner_id,generation)
+        return records
     async def claim_occurrence(self, owner_id, task_id, occurrence_key, *, occurrence=None):
         current=(
             await self.get_occurrence(owner_id,task_id,occurrence_key)
@@ -1812,13 +1937,15 @@ class SupabaseTaskRepository(TaskRepository):
         if not current or current.status not in {"claimed","retry_pending","interrupted"}:return None
         now=_now().isoformat()
         try:
-            result=await self._run(lambda:self._client.table("ai_task_occurrences").update({"status":"running","claimed_at":current.claimed_at.isoformat() if current.claimed_at else now,"started_at":now,"updated_at":now}).eq("task_id",task_id).eq("occurrence_key",occurrence_key).eq("owner_id",owner_id).eq("status",current.status).execute());row=getattr(result,"data",None);self._mark_supabase_ok();return _occurrence_from_row(row[0] if isinstance(row,list) else row) if row else None
+            result=await self._run(lambda:self._client.table("ai_task_occurrences").update({"status":"running","claimed_at":current.claimed_at.isoformat() if current.claimed_at else now,"started_at":now,"updated_at":now}).eq("task_id",task_id).eq("occurrence_key",occurrence_key).eq("owner_id",owner_id).eq("status",current.status).execute());row=getattr(result,"data",None);self._mark_supabase_ok();self._invalidate_occurrence_caches(owner_id);return _occurrence_from_row(row[0] if isinstance(row,list) else row) if row else None
         except Exception as exc:
             self._degrade("Supabase occurrence claim failed; using fallback: %s",exc)
-            return await self._fallback_for(
+            claimed=await self._fallback_for(
                 "claim_occurrence",
                 lambda: self._fallback.claim_occurrence(owner_id,task_id,occurrence_key),
             )
+            self._invalidate_occurrence_caches(owner_id)
+            return claimed
     async def _occurrence_transition_write(self, owner_id, task_id, occurrence_key, current_status, outgoing):
         """One CAS update: only the row still in ``current_status`` may move."""
         return await self._run(lambda:self._client.table("ai_task_occurrences").update(outgoing).eq("task_id",task_id).eq("occurrence_key",occurrence_key).eq("owner_id",owner_id).eq("status",current_status).execute())
@@ -1861,13 +1988,15 @@ class SupabaseTaskRepository(TaskRepository):
                         )
             if result is None:
                 self._degrade("Supabase occurrence transition failed; using fallback: %s",exc)
-                return await self._fallback_for(
+                moved=await self._fallback_for(
                     "transition_occurrence",
                     lambda: self._fallback.transition_occurrence(
                         owner_id,task_id,occurrence_key,status,**updates
                     ),
                 )
-        row=getattr(result,"data",None);self._mark_supabase_ok();return _occurrence_from_row(row[0] if isinstance(row,list) else row) if row else None
+                self._invalidate_occurrence_caches(owner_id)
+                return moved
+        row=getattr(result,"data",None);self._mark_supabase_ok();self._invalidate_occurrence_caches(owner_id);return _occurrence_from_row(row[0] if isinstance(row,list) else row) if row else None
     async def resume_waiting_for_answer(self, owner_id, task_id, occurrence_key, *, answer, answer_metadata):
         """The ONE resume edge for a parked question: ONE CAS write consumes it.
 
@@ -1888,17 +2017,19 @@ class SupabaseTaskRepository(TaskRepository):
         outgoing={k:_serialize(v) for k,v in answer_metadata.items()}
         outgoing["error_metadata"]={};outgoing["status"]="retry_pending";outgoing["retry_at"]=now;outgoing["finished_at"]=None;outgoing["updated_at"]=now
         try:
-            result=await self._run(lambda:self._client.table("ai_task_occurrences").update(outgoing).eq("task_id",task_id).eq("occurrence_key",occurrence_key).eq("owner_id",owner_id).eq("status",WAITING_ANSWER_STATUS).execute());row=getattr(result,"data",None);self._mark_supabase_ok();return _occurrence_from_row(row[0] if isinstance(row,list) else row) if row else None
+            result=await self._run(lambda:self._client.table("ai_task_occurrences").update(outgoing).eq("task_id",task_id).eq("occurrence_key",occurrence_key).eq("owner_id",owner_id).eq("status",WAITING_ANSWER_STATUS).execute());row=getattr(result,"data",None);self._mark_supabase_ok();self._invalidate_occurrence_caches(owner_id);return _occurrence_from_row(row[0] if isinstance(row,list) else row) if row else None
         except asyncio.CancelledError:raise
         except Exception as exc:
             self._degrade("Supabase answer-resume failed; using fallback: %s",exc)
-            return await self._fallback_for(
+            resumed=await self._fallback_for(
                 "resume_waiting_for_answer",
                 lambda: self._fallback.resume_waiting_for_answer(
                     owner_id,task_id,occurrence_key,
                     answer=answer,answer_metadata=answer_metadata,
                 ),
             )
+            self._invalidate_occurrence_caches(owner_id)
+            return resumed
 
     def _step_payload(self, owner_id, payload):
         value={**payload,"owner_id":owner_id};_validate_step_input(value);return {k:_serialize(v) for k,v in value.items() if k not in {"id","created_at","updated_at"}}

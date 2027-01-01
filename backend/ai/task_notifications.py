@@ -66,10 +66,10 @@ class TaskOutcomeNotifier:
                 task_id, occurrence_key, expected_status,
             )
             return False
-        occurrence = await self.repository.get_occurrence(self.owner_id, task_id, occurrence_key)
-        if occurrence is None or occurrence.status != expected_status:
-            return False
         if not trusted:
+            # Prove the task opt-in BEFORE reading the occurrence: a task that
+            # never opted into outcome notifications cannot change that answer
+            # by the occurrence's status, and the retry path holds no task row.
             task = await self.repository.get_task(self.owner_id, task_id)
             if task is None:
                 return False
@@ -79,6 +79,9 @@ class TaskOutcomeNotifier:
                     task_id, occurrence_key, expected_status,
                 )
                 return False
+        occurrence = await self.repository.get_occurrence(self.owner_id, task_id, occurrence_key)
+        if occurrence is None or occurrence.status != expected_status:
+            return False
         message = self._message(occurrence)
         return await self.notifications.send(TaskNotification(
             owner_id=self.owner_id,

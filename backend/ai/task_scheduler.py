@@ -331,7 +331,33 @@ class TaskScheduler:
         results = await asyncio.gather(*(_one(item) for item in occurrences))
         return sum(1 for item in results if item)
 
+    async def _retry_hint_state(self) -> tuple[datetime | None, bool]:
+        """``(earliest_retry_at, known)`` for the due-retry discovery query.
+
+        ``known=False`` keeps the due-retry query intact; ``known=True`` with
+        ``None`` proves no retry_pending occurrence exists, and a future hint
+        proves none is due yet. A due hint (or an unreadable one) still runs
+        the authoritative query and the existing claim CAS.
+        """
+        try:
+            getter = getattr(self.repository, "retry_hint_state", None)
+            if callable(getter):
+                hint, known = await getter(self.owner_id)
+                return hint, bool(known)
+            return None, False
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None, False
+
     async def _run_due_retries(self, reference: datetime) -> int:
+        retry_hint, retry_known = await self._retry_hint_state()
+        if retry_known:
+            try:
+                if retry_hint is None or retry_hint > reference:
+                    return 0
+            except TypeError:
+                pass
         due = await self.repository.list_due_retry_occurrences(
             self.owner_id, reference, MAX_RETRIES_PER_WAKE
         )
