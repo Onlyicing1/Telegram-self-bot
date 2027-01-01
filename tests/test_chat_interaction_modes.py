@@ -675,10 +675,10 @@ async def test_register_persists_before_inline_panel_and_original_delete(
     )
     assert handle is not None
     events = _state.events
-    first_register_write = events.index(f"write:{chat_interaction.DOCUMENT_KEY}")
+    handoff_write = events.index(f"write:{chat_interaction.DOCUMENT_KEY}")
     inline_send = events.index("inline_panel_send")
     delete_original = events.index("delete_original")
-    assert first_register_write < inline_send < delete_original
+    assert inline_send < handoff_write < delete_original
     assert client.deleted == [(CHAT, [MSG])]
     assert handle.original_deleted is True
     assert helper.sent == [], "Replace must not use direct Helper channel sending"
@@ -709,8 +709,10 @@ async def test_replace_registration_failure_keeps_original_prompt(
         event=_Event(), client=client,
     )
     assert handle is None
-    assert client.inline_sent == []
-    assert client.deleted == []
+    # The handoff write failed, so the panel is removed and the original stays.
+    assert len(client.inline_sent) == 1
+    assert client.deleted == [(CHAT, [client.inline_sent[0]["id"]])]
+    assert (CHAT, [MSG]) not in client.deleted
     assert chat_interaction.DOCUMENT_KEY not in _state.docs
 
 
@@ -720,13 +722,13 @@ async def test_replace_handoff_persist_failure_keeps_original(
 ):
     client = _SelfClient(_state.events)
 
-    # Registration write succeeds; the next write (inline handoff) fails.
+    # The handoff write fails; the next attempt may retain a compact failure.
     real_write = _state.write
     calls = {"count": 0}
 
     async def flaky_write(key, value):
         calls["count"] += 1
-        if calls["count"] > 1:
+        if calls["count"] == 1:
             return False
         return await real_write(key, value)
 
@@ -740,11 +742,12 @@ async def test_replace_handoff_persist_failure_keeps_original(
     assert len(client.inline_sent) == 1
     assert client.deleted == [(CHAT, [client.inline_sent[0]["id"]])]
     assert (CHAT, [MSG]) not in client.deleted
-    # The registered record still holds the full prompt.
+    # Only the compact failure summary is retained for diagnosis.
     parsed = json.loads(_state.docs[chat_interaction.DOCUMENT_KEY])
     records = list(parsed["requests"].values())
     assert records[0]["prompt"] == PROMPT
-    assert records[0]["status"] == "registered"
+    assert records[0]["status"] == "failed"
+    assert records[0]["helper_message_ids"] == []
 
 
 @pytest.mark.asyncio

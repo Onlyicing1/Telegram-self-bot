@@ -559,3 +559,119 @@ production savings.
 - Delivery uses the established forward-only Git workflow; final commit,
   push status, remote ancestry and clean-worktree checks are reported in the
   final delivery message.
+
+## 16. AI interaction request retention policy replacement (2027-01-01)
+
+### 16.1 Base and verified root cause
+
+- Base: clean local `main` at `0037863`, fast-forwarded to the latest
+  `origin/main` `4299dc83f8f862574b4bdc39fc3271ec3d430f28` before editing.
+- `backend/ai/chat_interaction.py` kept up to 100 interaction records in the
+  single `ai_chat_interaction_requests:v1` JSON document. Its `_prune()` kept
+  terminal records (`completed`, `failed`, `closed`) as recent history, with
+  full prompts and response payloads, until the 100-record cap displaced them.
+- Every lifecycle checkpoint (`register_request`, `helper_sent`, `delivering`,
+  terminal update, follow-up update, close) rewrote the complete document.
+  With 99 historical completed records, every Replace write serialized the
+  entire history again. This is the verified write-amplification cause:
+  unchanged historical records were resent on every transition of an
+  unrelated request.
+- The previously added lossless alias compaction helped the size of one
+  record, but did not remove terminal history, bound failure count or payload
+  size, or reduce the number of full-document checkpoints.
+
+### 16.2 Policy and implementation changes
+
+- Active statuses (`registered`, `edit_ready`, `helper_sent`, `running`,
+  `delivering`, and unknown future statuses) are never pruned. Their full
+  bounded state remains durable for restart recovery.
+- `completed` history is bounded to the single latest interaction so the
+  visible response's Sources / Continue Search / Answer Is Wrong / Chat mode /
+  Dismiss controls keep working. Older completed records are deleted on the
+  next write.
+- `closed` records are deleted from storage immediately. A bounded in-memory
+  tombstone (32 entries, not persisted, minimum fields only) preserves
+  idempotent duplicate Dismiss and the existing closed-follow-up notice during
+  the running process. After restart a deleted record uses the existing
+  "no longer available" path.
+- `failed` records are bounded to `MAX_FAILURE_SUMMARIES = 10` newest summaries.
+  Each stored summary is compacted to diagnostic/recovery fields only, with
+  bounded text (`FAILURE_PROMPT_LIMIT = 512`, `FAILURE_RESPONSE_LIMIT = 2048`,
+  `FAILURE_COMPANION_LIMIT = 512`), at most four sources, and a serialized
+  byte ceiling `MAX_FAILURE_SUMMARY_BYTES = 4096` enforced for both storage and
+  reloaded in-memory summaries. Legacy oversized failures and excess terminal
+  history are normalized on load without a write; the next legitimate write
+  persists the compact document.
+- Replace registration now uses an in-memory pending record visible to the
+  inline builder and makes one durable handoff write after the panel exists
+  and before the original message is deleted. The redundant persisted
+  `registered` checkpoint is removed: normal completion is now three writes
+  (`helper_sent`, `delivering`, `completed`). If the handoff write fails, the
+  panel is deleted, the original message stays, and only a compact failure
+  summary is attempted. The answer-bearing `delivering` checkpoint remains
+  before the final edit, and the completion/failure checkpoint remains after
+  it, preserving interrupted-edit and restart recovery.
+- Existing lock, cache, atomic write, callback validation, owner/chat/message
+  binding, retry and idempotency behavior are preserved. No new scheduler,
+  executor, client, update loop, schema, migration, SQL or production data
+  change was added. `DATABASE_ARCHITECTURE.md` was not modified.
+
+### 16.3 Deterministic before/after measurements
+
+These are offline fixture results using the real module and an in-memory document
+store (`len(document.encode("utf-8"))` per write), not production traffic and
+not a wire capture. The old-policy values in the test are computed with the
+legacy 100-record terminal retention and four Replace checkpoints over the
+same records.
+
+| Scenario | Old policy | New policy | Reduction |
+|---|---:|---:|---:|
+| Replace with 99 historical completed records and a 1,800-char answer | 4 writes, 1,165,910 B | 3 writes, 12,817 B (`3,711 + 6,004 + 3,102`) | 25% fewer writes, 98.9% fewer bytes |
+| 12 sequential Replace interactions (no history seed, ~900-char answers) | 48 writes, 582,556 B | 36 writes, 100,558 B | 25% fewer writes, 82.7% fewer bytes |
+| Final document with one completed record | retained history grew with every request | 3,102 B, one completed record | terminal history removed |
+
+Failure summaries are bounded to 10 records and each stays at or below 4,096
+serialized bytes; active records are excluded from both limits.
+
+### 16.4 Changed files
+
+- `backend/ai/chat_interaction.py`: retention policy, failure summary bounds,
+  closed tombstones, pending single-handoff Replace registration, policy-aware
+  normalization/storage.
+- `tests/test_chat_interaction_retention.py`: new 10-test regression suite
+  covering active survival and restart recovery, completed/closed deletion,
+  the 10-failure cap, failure size bounds, concurrent updates, retry and
+  interrupted-edit recovery, repeated lifecycle bounds, unchanged request
+  functionality, and deterministic write-count/byte comparisons.
+- `tests/test_chat_interaction_modes.py`: updated Replace checkpoint ordering
+  and write-failure expectations for the single handoff write.
+- `tests/test_chat_interaction_write_volume.py`: updated normal Replace writes
+  from four to three, status sequences, and history-pruning expectations.
+- `IMPLEMENTATION_REPORT.md`: this section.
+
+### 16.5 Validation
+
+- New retention suite: **10 passed**.
+- Interaction and bandwidth-focused suites (`test_chat_interaction_retention.py`,
+  `test_chat_interaction_modes.py`, `test_chat_interaction_write_volume.py`,
+  `test_auto_delete_mode_and_interactions.py`,
+  `test_outbound_write_minimization.py`,
+  `test_supabase_bandwidth_hotspots.py`): **145 passed**.
+- Full suite: **9,214 passed, 27 skipped, 1 failed** in 208.95 s. The single
+  failure is the pre-existing date-sensitive
+  `tests/test_memory_repository_supabase.py::test_query_parses_expires_at_and_metadata`
+  (fixture row expires at `2027-01-01T00:00:00+00:00`); it is unrelated to the
+  interaction registry and was already reported in section 15.
+- `python3 -m compileall -q backend tests` and `git diff --check` results are
+  recorded in the delivery message.
+
+### 16.6 Limitations and production measurement gap
+
+- No Render deployment, Supabase request telemetry, or production database
+  mutation was performed. The deterministic fixtures prove the policy and
+  payload/count reduction in source, not production traffic.
+- The 1 MB/day desired target and 1.5 MB/day warning threshold are not claimed
+  as achieved. Confirmation requires post-deployment Render hourly windows and
+  Supabase request logs (`bot_settings` PATCH count and request-body bytes over
+  comparable windows). No privacy-sensitive logging or request contents were
+  added.

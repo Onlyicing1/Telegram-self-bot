@@ -87,9 +87,26 @@ def _log_stage_failure(
 DOCUMENT_KEY = "ai_chat_interaction_requests:v1"
 SCHEMA_VERSION = 1
 
-#: Bounded recent request history (active records are always kept). This is
-#: NOT a limit on configured chats.
+#: Legacy cap retained for compatibility; active requests are never dropped.
 MAX_REQUESTS = 100
+#: Terminal retention policy: at most ten recent failure summaries and only
+#: the latest completed interaction (so its visible response controls work).
+#: Closed records are deleted immediately.
+MAX_FAILURE_SUMMARIES = 10
+MAX_RETAINED_COMPLETED = 1
+MAX_FAILURE_SUMMARY_BYTES = 4096
+FAILURE_PROMPT_LIMIT = 512
+FAILURE_RESPONSE_LIMIT = 2048
+FAILURE_COMPANION_LIMIT = 512
+FAILURE_MAX_SOURCES = 4
+_CLOSED_TOMBSTONE_LIMIT = 32
+_ACTIVE_STATUSES = frozenset({
+    "registered",
+    "edit_ready",
+    "helper_sent",
+    "running",
+    "delivering",
+})
 PROMPT_LIMIT = 4096
 MAX_RESPONSE_CHARS = 50000
 MAX_SOURCES = 16
@@ -111,6 +128,8 @@ _lock = asyncio.Lock()
 _loaded = False
 _readable = False
 _cache: dict[str, dict[str, Any]] = {}
+_pending_requests: dict[str, dict[str, Any]] = {}
+_closed_tombstones: dict[str, dict[str, Any]] = {}
 _followups_inflight: set[str] = set()
 _followup_tasks: dict[str, asyncio.Task] = {}
 
@@ -519,6 +538,201 @@ def _sanitize_record(raw: Any) -> dict[str, Any] | None:
     }
 
 
+def _record_sort_key(record: dict[str, Any]) -> tuple[str, str]:
+    return (
+        str(record.get("updated_at") or record.get("created_at") or ""),
+        str(record.get("created_at") or ""),
+    )
+
+
+def _prune(requests: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Apply the approved terminal retention policy.
+
+    Active requests (and unknown future statuses) are always kept. Closed
+    records are deleted immediately. Completed and failed history is bounded:
+    only the latest completed interaction and at most ten recent failure
+    summaries remain.
+    """
+    active: dict[str, dict[str, Any]] = {}
+    completed: list[tuple[str, int, dict[str, Any]]] = []
+    failures: list[tuple[str, int, dict[str, Any]]] = []
+    for index, (request_id, record) in enumerate(requests.items()):
+        status = str(record.get("status") or "")
+        if status in _ACTIVE_STATUSES or status not in ("completed", "failed", "closed"):
+            active[request_id] = record
+        elif status == "closed":
+            continue
+        elif status == "failed":
+            if record.get("closed"):
+                continue
+            failures.append((request_id, index, record))
+        else:  # completed
+            if record.get("closed"):
+                continue
+            completed.append((request_id, index, record))
+    completed.sort(
+        key=lambda item: (_record_sort_key(item[2]), item[1]), reverse=True,
+    )
+    failures.sort(
+        key=lambda item: (_record_sort_key(item[2]), item[1]), reverse=True,
+    )
+    kept: dict[str, dict[str, Any]] = dict(active)
+    for request_id, _index, record in completed[:MAX_RETAINED_COMPLETED]:
+        kept[request_id] = record
+    for request_id, _index, record in failures[:MAX_FAILURE_SUMMARIES]:
+        kept[request_id] = record
+    return kept
+
+
+def _bound_failure_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Keep only bounded diagnostic/recovery fields for a failure summary."""
+    summary = dict(record)
+    prompt = _bounded_text(record.get("prompt"), FAILURE_PROMPT_LIMIT)
+    display_prompt = _bounded_text(
+        record.get("display_prompt"), FAILURE_PROMPT_LIMIT,
+    )
+    summary["prompt"] = prompt
+    summary["display_prompt"] = display_prompt or prompt
+    summary["response_text"] = _bounded_text(
+        record.get("response_text"), FAILURE_RESPONSE_LIMIT,
+    )
+    chunks: list[str] = []
+    total = 0
+    for item in record.get("rendered_chunks") or []:
+        if not isinstance(item, str):
+            continue
+        remaining = FAILURE_RESPONSE_LIMIT - total
+        if remaining <= 0:
+            break
+        chunk = item[:remaining]
+        chunks.append(chunk)
+        total += len(chunk)
+    summary["rendered_chunks"] = chunks
+    summary["companion_text"] = _bounded_text(
+        record.get("companion_text"), FAILURE_COMPANION_LIMIT,
+    )
+    summary["sources"] = normalize_sources(record.get("sources"))[:FAILURE_MAX_SOURCES]
+    ids: list[int] = []
+    for item in record.get("helper_message_ids") or []:
+        msg_id = _safe_int(item)
+        if msg_id > 0 and msg_id not in ids:
+            ids.append(msg_id)
+        if len(ids) >= MAX_HELPER_MESSAGES:
+            break
+    summary["helper_message_ids"] = ids
+    summary["inline_message_id"] = _normalize_inline_message_id(
+        record.get("inline_message_id")
+    )
+    summary.pop("companion_mode", None)
+    summary.pop("companion_font", None)
+    return summary
+
+
+def _stored_json(record: dict[str, Any]) -> str:
+    return json.dumps(record, separators=(",", ":"), sort_keys=True)
+
+
+def _fit_failure_storage(
+    stored: dict[str, Any], *, limit: int | None = None,
+) -> dict[str, Any]:
+    """Guarantee one stored failure summary stays under the byte ceiling."""
+    if limit is None:
+        limit = int(MAX_FAILURE_SUMMARY_BYTES)
+    limit = max(256, int(limit))
+    if len(_stored_json(stored).encode("utf-8")) <= limit:
+        return stored
+    trimmed = dict(stored)
+    for key in ("companion_text", "companion_mode", "companion_font"):
+        trimmed.pop(key, None)
+        if len(_stored_json(trimmed).encode("utf-8")) <= limit:
+            return trimmed
+    if "sources" in trimmed:
+        trimmed.pop("sources", None)
+        if len(_stored_json(trimmed).encode("utf-8")) <= limit:
+            return trimmed
+    if "rendered_chunks" in trimmed:
+        trimmed.pop("rendered_chunks", None)
+        if len(_stored_json(trimmed).encode("utf-8")) <= limit:
+            return trimmed
+    if "display_prompt" in trimmed:
+        trimmed.pop("display_prompt", None)
+        if len(_stored_json(trimmed).encode("utf-8")) <= limit:
+            return trimmed
+    for key in ("response_text", "prompt"):
+        value = trimmed.get(key)
+        if not isinstance(value, str) or not value:
+            continue
+        while value and len(_stored_json(trimmed).encode("utf-8")) > limit:
+            excess = len(_stored_json(trimmed).encode("utf-8")) - limit
+            new_len = max(0, len(value) - max(1, excess))
+            if new_len >= len(value):
+                break
+            value = value[:new_len]
+            trimmed[key] = value
+            if new_len == 0:
+                trimmed.pop(key, None)
+                break
+        if len(_stored_json(trimmed).encode("utf-8")) <= limit:
+            return trimmed
+    return trimmed
+
+
+def _failure_storage_record(record: dict[str, Any]) -> dict[str, Any]:
+    return _fit_failure_storage(_storage_record(_bound_failure_record(record)))
+
+
+def _bounded_failure_record(record: dict[str, Any]) -> dict[str, Any]:
+    limit = int(MAX_FAILURE_SUMMARY_BYTES)
+    stored = _failure_storage_record(record)
+    restored = _sanitize_record(stored)
+    if restored is None:
+        return _bound_failure_record(record)
+    for _ in range(6):
+        size = len(_stored_json(restored).encode("utf-8"))
+        if size <= limit:
+            break
+        stored = _fit_failure_storage(
+            stored, limit=max(256, limit - (size - limit) - 32),
+        )
+        next_restored = _sanitize_record(stored)
+        if next_restored is None:
+            break
+        restored = next_restored
+    return restored
+
+
+def _closed_tombstone(record: dict[str, Any]) -> dict[str, Any]:
+    """Compact in-memory only record for idempotent close/expired notices."""
+    return {
+        "id": str(record.get("id") or ""),
+        "owner_id": _safe_int(record.get("owner_id")),
+        "chat_id": _safe_int(record.get("chat_id")),
+        "message_id": _safe_int(record.get("message_id")),
+        "mode": chat_modes.normalize_mode(record.get("mode")),
+        "status": _bounded_text(str(record.get("status") or "closed"), 32),
+        "closed": True,
+        "original_deleted": bool(record.get("original_deleted", False)),
+        "helper_chat_id": _safe_int(record.get("helper_chat_id")),
+        "helper_message_ids": list(record.get("helper_message_ids") or []),
+        "inline_message_id": _normalize_inline_message_id(
+            record.get("inline_message_id")
+        ),
+        "final_message_id": _safe_int(record.get("final_message_id")),
+        "answer_message_id": _safe_int(record.get("answer_message_id")),
+        "capabilities": _sanitize_capabilities(record.get("capabilities")),
+    }
+
+
+def _remember_closed(records: dict[str, dict[str, Any]]) -> None:
+    for request_id, record in records.items():
+        if not (record.get("closed") or record.get("status") == "closed"):
+            continue
+        _closed_tombstones.pop(request_id, None)
+        _closed_tombstones[request_id] = _closed_tombstone(record)
+    while len(_closed_tombstones) > _CLOSED_TOMBSTONE_LIMIT:
+        _closed_tombstones.pop(next(iter(_closed_tombstones)))
+
+
 def _parse(document: str | None) -> dict[str, dict[str, Any]]:
     if not isinstance(document, str) or not document.strip():
         return _empty_cache()
@@ -536,28 +750,10 @@ def _parse(document: str | None) -> dict[str, dict[str, Any]]:
         record = _sanitize_record(raw_record)
         if record is None or record["id"] != request_id:
             continue
+        if record.get("status") == "failed":
+            record = _bounded_failure_record(record)
         parsed[request_id] = record
-    return parsed
-
-
-def _prune(requests: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    if len(requests) <= MAX_REQUESTS:
-        return requests
-    active = {
-        rid: rec for rid, rec in requests.items()
-        if rec.get("status") not in ("completed", "failed", "closed")
-    }
-    terminal = [
-        (rid, rec) for rid, rec in requests.items() if rid not in active
-    ]
-    terminal.sort(key=lambda item: item[1].get("created_at") or "", reverse=True)
-    keep = int(MAX_REQUESTS) - len(active)
-    if keep < 0:
-        keep = 0
-    kept = dict(active)
-    for rid, rec in terminal[:keep]:
-        kept[rid] = rec
-    return kept
+    return _prune(parsed)
 
 
 def _storage_record(record: dict[str, Any]) -> dict[str, Any]:
@@ -604,13 +800,20 @@ def _storage_record(record: dict[str, Any]) -> dict[str, Any]:
     return stored
 
 
+def _record_for_storage(record: dict[str, Any]) -> dict[str, Any]:
+    if record.get("status") == "failed":
+        return _failure_storage_record(record)
+    return _storage_record(record)
+
+
 def _render_document(requests: dict[str, dict[str, Any]]) -> str:
+    kept = _prune(requests)
     return json.dumps(
         {
             "schema_version": SCHEMA_VERSION,
             "requests": {
-                request_id: _storage_record(record)
-                for request_id, record in requests.items()
+                request_id: _record_for_storage(record)
+                for request_id, record in kept.items()
             },
             "updated_at": _now(),
         },
@@ -652,6 +855,8 @@ def reset_for_tests() -> None:
             task.cancel()
     _followup_tasks.clear()
     _followups_inflight.clear()
+    _pending_requests.clear()
+    _closed_tombstones.clear()
     _loaded = False
     _readable = False
     _cache = _empty_cache()
@@ -660,9 +865,51 @@ def reset_for_tests() -> None:
 def _new_request_id() -> str:
     for _ in range(8):
         candidate = secrets.token_hex(5)
-        if candidate not in _cache:
+        if (
+            candidate not in _cache
+            and candidate not in _pending_requests
+            and candidate not in _closed_tombstones
+        ):
             return candidate
     return secrets.token_hex(6)[:10]
+
+
+def _make_request_record(
+    *,
+    owner_id: int,
+    chat_id: int,
+    message_id: int,
+    mode: str,
+    prompt: str,
+    display_prompt: str,
+    show_question: bool,
+    capabilities: dict[str, Any] | None = None,
+    request_id: str = "",
+) -> dict[str, Any]:
+    now = _now()
+    return {
+        "id": request_id or _new_request_id(),
+        "owner_id": _safe_int(owner_id),
+        "chat_id": _safe_int(chat_id),
+        "message_id": _safe_int(message_id),
+        "mode": mode,
+        "prompt": _bounded_text(prompt, PROMPT_LIMIT),
+        "display_prompt": _bounded_text(display_prompt or prompt, PROMPT_LIMIT),
+        "show_question": bool(show_question),
+        "status": "registered",
+        "original_deleted": False,
+        "helper_chat_id": 0,
+        "helper_message_ids": [],
+        "inline_message_id": "",
+        "rendered_chunks": [],
+        "response_text": "",
+        "companion_text": "",
+        "sources": [],
+        "capabilities": _sanitize_capabilities(capabilities),
+        "closed": False,
+        "created_at": now,
+        "updated_at": now,
+    }
 
 
 async def register_request(
@@ -691,30 +938,12 @@ async def register_request(
             return None, "The request registry could not be read; the original message was kept."
         updated = deepcopy(_cache)
         request_id = _new_request_id()
-        now = _now()
-        record = {
-            "id": request_id,
-            "owner_id": _safe_int(owner_id),
-            "chat_id": _safe_int(chat_id),
-            "message_id": _safe_int(message_id),
-            "mode": normalized,
-            "prompt": _bounded_text(prompt, PROMPT_LIMIT),
-            "display_prompt": _bounded_text(display_prompt or prompt, PROMPT_LIMIT),
-            "show_question": bool(show_question),
-            "status": "registered",
-            "original_deleted": False,
-            "helper_chat_id": 0,
-            "helper_message_ids": [],
-            "inline_message_id": "",
-            "rendered_chunks": [],
-            "response_text": "",
-            "companion_text": "",
-            "sources": [],
-            "capabilities": _sanitize_capabilities(capabilities),
-            "closed": False,
-            "created_at": now,
-            "updated_at": now,
-        }
+        record = _make_request_record(
+            owner_id=owner_id, chat_id=chat_id, message_id=message_id,
+            mode=normalized, prompt=prompt, display_prompt=display_prompt,
+            show_question=show_question, capabilities=capabilities,
+            request_id=request_id,
+        )
         if initial:
             _apply_updates(record, initial)
         updated[request_id] = record
@@ -731,12 +960,107 @@ async def register_request(
         return deepcopy(record), ""
 
 
+async def _prepare_replace_request(
+    *,
+    owner_id: int,
+    chat_id: int,
+    message_id: int,
+    mode: str,
+    prompt: str,
+    display_prompt: str,
+    show_question: bool,
+    capabilities: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Build an in-memory Replace request for the pre-deletion handoff write."""
+    if not _safe_int(chat_id):
+        return None, "Unknown chat."
+    normalized = chat_modes.normalize_mode(mode)
+    if normalized not in chat_modes.MODES:
+        return None, "Unknown interaction mode."
+    async with _lock:
+        if not _loaded:
+            await _load_locked()
+        if not _readable:
+            return None, "The request registry could not be read; the original message was kept."
+        request_id = _new_request_id()
+        record = _make_request_record(
+            owner_id=owner_id, chat_id=chat_id, message_id=message_id,
+            mode=normalized, prompt=prompt, display_prompt=display_prompt,
+            show_question=show_question, capabilities=capabilities,
+            request_id=request_id,
+        )
+        _pending_requests[request_id] = deepcopy(record)
+        return deepcopy(record), ""
+
+
+async def _persist_pending_request(
+    request_id: str, **fields: Any,
+) -> bool:
+    global _loaded, _readable, _cache
+    if not _valid_request_id(request_id):
+        return False
+    async with _lock:
+        pending = _pending_requests.get(request_id)
+        if not isinstance(pending, dict):
+            return False
+        updated = deepcopy(_cache)
+        record = deepcopy(pending)
+        _apply_updates(record, fields)
+        if record.get("status") == "failed":
+            record = _bounded_failure_record(record)
+        updated[request_id] = record
+        updated = _prune(updated)
+        written = await db_client.settings_document_write(
+            DOCUMENT_KEY, _render_document(updated)
+        )
+        if not written:
+            return False
+        _pending_requests.pop(request_id, None)
+        _cache = updated
+        _loaded = True
+        return True
+
+
+async def _discard_pending_request(
+    request_id: str, *, failure_fields: dict[str, Any] | None = None,
+) -> bool:
+    """Drop an unpersisted request, optionally retaining a compact failure."""
+    global _loaded, _readable, _cache
+    async with _lock:
+        pending = _pending_requests.pop(request_id, None)
+        if not isinstance(pending, dict) or not failure_fields:
+            return True
+        updated = deepcopy(_cache)
+        record = deepcopy(pending)
+        _apply_updates(record, failure_fields)
+        if record.get("status") == "failed":
+            record = _bounded_failure_record(record)
+        updated[request_id] = record
+        updated = _prune(updated)
+        if request_id not in updated:
+            return True
+        written = await db_client.settings_document_write(
+            DOCUMENT_KEY, _render_document(updated)
+        )
+        if not written:
+            return False
+        _cache = updated
+        _loaded = True
+        return True
+
+
 async def get_request(request_id: str) -> dict[str, Any] | None:
     if not _valid_request_id(request_id):
         return None
+    pending = _pending_requests.get(request_id)
+    if isinstance(pending, dict):
+        return deepcopy(pending)
     await ensure_loaded()
     record = _cache.get(request_id)
-    return deepcopy(record) if isinstance(record, dict) else None
+    if isinstance(record, dict):
+        return deepcopy(record)
+    tombstone = _closed_tombstones.get(request_id)
+    return deepcopy(tombstone) if isinstance(tombstone, dict) else None
 
 
 def _apply_updates(record: dict[str, Any], fields: dict[str, Any]) -> None:
@@ -818,12 +1142,21 @@ async def update_request(request_id: str, **fields: Any) -> bool:
             if key != "updated_at"
         ):
             return True
+        if record.get("status") == "failed":
+            record = _bounded_failure_record(record)
+            updated[request_id] = record
+        pre_prune = updated
+        pruned = _prune(updated)
+        dropped = {
+            rid: rec for rid, rec in pre_prune.items() if rid not in pruned
+        }
         written = await db_client.settings_document_write(
-            DOCUMENT_KEY, _render_document(updated)
+            DOCUMENT_KEY, _render_document(pruned)
         )
         if not written:
             return False
-        _cache = updated
+        _cache = pruned
+        _remember_closed(dropped)
         _loaded = True
         return True
 
@@ -2059,14 +2392,17 @@ async def begin_replace_request(
     event: Any,
     client: Any,
 ) -> ReplaceRequestHandle | None:
-    """Register, send the Helper placeholder, then delete the original.
+    """Send the Helper placeholder and persist the handoff before deletion.
 
-    Returns ``None`` (without deleting the original) when registration or the
-    Helper placeholder fails, so the caller safely falls back to Edit mode.
+    The pending record is visible in memory to the inline builder, but only
+    one durable write is made after the Helper panel exists. The original is
+    never deleted unless the handoff write succeeds; a failed write removes
+    the panel and keeps the original. Returns ``None`` so the caller falls
+    back to Edit mode.
     """
     client_ref = client if client is not None else getattr(event, "client", None)
     _remember_self_client(client_ref)
-    record, error = await register_request(
+    record, error = await _prepare_replace_request(
         owner_id=owner_id,
         chat_id=chat_id,
         message_id=message_id,
@@ -2093,7 +2429,9 @@ async def begin_replace_request(
             "failed exc=InlineIdentityUnavailable; original kept",
             record["id"],
         )
-        await update_request(record["id"], status="failed")
+        await _discard_pending_request(
+            record["id"], failure_fields={"status": "failed"},
+        )
         return None
     handle.helper_chat_id = sent_chat
     handle.helper_message_id = sent_id
@@ -2102,7 +2440,7 @@ async def begin_replace_request(
     handle.inline_edit_id = _unpack_inline_id(packed_inline_id)
     handle.placeholder_chat_id = handle.helper_chat_id
     handle.placeholder_message_id = handle.helper_message_id
-    persisted = await update_request(
+    persisted = await _persist_pending_request(
         record["id"],
         status="helper_sent",
         helper_chat_id=handle.helper_chat_id,
@@ -2122,7 +2460,9 @@ async def begin_replace_request(
             request_id=record["id"], stage="handoff_cleanup",
             client=client_ref,
         )
-        await update_request(record["id"], status="failed")
+        await _discard_pending_request(
+            record["id"], failure_fields={"status": "failed"},
+        )
         return None
     await _attach_helper_session(
         handle.helper_chat_id, handle.helper_message_id,

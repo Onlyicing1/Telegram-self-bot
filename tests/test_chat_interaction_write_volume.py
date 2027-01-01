@@ -177,7 +177,7 @@ async def _begin(monkeypatch, store, *, helper=None, client=None, event=None):
 
 
 @pytest.mark.asyncio
-async def test_replace_normal_completion_writes_four_full_documents(monkeypatch, _isolated):
+async def test_replace_normal_completion_writes_three_documents_and_prunes_history(monkeypatch, _isolated):
     store = _isolated
     seeded = _history_document()
     store.docs[DOCUMENT_KEY] = seeded
@@ -185,7 +185,7 @@ async def test_replace_normal_completion_writes_four_full_documents(monkeypatch,
 
     handle, helper, client, _event = await _begin(monkeypatch, store)
     assert handle is not None
-    assert len(store.writes) == 2
+    assert len(store.writes) == 1
     assert client.deleted == [(CHAT, [MSG])]
 
     answer = "Final deterministic answer " + ("A" * 1800)
@@ -205,11 +205,13 @@ async def test_replace_normal_completion_writes_four_full_documents(monkeypatch,
         f"document_bytes={final_document_bytes}"
     )
 
-    assert len(store.writes) == 4
-    assert statuses == ["registered", "helper_sent", "delivering", "completed"]
+    assert len(store.writes) == 3
+    assert statuses == ["helper_sent", "delivering", "completed"]
     assert all(key == DOCUMENT_KEY for key, _value in store.writes)
     assert total_bytes == sum(byte_counts)
-    assert all(count > 200_000 for count in byte_counts)
+    # The 99 legacy terminal records are pruned by the first write.
+    assert all(count < 20_000 for count in byte_counts)
+    assert total_bytes < len(seeded.encode("utf-8")) // 5
 
     record = await chat_interaction.get_request(handle.request_id)
     assert record["status"] == "completed"
@@ -217,6 +219,8 @@ async def test_replace_normal_completion_writes_four_full_documents(monkeypatch,
     assert answer in record["response_text"]
     assert record["final_message_id"] == handle.helper_message_id
     assert answer in helper.inline_edits[-1]["text"]
+    stored_requests = json.loads(store.docs[DOCUMENT_KEY])["requests"]
+    assert list(stored_requests) == [handle.request_id]
 
     chat_interaction.reset_for_tests()
     restored = await chat_interaction.get_request(handle.request_id)
@@ -227,30 +231,35 @@ async def test_replace_normal_completion_writes_four_full_documents(monkeypatch,
 
 
 @pytest.mark.asyncio
-async def test_replace_registration_write_failure_keeps_original_and_no_panel(monkeypatch, _isolated):
+async def test_replace_registration_write_failure_keeps_original_and_cleans_panel(monkeypatch, _isolated):
     store = _isolated
     state = _fail_write_calls(monkeypatch, store, {1})
     handle, _helper, client, _event = await _begin(monkeypatch, store)
     assert handle is None
-    assert state == {"attempts": 1, "failed": [1]}
-    assert client.inline_sent == []
-    assert client.deleted == []
-    assert store.writes == []
+    assert state["failed"] == [1]
+    assert len(client.inline_sent) == 1
+    panel_id = client.inline_sent[0]["id"]
+    assert client.deleted == [(CHAT, [panel_id])]
+    assert (CHAT, [MSG]) not in client.deleted
+    assert len(store.writes) == 1
+    parsed = json.loads(store.docs[DOCUMENT_KEY])
+    record = list(parsed["requests"].values())[0]
+    assert record["status"] == "failed"
+    assert record["prompt"] == PROMPT
 
 
 @pytest.mark.asyncio
 async def test_replace_handoff_write_failure_keeps_original_and_cleans_panel(monkeypatch, _isolated):
     store = _isolated
-    state = _fail_write_calls(monkeypatch, store, {2})
+    state = _fail_write_calls(monkeypatch, store, {1})
     handle, _helper, client, _event = await _begin(monkeypatch, store)
     assert handle is None
-    assert state["attempts"] == 3
-    assert state["failed"] == [2]
+    assert state["failed"] == [1]
     assert len(client.inline_sent) == 1
     panel_id = client.inline_sent[0]["id"]
     assert client.deleted == [(CHAT, [panel_id])]
     assert (CHAT, [MSG]) not in client.deleted
-    assert len(store.writes) == 2
+    assert len(store.writes) == 1
     parsed = json.loads(store.docs[DOCUMENT_KEY])
     record = list(parsed["requests"].values())[0]
     assert record["prompt"] == PROMPT
@@ -260,7 +269,7 @@ async def test_replace_handoff_write_failure_keeps_original_and_cleans_panel(mon
 @pytest.mark.asyncio
 async def test_replace_pre_edit_checkpoint_failure_still_persists_answer(monkeypatch, _isolated):
     store = _isolated
-    state = _fail_write_calls(monkeypatch, store, {3})
+    state = _fail_write_calls(monkeypatch, store, {2})
     handle, helper, client, _event = await _begin(monkeypatch, store)
     assert handle is not None
     answer = "Answer despite checkpoint failure"
@@ -269,9 +278,9 @@ async def test_replace_pre_edit_checkpoint_failure_still_persists_answer(monkeyp
         result=modes._web_result(answer), event=modes._Event(), client=client,
     )
     assert delivery.success is True
-    assert state["failed"] == [3]
+    assert state["failed"] == [2]
     assert _statuses(store, handle.request_id) == [
-        "registered", "helper_sent", "completed",
+        "helper_sent", "completed",
     ]
     assert answer in helper.inline_edits[-1]["text"]
     record = await chat_interaction.get_request(handle.request_id)
@@ -284,7 +293,7 @@ async def test_replace_pre_edit_checkpoint_failure_still_persists_answer(monkeyp
 @pytest.mark.asyncio
 async def test_replace_completion_write_failure_leaves_recoverable_delivering_state(monkeypatch, _isolated):
     store = _isolated
-    state = _fail_write_calls(monkeypatch, store, {4})
+    state = _fail_write_calls(monkeypatch, store, {3})
     handle, helper, client, _event = await _begin(monkeypatch, store)
     assert handle is not None
     answer = "Answer survives failed completion write"
@@ -293,9 +302,9 @@ async def test_replace_completion_write_failure_leaves_recoverable_delivering_st
         result=modes._web_result(answer), event=modes._Event(), client=client,
     )
     assert delivery.success is True
-    assert state["failed"] == [4]
+    assert state["failed"] == [3]
     assert _statuses(store, handle.request_id) == [
-        "registered", "helper_sent", "delivering",
+        "helper_sent", "delivering",
     ]
     chat_interaction.reset_for_tests()
     restored = await chat_interaction.get_request(handle.request_id)
@@ -323,7 +332,7 @@ async def test_replace_final_panel_edit_failure_persists_failed_answer(monkeypat
     )
     assert delivery.success is False
     assert _statuses(store, handle.request_id) == [
-        "registered", "helper_sent", "delivering", "failed",
+        "helper_sent", "delivering", "failed",
     ]
     record = await chat_interaction.get_request(handle.request_id)
     assert record["status"] == "failed"
@@ -353,7 +362,7 @@ async def test_replace_original_delete_failure_is_persisted_at_completion(monkey
         result=modes._web_result(answer), event=event, client=client,
     )
     assert delivery.success is True
-    assert len(store.writes) == 4
+    assert len(store.writes) == 3
     record = await chat_interaction.get_request(handle.request_id)
     assert record["status"] == "completed"
     assert record["original_deleted"] is False
@@ -376,7 +385,7 @@ async def test_replace_interrupted_final_edit_recovers_delivering_answer(monkeyp
             result=modes._web_result(answer), event=modes._Event(), client=client,
         )
     assert _statuses(store, handle.request_id) == [
-        "registered", "helper_sent", "delivering",
+        "helper_sent", "delivering",
     ]
     chat_interaction.reset_for_tests()
     restored = await chat_interaction.get_request(handle.request_id)
@@ -395,7 +404,7 @@ async def test_replace_crash_after_handoff_and_delete_keeps_panel_controllable(m
     store = _isolated
     handle, _helper, client, _event = await _begin(monkeypatch, store)
     assert handle is not None
-    assert len(store.writes) == 2
+    assert len(store.writes) == 1
     assert client.deleted == [(CHAT, [MSG])]
     panel_id = handle.helper_message_id
     chat_interaction.reset_for_tests()
@@ -420,9 +429,9 @@ async def test_replace_finish_silent_uses_one_post_handoff_write(monkeypatch, _i
     store = _isolated
     handle, _helper, client, _event = await _begin(monkeypatch, store)
     assert handle is not None
-    assert len(store.writes) == 2
+    assert len(store.writes) == 1
     await handle.finish_silent()
-    assert len(store.writes) == 3
+    assert len(store.writes) == 2
     record = await chat_interaction.get_request(handle.request_id)
     assert record["status"] == "completed"
     assert record["closed"] is True
@@ -441,7 +450,7 @@ async def test_duplicate_dismiss_is_idempotent_and_does_not_rewrite_document(mon
         result=modes._web_result(answer), event=modes._Event(), client=client,
     )
     assert delivery.success is True
-    assert len(store.writes) == 4
+    assert len(store.writes) == 3
     panel_id = handle.helper_message_id
     first = await chat_interaction.close_reply_request(
         handle.request_id, CHAT, panel_id,
@@ -455,7 +464,7 @@ async def test_duplicate_dismiss_is_idempotent_and_does_not_rewrite_document(mon
     assert second == (True, "Already dismissed.")
     assert len(store.writes) == writes_after_close
     assert client.deleted == deletes_after_close
-    assert writes_after_close == 5
+    assert writes_after_close == 4
 
 
 @pytest.mark.asyncio
@@ -501,7 +510,7 @@ async def test_concurrent_state_changes_during_final_edit_are_preserved(monkeypa
         release.set()
     delivery = await asyncio.wait_for(task, timeout=2.0)
     assert delivery.success is True
-    assert len(store.writes) == 6
+    assert len(store.writes) == 5
     final = await chat_interaction.get_request(handle.request_id)
     assert final["status"] == "completed"
     assert answer in final["response_text"]
