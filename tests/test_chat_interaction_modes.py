@@ -690,7 +690,10 @@ async def test_register_persists_before_inline_panel_and_original_delete(
     record = await chat_interaction.get_request(handle.request_id)
     assert record["prompt"] == PROMPT
     assert record["message_id"] == MSG
-    assert record["original_deleted"] is True
+    # The handoff is durable; the deletion flag is persisted by the next
+    # required checkpoint instead of a separate running-state document write.
+    assert record["status"] == "helper_sent"
+    assert record["original_deleted"] is False
     assert record["helper_message_ids"] == [panel["id"]]
 
 

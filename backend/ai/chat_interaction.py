@@ -1883,14 +1883,18 @@ class ReplaceRequestHandle:
             dict(capabilities) if capabilities is not None
             else record_for_buttons.get("capabilities")
         )
+        answer_fields = {
+            "sources": sources,
+            "rendered_chunks": [text],
+            "response_text": text,
+            "capabilities": final_caps,
+        }
         await update_request(
             self.request_id,
             status="delivering",
-            sources=sources,
-            rendered_chunks=[text],
-            response_text=text,
+            original_deleted=self.original_deleted,
             answer_message_id=self.helper_message_id,
-            capabilities=final_caps,
+            **answer_fields,
         )
         helper_chat = self.helper_chat_id or self.chat_id
         helper_id = self.helper_message_id
@@ -1926,6 +1930,7 @@ class ReplaceRequestHandle:
                 answer_message_id=self.final_message_id,
                 original_deleted=self.original_deleted,
                 closed=False,
+                **answer_fields,
             )
             return delivery_mod.DeliveryResult(
                 True, 1, 1, message_ids=(helper_id,),
@@ -1943,6 +1948,7 @@ class ReplaceRequestHandle:
             answer_message_id=0,
             original_deleted=self.original_deleted,
             closed=False,
+            **answer_fields,
         )
         return delivery_mod.DeliveryResult(
             False, 0, 1,
@@ -2132,15 +2138,9 @@ async def begin_replace_request(
         client, event, handle.chat_id, handle.message_id,
         request_id=handle.request_id,
     )
-    await update_request(
-        record["id"],
-        status="running",
-        original_deleted=handle.original_deleted,
-        helper_chat_id=handle.helper_chat_id,
-        helper_message_ids=handle.helper_message_ids,
-        inline_message_id=handle.inline_message_id,
-        answer_message_id=handle.helper_message_id,
-    )
+    # The handoff above is already durable. `original_deleted` has no reader
+    # of its own and is written by the next required checkpoint (delivery or
+    # finish), so a status-only document write here would be redundant.
     return handle
 
 

@@ -450,3 +450,112 @@ Offline fixture measurements from the focused tests (not production data):
 - Delivery uses the established forward-only Git workflow; final commit,
   push status, ancestry and clean-worktree checks are reported in the final
   delivery message.
+
+## 15. AI chat interaction request write-volume optimization (2027-01-01)
+
+### 15.1 Base and scope
+
+- Base commit: `b8a3eedde99d45c5daba6920535b529d7ca2c6aa` (`origin/main`).
+- Scope: Replace-mode `ai_chat_interaction_requests:v1` writes in
+  `backend/ai/chat_interaction.py` only. No schema, migration, RPC,
+  `DATABASE_ARCHITECTURE.md`, Render/deployment, retention-policy or unrelated
+  `bot_settings` document change was made.
+
+### 15.2 Checkpoint safety proof
+
+Normal Replace completion now performs four full-document writes:
+
+1. **`registered`** — kept. It must be durable before the Helper inline panel
+   is sent, because the panel carries callback data bound to the request id and
+   the original message must stay untouched if registration fails.
+2. **`helper_sent`** — kept. It must be durable before the original message is
+   deleted; it stores the Helper chat/message coordinates and captured inline
+   message id used by callbacks and edits. If it fails, the panel is removed and
+   the original message is kept.
+3. **`delivering`** — kept. It persists the complete answer text, rendered
+   chunks, sources and capabilities before the final inline edit. An edit
+   failure, cancellation or process interruption therefore keeps the answer in
+   the registry for recovery. It now also persists `original_deleted` on this
+   required checkpoint, and the later success/failure writes include the same
+   answer fields so a transient failure of this write cannot drop the answer.
+4. **`completed`** (or **`failed`**) — kept. It records the confirmed final
+   panel edit, final message id and terminal status used by pruning/retention.
+   If this write fails, the durable `delivering` record still holds the answer
+   and Helper coordinates, and callbacks can still view/dismiss the response.
+
+The removed write was the post-delete **`running`** write. It only repeated the
+helper coordinates already persisted by `helper_sent` and added
+`original_deleted=True` plus `status="running"`. `original_deleted` has no
+reader or decision path: it is carried into delivery/finish records only;
+`status` is read only by pruning (where `helper_sent`, `running` and
+`delivering` are all active) and tests. The handle keeps the immediate
+`original_deleted` value for later persistence. A crash after the original is
+removed and before delivery leaves the durable `helper_sent` record with the
+full prompt, Helper coordinates and inline id; callbacks/dismiss still validate
+through `helper_message_ids`. The deletion flag becomes durable at the next
+checkpoint. No lock, CAS, write path, retry behavior, Telegram edit/delete
+behavior or user-visible flow changed.
+
+### 15.3 Deterministic before/after measurement
+
+The same fixture (99 historical terminal records + one Replace interaction,
+final document 292,667 bytes) was run with the committed test harness against
+baseline `b8a3eed` and this change. These are deterministic in-memory fixture
+numbers, not production traffic:
+
+| Version | Writes | Status sequence | Request-body bytes |
+|---|---:|---|---:|
+| Before | 5 | `registered, helper_sent, running, delivering, completed` | 1,456,284 |
+| After | 4 | `registered, helper_sent, delivering, completed` | 1,165,938 |
+
+Per-write byte counts: before `[290276, 290351, 290346, 292644, 292667]`;
+after `[290276, 290351, 292644, 292667]`. The fixture shows one fewer
+full-document write and **290,346 fewer bytes per normal interaction**
+(19.94% fewer write bytes for these writes).
+
+Production projection only (not measured): the supplied 24-hour evidence is
+10 full-document POSTs totaling 2,664,824 bytes for 2 interactions, an average
+of 266,482.4 bytes per POST. Removing one POST per interaction projects 8 POSTs
+for those 2 interactions and about 532,965 fewer bytes (20% of that observed
+amount). Post-deployment endpoint metrics are required to confirm actual
+production savings.
+
+### 15.4 Changed files
+
+- `backend/ai/chat_interaction.py`: removed the redundant post-delete
+  `running` document write; kept `original_deleted` in the handle and persisted
+  it at the next required checkpoint; shared answer fields across the pre-edit
+  and final status writes so a transient pre-edit write failure cannot lose the
+  answer.
+- `tests/test_chat_interaction_write_volume.py`: new focused regression suite
+  for normal completion and exact write/byte counts, write failure at every
+  remaining transition, original-delete failure, final edit failure,
+  interruption/cancellation recovery, restart reload, duplicate dismiss,
+  finish-silent, and concurrent document updates.
+- `tests/test_chat_interaction_modes.py`: updated the post-handoff expectation
+  to the deferred `original_deleted` checkpoint.
+- `IMPLEMENTATION_REPORT.md`: this section.
+
+### 15.5 Validation
+
+- Focused new suite: `tests/test_chat_interaction_write_volume.py` ->
+  **12 passed**.
+- Related suites (`test_chat_interaction_write_volume.py`,
+  `test_chat_interaction_modes.py`, `test_outbound_write_minimization.py`,
+  `test_supabase_bandwidth_hotspots.py`,
+  `test_auto_delete_mode_and_interactions.py`) -> **135 passed**.
+- Full suite (`tests/`): **9,204 passed, 27 skipped, 1 failed in 202.09s**.
+  The single failure is the known pre-existing date-sensitive
+  `tests/test_memory_repository_supabase.py::test_query_parses_expires_at_and_metadata`
+  (fixture row expires at `2027-01-01T00:00:00+00:00` at the current date).
+- `python3 -m compileall -q backend tests` passed and `git diff --check`
+  passed.
+
+### 15.6 Limitations and delivery
+
+- This was verified with deterministic in-memory document stores only; no
+  live Supabase/Render traffic was measured and no production savings are
+  claimed.
+- Delivery uses the established forward-only Git workflow; final commit,
+  push status, remote ancestry and clean-worktree checks are reported in the
+  final delivery message.
