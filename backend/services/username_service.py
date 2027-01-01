@@ -54,6 +54,9 @@ async def do_show(owner_id: int, tz_str: str) -> str:
         tz_str,
     )
     status = "ON" if username_engine.is_running() else "OFF"
+    last_name = username_engine.last_applied(owner_id)
+    if last_name is None:
+        last_name = state.get("last_name") or ""
     # Content values render as plain text so the selected Glass UI font
     # applies to them; the template stays in a code span because its
     # {variable} tokens must never be restyled.
@@ -63,7 +66,7 @@ async def do_show(owner_id: int, tz_str: str) -> str:
         f"Template: `{state.get('template') or sym.USERNAME_DEFAULT_TEMPLATE}`\n"
         f"Mood: {state.get('mood') or sym.ICON_MOOD}\n"
         f"Text: {state.get('custom_text') or '—'}\n"
-        f"Last Name: {state.get('last_name') or '—'}\n"
+        f"Last Name: {last_name or '—'}\n"
         f"Preview: {preview}\n"
         f"Server Time ({tz_str}): `{now_dt.strftime('%H:%M:%S')}`"
     )

@@ -475,3 +475,94 @@ environment or deployment settings were changed.
 - Migration adds one catalog-document read at startup and one catalog write on
   the first persistence after upgrade. Routine runtime-only cycles write only
   `ai_model_maintenance:v1`; actual catalog changes add one catalog write.
+
+## 12. Username state minute-traffic optimization (2027-01-01)
+
+### 12.1 Base and scope
+
+- Base commit: `90a05418aa3811bfd6056841a26554de46993f3f` (`main` and
+  `origin/main` matched; tracked worktree clean; existing stashes preserved).
+- Scope: recurring `username_state` Supabase traffic only. No schema, SQL, RPC,
+  environment, Render, deployment, or `DATABASE_ARCHITECTURE.md` changes.
+
+### 12.2 Implementation
+
+- `backend/db/client.py`: added a bounded process-local cache for
+  `username_state` configuration (300-second TTL, 128-entry cap, per-owner
+  single-flight lock). Successful reads only are cached; failed reads are not
+  cached and return no default configuration. `update_username_state`
+  invalidates the owner's cache after every in-process settings change.
+  `get_or_create_username_state` uses the cached read/create path and preserves
+  the existing default row and fallback behavior.
+- `backend/username/engine.py`: added `UsernameProfileEngine`, which renders
+  `{time}` locally each minute, keeps the last applied value and pending
+  update in process memory, seeds the baseline from persisted `last_name`, and
+  does not write `last_name` or `updated_at` on minute changes. Per-owner locks
+  prevent concurrent update attempts from duplicating work. Success and
+  failure hooks advance or clear the pending state only at the Telegram
+  result boundary.
+- `backend/profile/scheduler.py`: added minimal success/failure hooks for
+  registered engines and extracted the existing tick body into `_run_tick`
+  without changing the shared scheduler cadence, single merged
+  `UpdateProfileRequest`, or Bio behavior. Failure, timeout, FloodWait,
+  cancellation, no-client and Bio-guarded username-only paths notify the
+  engine, so failed Telegram updates retry on the next tick.
+- `backend/services/username_service.py`: `do_show` displays the in-memory
+  last-applied value when present and otherwise the persisted baseline, so the
+  status page does not show a misleading stale value. Templates, mood, text,
+  activation and all panels/tools continue through the existing service paths.
+- `tests/test_username_state_traffic.py`: 12 focused regression tests covering
+  repeated minute ticks, local timezone rendering, immediate in-process
+  configuration/activation changes, external changes after the TTL, failed
+  Telegram retry (error and timeout), show/status output, restart baseline,
+  uncached failed reads, concurrent cache misses, concurrent update attempts,
+  and combined Bio + Username behavior.
+
+### 12.3 Tests and results
+
+- Focused new suite: `python3 -m pytest -q tests/test_username_state_traffic.py`
+  -> **12 passed**.
+- Focused related suites (`test_username_state_traffic.py`,
+  `test_15_bio_username.py`, `test_profile_scheduler_inactive.py`,
+  `test_bio_guardian.py`, `test_51_execution27.py`) -> **48 passed,
+  23 skipped**.
+- Related regression suites (`test_tool_health_audit.py`,
+  `test_supabase_bandwidth_hotspots.py`,
+  `test_outbound_write_minimization.py`, `test_model_maintenance.py`,
+  `test_retrieve_owner_isolation.py`) -> **136 passed**.
+- Full tracked suite: `python3 -m pytest -q` -> **9,069 passed, 27 skipped,
+  1 failed**. The failure is
+  `tests/test_memory_repository_supabase.py::test_query_parses_expires_at_and_metadata`:
+  its fixture expires a memory row at `2027-01-01T00:00:00+00:00`, which is
+  expired at the current date. Re-running that single test in a clean detached
+  worktree at baseline `90a05418aa3811bfd6056841a26554de46993f3f` fails the
+  same way, so it is pre-existing and unrelated to this change.
+- `python3 -m compileall -q backend tests/test_username_state_traffic.py` ->
+  exit 0.
+- `git diff --check` -> exit 0.
+
+Offline fixture measurements from the focused tests (not production data):
+
+- Five minute ticks with unchanged configuration: **1 GET and 0 PATCHes** on
+  `username_state`, with five correct Telegram `first_name` updates. The
+  previous behavior issued one GET and one PATCH per tick (5 GETs, 5 PATCHes).
+- Steady minute ticks therefore show **4 fewer GETs and 5 fewer PATCHes over
+  5 ticks** in the fixture (80% fewer GETs, 100% fewer minute PATCHes); an
+  in-process configuration write invalidates the cache once, and external
+  changes become visible after at most the 300-second TTL.
+- Failed Telegram update: first tick sends once and fails, second tick retries
+  the same rendered value and succeeds, third tick sends nothing; zero
+  `username_state` PATCHes.
+
+### 12.4 Remaining risks and delivery
+
+- External changes made outside this process are visible only after the
+  bounded TTL (up to 300 seconds).
+- Persisted `last_name` no longer advances on every successful minute update;
+  it remains the restart baseline. Before the first successful tick after a
+  restart, `do_show` reports that persisted baseline, and the first tick
+  re-applies the current render if it differs.
+- Failed reads skip the tick and are not cached; the next tick retries the
+  read. Existing fallback behavior on write failures is preserved.
+- Production GET/PATCH reduction is not claimed from these offline tests; a
+  post-deployment observation is required.

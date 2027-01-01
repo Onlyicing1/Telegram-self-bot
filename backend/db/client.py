@@ -1107,7 +1107,97 @@ async def update_bio_state(owner_id: int, updates: dict) -> None:
 
 # ── username_state ──
 
-def _get_username_state_sync(owner_id: int) -> dict | None:
+# Bounded process-local cache for username configuration. The profile
+# scheduler reads username_state every minute, so a short TTL keeps external
+# changes visible while in-process writes invalidate immediately.
+_USERNAME_STATE_CACHE_TTL_S = 300.0
+_USERNAME_STATE_CACHE_MAX_ENTRIES = 128
+_username_state_cache: dict[int, tuple[dict | None, float]] = {}
+_username_state_locks: dict[int, asyncio.Lock] = {}
+_username_state_cache_now = time.monotonic
+
+
+class _UsernameStateUnavailable(RuntimeError):
+    """A configured Supabase username_state operation failed."""
+
+
+def reset_username_state_cache_for_tests() -> None:
+    _username_state_cache.clear()
+    _username_state_locks.clear()
+
+
+def invalidate_username_state_cache(owner_id: int | None = None) -> None:
+    if owner_id is None:
+        _username_state_cache.clear()
+        return
+    _username_state_cache.pop(owner_id, None)
+
+
+def _prune_username_state_cache(now: float) -> None:
+    expired = [
+        key for key, (_state, expires_at) in _username_state_cache.items()
+        if expires_at <= now
+    ]
+    for key in expired:
+        _username_state_cache.pop(key, None)
+    while len(_username_state_cache) > _USERNAME_STATE_CACHE_MAX_ENTRIES:
+        _username_state_cache.pop(next(iter(_username_state_cache)))
+    if len(_username_state_locks) > _USERNAME_STATE_CACHE_MAX_ENTRIES:
+        for key in list(_username_state_locks):
+            if len(_username_state_locks) <= _USERNAME_STATE_CACHE_MAX_ENTRIES:
+                break
+            lock = _username_state_locks.get(key)
+            if key not in _username_state_cache and lock is not None and not lock.locked():
+                _username_state_locks.pop(key, None)
+
+
+def _username_state_lock(owner_id: int) -> asyncio.Lock:
+    lock = _username_state_locks.get(owner_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _username_state_locks[owner_id] = lock
+    return lock
+
+
+def _cache_username_state(owner_id: int, state: dict | None) -> None:
+    now = _username_state_cache_now()
+    _username_state_cache[owner_id] = (
+        dict(state) if state is not None else None,
+        now + _USERNAME_STATE_CACHE_TTL_S,
+    )
+    _prune_username_state_cache(now)
+
+
+def _cached_username_state(owner_id: int) -> tuple[bool, dict | None]:
+    now = _username_state_cache_now()
+    entry = _username_state_cache.get(owner_id)
+    if entry is not None and entry[1] > now:
+        state = entry[0]
+        return True, dict(state) if state is not None else None
+    return False, None
+
+
+def _username_state_default(owner_id: int) -> dict:
+    return {
+        "owner_id": owner_id,
+        "template": "{time} | {mood}",
+        "mood": sym.ICON_MOOD,
+        "custom_text": "",
+        "is_active": False,
+        "last_name": "",
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _fallback_username_default(owner_id: int) -> dict:
+    default = _username_state_default(owner_id)
+    if "username_state" not in _fallback:
+        _fallback["username_state"] = {}
+    _fallback["username_state"][owner_id] = default
+    return default
+
+
+def _fetch_username_state_sync(owner_id: int) -> dict | None:
     db = get_db()
     if db:
         try:
@@ -1118,19 +1208,43 @@ def _get_username_state_sync(owner_id: int) -> dict | None:
                 .maybe_single()
                 .execute()
             )
-            if result.data:
-                return result.data
-            logger.info("USERNAME_DB_ROW_NOT_FOUND owner_id=%s", owner_id)
-            return None
         except Exception as exc:
             logger.error("[SAVE_DB] get_username_state FAILED: %s", exc)
-            return None
+            raise _UsernameStateUnavailable(str(exc)) from exc
+        if result.data:
+            return result.data
+        logger.info("USERNAME_DB_ROW_NOT_FOUND owner_id=%s", owner_id)
+        return None
     return _fallback.get("username_state", {}).get(owner_id)
 
 
-async def get_username_state(owner_id: int) -> dict | None:
+def _get_username_state_sync(owner_id: int) -> dict | None:
     try:
-        return await _run_sync(_get_username_state_sync, owner_id)
+        return _fetch_username_state_sync(owner_id)
+    except _UsernameStateUnavailable:
+        return None
+
+
+async def _load_username_state_locked(owner_id: int) -> dict | None:
+    found, cached = _cached_username_state(owner_id)
+    if found:
+        return cached
+    state = await _run_sync(_fetch_username_state_sync, owner_id)
+    _cache_username_state(owner_id, state)
+    return dict(state) if state is not None else None
+
+
+async def get_username_state(owner_id: int) -> dict | None:
+    found, cached = _cached_username_state(owner_id)
+    if found:
+        return cached
+    try:
+        async with _username_state_lock(owner_id):
+            return await _load_username_state_locked(owner_id)
+    except asyncio.CancelledError:
+        raise
+    except _UsernameStateUnavailable:
+        return None
     except Exception as exc:
         logger.error("[SAVE_DB] get_username_state FAILED: %s", exc)
         return _fallback.get("username_state", {}).get(owner_id)
@@ -1141,16 +1255,7 @@ def _get_or_create_username_state_sync(owner_id: int) -> dict:
     if state:
         return state
 
-    default = {
-        "owner_id": owner_id,
-        "template": "{time} | {mood}",
-        "mood": sym.ICON_MOOD,
-        "custom_text": "",
-        "is_active": False,
-        "last_name": "",
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-    }
-
+    default = _username_state_default(owner_id)
     db = get_db()
     if db:
         try:
@@ -1172,22 +1277,52 @@ def _get_or_create_username_state_sync(owner_id: int) -> dict:
     return default
 
 
+def _insert_username_state_sync(owner_id: int) -> dict:
+    default = _username_state_default(owner_id)
+    db = get_db()
+    if db:
+        try:
+            db.table("username_state").insert(default).execute()
+            result = (
+                db.table("username_state")
+                .select("*")
+                .eq("owner_id", owner_id)
+                .maybe_single()
+                .execute()
+            )
+            if result.data:
+                return result.data
+        except Exception as exc:
+            logger.error("[SAVE_DB] get_or_create_username_state FAILED: %s", exc)
+            raise _UsernameStateUnavailable(str(exc)) from exc
+    if "username_state" not in _fallback:
+        _fallback["username_state"] = {}
+    _fallback["username_state"][owner_id] = default
+    return default
+
+
 async def get_or_create_username_state(owner_id: int) -> dict:
     try:
-        return await _run_sync(_get_or_create_username_state_sync, owner_id)
+        async with _username_state_lock(owner_id):
+            found, cached = _cached_username_state(owner_id)
+            if found and cached:
+                return dict(cached)
+            if not found:
+                state = await _load_username_state_locked(owner_id)
+                if state:
+                    return dict(state)
+            created = await _run_sync(_insert_username_state_sync, owner_id)
+            _cache_username_state(owner_id, created)
+            return dict(created)
+    except asyncio.CancelledError:
+        raise
+    except _UsernameStateUnavailable:
+        return _fallback_username_default(owner_id)
     except Exception as exc:
         logger.error("[SAVE_DB] get_or_create_username_state FAILED: %s", exc)
         if "username_state" not in _fallback:
             _fallback["username_state"] = {}
-        return _fallback["username_state"].get(owner_id) or {
-            "owner_id": owner_id,
-            "template": "{time} | {mood}",
-            "mood": sym.ICON_MOOD,
-            "custom_text": "",
-            "is_active": False,
-            "last_name": "",
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        }
+        return _fallback["username_state"].get(owner_id) or _username_state_default(owner_id)
 
 
 def _update_username_state_sync(owner_id: int, updates: dict) -> None:
@@ -1210,6 +1345,8 @@ async def update_username_state(owner_id: int, updates: dict) -> None:
         await _run_sync(_update_username_state_sync, owner_id, updates)
     except Exception as exc:
         logger.error("[SAVE_DB] update_username_state FAILED: %s", exc)
+    finally:
+        invalidate_username_state_cache(owner_id)
 
 
 # ── emoji_library (Emoji & Reaction Phase 1) ──

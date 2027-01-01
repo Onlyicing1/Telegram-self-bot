@@ -146,6 +146,110 @@ def _record_update_telemetry(updates: dict[str, str]) -> None:
         set_last_username_update()
 
 
+def _notify_update_hooks(owner_id: int, updates: dict[str, str], *, success: bool) -> None:
+    """Tell registered engines whether their profile update reached Telegram."""
+    method_name = "on_profile_update_success" if success else "on_profile_update_failure"
+    for name, fn in list(_updaters):
+        owner = getattr(fn, "__self__", None)
+        hook = getattr(owner, method_name, None)
+        if not callable(hook):
+            continue
+        try:
+            hook(owner_id, dict(updates))
+        except Exception as exc:
+            logger.warning("Profile updater '%s' %s error: %s", name, method_name, exc)
+
+
+async def _run_tick(owner_id: int, tz_str: str) -> None:
+    updates = await _collect_updates(owner_id, tz_str)
+    if not updates:
+        return
+
+    client = _client
+    if client is None:
+        logger.warning("Profile scheduler: no active client — skipping tick")
+        _notify_update_hooks(owner_id, updates, success=False)
+        return
+
+    t0 = time.monotonic()
+
+    async def _send_update() -> None:
+        await asyncio.wait_for(
+            client(UpdateProfileRequest(**updates)),
+            timeout=_API_TIMEOUT,
+        )
+
+    try:
+        # The bio mutation boundary applies only when the tick
+        # touches the bio: a username-only tick must not open the
+        # 60-second bio window. A guarded rejection must not mask
+        # the tick's other fields.
+        if "about" in updates:
+            await bio_guardian.guard_bio_mutation(_send_update)
+        else:
+            await _send_update()
+        _notify_update_hooks(owner_id, updates, success=True)
+        record_event("profile", "UpdateProfileRequest", (time.monotonic() - t0) * 1000, "SUCCESS",
+                      f"fields={list(updates.keys())}")
+        try:
+            from backend.health import tick_loop
+            tick_loop("lifeos-profile-scheduler", state="RUNNING", success=True)
+        except Exception:
+            pass
+        _record_update_telemetry(updates)
+    except bio_guardian.BioMutationGuarded as exc:
+        # Only the bio side is rate-limited: a username-only update
+        # proceeds, and the next minute's tick retries the bio.
+        if "about" in updates:
+            logger.warning("Profile scheduler bio update rejected: %s", exc)
+            record_event("profile", "UpdateProfileRequest", 0, "GUARDED", str(exc))
+            updates.pop("about")
+            if updates:
+                try:
+                    await _send_update()
+                except asyncio.CancelledError:
+                    _notify_update_hooks(owner_id, updates, success=False)
+                    raise
+                except asyncio.TimeoutError:
+                    _notify_update_hooks(owner_id, updates, success=False)
+                    logger.warning("Profile API call timed out (%ds) — will retry next minute", _API_TIMEOUT)
+                    record_event("profile", "UpdateProfileRequest", _API_TIMEOUT * 1000, "TIMEOUT")
+                except FloodWaitError as fwe:
+                    _notify_update_hooks(owner_id, updates, success=False)
+                    logger.warning("Profile FloodWait %ds — sleeping.", fwe.seconds)
+                    record_event("profile", "UpdateProfileRequest", 0, "FLOOD_WAIT", f"{fwe.seconds}s")
+                    await asyncio.sleep(fwe.seconds + 1)
+                except Exception as api_exc:
+                    _notify_update_hooks(owner_id, updates, success=False)
+                    logger.exception("Profile API error (retrying next minute): type=%s repr=%r",
+                                      type(api_exc).__name__, api_exc)
+                    record_event("profile", "UpdateProfileRequest", 0, "ERROR", str(api_exc))
+                else:
+                    _notify_update_hooks(owner_id, updates, success=True)
+                    _record_update_telemetry(updates)
+        return
+    except asyncio.TimeoutError:
+        _notify_update_hooks(owner_id, updates, success=False)
+        logger.warning("Profile API call timed out (%ds) — will retry next minute", _API_TIMEOUT)
+        record_event("profile", "UpdateProfileRequest", _API_TIMEOUT * 1000, "TIMEOUT")
+        return
+    except FloodWaitError as fwe:
+        _notify_update_hooks(owner_id, updates, success=False)
+        logger.warning("Profile FloodWait %ds — sleeping.", fwe.seconds)
+        record_event("profile", "UpdateProfileRequest", 0, "FLOOD_WAIT", f"{fwe.seconds}s")
+        await asyncio.sleep(fwe.seconds + 1)
+        return
+    except asyncio.CancelledError:
+        _notify_update_hooks(owner_id, updates, success=False)
+        raise
+    except Exception as api_exc:
+        _notify_update_hooks(owner_id, updates, success=False)
+        logger.exception("Profile API error (retrying next minute): type=%s repr=%r",
+                          type(api_exc).__name__, api_exc)
+        record_event("profile", "UpdateProfileRequest", 0, "ERROR", str(api_exc))
+        return
+
+
 async def _cron_loop(owner_id: int, tz_str: str) -> None:
     tz = get_tz(tz_str)
     trace("PROFILE_CRON_STARTED", tz=tz_str)
@@ -161,68 +265,7 @@ async def _cron_loop(owner_id: int, tz_str: str) -> None:
             pass
 
         try:
-            updates = await _collect_updates(owner_id, tz_str)
-            if not updates:
-                continue
-
-            client = _client
-            if client is None:
-                logger.warning("Profile scheduler: no active client — skipping tick")
-                continue
-
-            t0 = time.monotonic()
-
-            async def _send_update() -> None:
-                await asyncio.wait_for(
-                    client(UpdateProfileRequest(**updates)),
-                    timeout=_API_TIMEOUT,
-                )
-
-            try:
-                # The bio mutation boundary applies only when the tick
-                # touches the bio: a username-only tick must not open the
-                # 60-second bio window. A guarded rejection must not mask
-                # the tick's other fields.
-                if "about" in updates:
-                    await bio_guardian.guard_bio_mutation(_send_update)
-                else:
-                    await _send_update()
-                record_event("profile", "UpdateProfileRequest", (time.monotonic() - t0) * 1000, "SUCCESS",
-                              f"fields={list(updates.keys())}")
-                try:
-                    from backend.health import tick_loop
-                    tick_loop("lifeos-profile-scheduler", state="RUNNING", success=True)
-                except Exception:
-                    pass
-            except bio_guardian.BioMutationGuarded as exc:
-                # Only the bio side is rate-limited: a username-only update
-                # proceeds, and the next minute's tick retries the bio.
-                if "about" in updates:
-                    logger.warning("Profile scheduler bio update rejected: %s", exc)
-                    record_event("profile", "UpdateProfileRequest", 0, "GUARDED", str(exc))
-                    updates.pop("about")
-                    if updates:
-                        await client(UpdateProfileRequest(**updates))
-                continue
-            except asyncio.TimeoutError:
-                logger.warning("Profile API call timed out (%ds) — will retry next minute", _API_TIMEOUT)
-                record_event("profile", "UpdateProfileRequest", _API_TIMEOUT * 1000, "TIMEOUT")
-                continue
-            except FloodWaitError as fwe:
-                logger.warning("Profile FloodWait %ds — sleeping.", fwe.seconds)
-                record_event("profile", "UpdateProfileRequest", 0, "FLOOD_WAIT", f"{fwe.seconds}s")
-                await asyncio.sleep(fwe.seconds + 1)
-                continue
-            except asyncio.CancelledError:
-                raise
-            except Exception as api_exc:
-                logger.exception("Profile API error (retrying next minute): type=%s repr=%r",
-                                  type(api_exc).__name__, api_exc)
-                record_event("profile", "UpdateProfileRequest", 0, "ERROR", str(api_exc))
-                continue
-
-            _record_update_telemetry(updates)
-
+            await _run_tick(owner_id, tz_str)
         except asyncio.CancelledError:
             trace("PROFILE_CRON_CANCELLED")
             logger.info("Profile scheduler cancelled.")
