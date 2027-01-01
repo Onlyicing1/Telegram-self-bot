@@ -236,3 +236,135 @@ Offline fixture measurements from the focused tests (not production data):
   read. Existing fallback behavior on write failures is preserved.
 - Production GET/PATCH reduction is not claimed from these offline tests; a
   post-deployment observation is required.
+
+## 13. Membership-aware `ai_task_occurrences` cache invalidation (2027-01-01)
+
+### 13.1 Base, scope and mutation-path review
+
+- Base commit: `bf33687038e2cdadef189e5e10c126cba3faf45f` (`main`; tracked
+  worktree clean before this change). Scope is the retry-hint cache and the
+  waiting-answer negative cache in `backend/ai/database/task_repository.py`
+  only. No database schema, SQL, index, RPC, Supabase production, Render,
+  environment, deployment, `DATABASE_ARCHITECTURE.md`, scheduler, executor or
+  background-loop change was made.
+- The production P1 totals quoted in the request (324 `retry_hint` GETs,
+  163 `retry_due_or_lookup` GETs, 10 `waiting_answer` GETs, 1
+  `recoverable_status_in` GET, 1,147 PATCHes filtered by `status=running` and
+  167 filtered by `status=claimed`) were treated as endpoint totals, not as
+  proof that every PATCH was a self-transition. The repository mutation paths
+  were inspected:
+  - `_occurrence_transition_write` filters on the caller's `current_status`.
+    With `status=running` this covers both multi-action `_persist_runs`
+    running-to-running checkpoints and real exits (`succeeded`, `failed`,
+    `cancelled`, `interrupted`) and real entries (`retry_pending`,
+    `waiting_answer`). Multi-action checkpoints remain unchanged.
+  - `claim_occurrence` filters on the prior status (`claimed`,
+    `retry_pending` or `interrupted`). A PATCH filtered by `status=claimed`
+    is a claimed-to-running claim and changes neither queue's membership.
+    `transition_occurrence` can also move claimed to interrupted; neither
+    queue changes there either.
+  - Production `create_occurrence` callers (scheduler due processing,
+    prepare-ahead and the event dispatcher) create `claimed` occurrences.
+  - `resume_waiting_for_answer` moves `waiting_answer` to `retry_pending` and
+    therefore changes both queues.
+  - `delete_task` removes all of a task's occurrences before the task row;
+    the repository does not read those rows' statuses, so both caches must be
+    invalidated. Existing deletion paths keep that requirement; if the
+    occurrence delete succeeded but the task delete then failed and the
+    fallback did not delete the task, both occurrence caches are still
+    invalidated.
+
+### 13.2 Exact behavior changes
+
+- Retry-hint cache (`_retry_hint_cache`): invalidated only when an occurrence
+  enters `retry_pending`, leaves `retry_pending`, or changes `retry_at` while
+  remaining `retry_pending`. `retry_at` values are compared after timestamp
+  normalization, so an equivalent datetime/ISO string is not a change.
+- Waiting-answer negative cache (`_waiting_answer_empty_until`): invalidated
+  only when an occurrence enters or leaves `waiting_answer`. A
+  `waiting_answer` self-transition does not invalidate it.
+- `create_occurrence`: invalidates only the cache matching the created
+  record's actual status (`retry_pending` or `waiting_answer`); a `claimed`
+  creation invalidates neither. The duplicate-key path returns the existing
+  row without invalidation because it creates no membership change.
+- `claim_occurrence`: invalidates the retry cache only when the claimed row
+  leaves `retry_pending`; a claimed or interrupted claim invalidates neither.
+  A CAS that returns no row does not invalidate.
+- `transition_occurrence`: compares old and new status. Running-to-running
+  checkpoints, terminal transitions, and retry-pending self-transitions with
+  an unchanged `retry_at` invalidate neither cache. Entering or leaving
+  `retry_pending` (or changing `retry_at` while parked) invalidates only the
+  retry cache; entering or leaving `waiting_answer` invalidates only the
+  waiting cache. A CAS that returns no row does not invalidate.
+- `resume_waiting_for_answer`: successful CAS invalidates both caches (leaves
+  `waiting_answer`, enters `retry_pending`); a duplicate/racing CAS that
+  returns no row invalidates neither.
+- `delete_task`: both occurrence caches are invalidated because its bulk
+  occurrence deletion does not inspect statuses; the invalidations now bump
+  separate counters.
+- Failed/degraded behavior is preserved: failed reads never populate a cache;
+  failed validation and stale CAS writes do not invalidate; when a durable
+  write raises and the existing fallback path runs, the requested membership
+  transition determines which cache is invalidated (the affected cache for a
+  membership-changing write, neither for a non-membership write), and the
+  existing degrade/fallback return behavior is unchanged.
+- Separate per-owner generation maps (`_retry_hint_generation` and
+  `_waiting_answer_generation`, each with its own sequence and bounded to the
+  existing 32-owner cap) protect in-flight fills independently. Invalidating
+  the retry cache no longer discards an in-flight waiting-answer fill and
+  vice versa. Cache TTLs remain 300 seconds, only healthy durable answers are
+  cached, authoritative queries and CAS guards are unchanged.
+
+### 13.3 Tests and deterministic comparison
+
+- Added `tests/test_occurrence_cache_invalidation.py` with 17 focused
+  regression tests covering:
+  - claimed creation, claimed claims and running-to-running/terminal
+    transitions with no invalidation;
+  - retry pending entry, unchanged `retry_at`, changed `retry_at` and exit;
+  - `waiting_answer` entry and self-transition;
+  - create, claim and transition paths affecting only one cache;
+  - resume (both caches and duplicate CAS no-op) and delete (durable and
+    fallback, plus stale delete no-op);
+  - failed reads, failed writes, validation failures, stale CAS and
+    non-membership failed writes;
+  - concurrent retry/waiting fills, cross-cache in-flight survival and
+    same-cache stale-fill rejection;
+  - the due-retry authoritative query invalidating only the retry hint.
+- Focused command:
+  `python3 -m pytest -q tests/test_occurrence_cache_invalidation.py tests/test_p1_bandwidth_optimizations.py tests/test_task_occurrence_retry_query.py tests/test_task_durable_answer.py tests/test_task_next_run_hint_cache.py tests/test_task_event_negative_cache.py`
+  -> **98 passed**.
+- Full tracked suite: `python3 -m pytest -q` -> **9,187 passed, 27 skipped,
+  1 failed**. The failure is the known pre-existing date-sensitive
+  `tests/test_memory_repository_supabase.py::test_query_parses_expires_at_and_metadata`
+  (row expires at `2027-01-01T00:00:00+00:00` at the current date); the same
+  baseline failure was verified earlier at commit `90a0541` and documented in
+  §12.3. All new and related suites passed.
+- `python3 -m compileall -q backend tests/test_occurrence_cache_invalidation.py`
+  and `git diff --check` passed.
+- Deterministic local instrumentation ran the same 12-mutation sequence
+  (claimed create, claimed claim, running checkpoint, retry entry, unchanged
+  retry self-transition, retry time change, retry exit claim, waiting entry,
+  resume, retry claim, terminal transition, delete) against the pre-change
+  `HEAD` module and the new module using the in-memory Supabase query fake:
+  - Before: **12 retry-hint invalidations, 12 waiting-answer invalidations,
+    12 shared-generation bumps** (every mutation invalidated both caches).
+  - After: **6 retry-hint invalidations, 3 waiting-answer invalidations, 0
+    shared-generation bumps** (9 separate generation bumps in total).
+  This is a deterministic fixture result only; it is not a production traffic
+  measurement.
+
+### 13.4 Limitations and delivery
+
+- Both caches remain process-local, owner-scoped, bounded and valid for up to
+  300 seconds for changes made outside this process; write-through
+  invalidation only covers mutations routed through this repository instance.
+- `delete_task` conservatively invalidates both caches because it does not
+  read deleted occurrence statuses; `create_occurrence` duplicate-key
+  detection and stale CAS writes are no-ops and do not invalidate.
+- No production bandwidth savings are claimed. Post-deployment endpoint
+  totals are required to measure the actual reduction in retry-hint and
+  waiting-answer reads and cross-cache refreshes.
+- Committed on the established branch and pushed with the forward-only Git
+  workflow; remote commit, `origin/main` ancestry and clean tracked worktree
+  were verified after the push (final delivery output).
