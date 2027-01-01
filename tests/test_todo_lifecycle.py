@@ -294,7 +294,7 @@ async def test_todo_is_invisible_to_every_scheduler_query():
     repo = InMemoryTaskRepository()
     todo = await _todo(repo)
     scheduled = await repo.create_task(
-        OWNER, _scheduled_task(schedule_type="event", schedule={"trigger": {"type": "telegram_message", "contains": ["x"]}})
+        OWNER, _scheduled_task(schedule_type="event", schedule={"trigger": {"type": "telegram_message", "contains": ["x"]}, "scope_chat_id": -1001})
     )
     assert await repo.list_due_tasks(OWNER, _now()) == []
     assert [t.id for t in await repo.list_event_tasks(OWNER)] == [scheduled.id]

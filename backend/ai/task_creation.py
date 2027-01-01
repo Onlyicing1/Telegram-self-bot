@@ -19,6 +19,7 @@ from backend.ai.database.task_repository import (
 from backend.ai import language as language_ai
 from backend.ai.preparation_policy import CONTENT_FIELDS, derive_policy
 from backend.ai.scheduling import (
+    EVENT_SCOPE_KEY,
     ScheduleError,
     advance_interval,
     next_occurrence,
@@ -65,6 +66,10 @@ def _creation_trace(stage: str, **fields: Any) -> None:
 
 class TaskCreationError(ValueError):
     """Candidate task data is invalid or cannot be scheduled."""
+
+
+class TaskEventScopeError(TaskCreationError):
+    """An Event Task cannot be created or scoped without its creation chat."""
 
 
 class TaskSemanticCompletenessError(TaskCreationError):
@@ -423,6 +428,7 @@ class TaskCreationService:
         reference: datetime,
         *,
         trusted_owner_actions: frozenset[str] = frozenset(),
+        creation_chat_id: int | None = None,
     ) -> TaskRecord:
         started = time.perf_counter()
 
@@ -555,6 +561,38 @@ class TaskCreationService:
         except (ScheduleError, TypeError, ValueError) as exc:
             _creation_trace("schedule_invalid", schedule_type=str(candidate.get("schedule_type")), error=str(exc)[:120])
             raise TaskCreationError(str(exc)) from exc
+        if candidate["schedule_type"] == "event":
+            if (
+                isinstance(creation_chat_id, bool)
+                or not isinstance(creation_chat_id, int)
+                or creation_chat_id == 0
+            ):
+                _creation_trace("rejected", reason="event_scope_missing")
+                raise TaskEventScopeError(
+                    "Event tasks must be created inside the chat they watch; "
+                    "the current chat could not be resolved, so no task was created."
+                )
+            schedule_payload = dict(candidate["schedule"])
+            existing_scope = schedule_payload.get(EVENT_SCOPE_KEY)
+            if existing_scope is not None and existing_scope != creation_chat_id:
+                _creation_trace("rejected", reason="event_scope_conflict")
+                raise TaskEventScopeError(
+                    "Event tasks can only watch the chat where they were created; "
+                    "the stored scope names a different chat, so no task was created."
+                )
+            trigger = dict(schedule_payload.get("trigger") or {})
+            trigger_chat_id = trigger.get("chat_id")
+            if trigger_chat_id is not None and trigger_chat_id != creation_chat_id:
+                _creation_trace("rejected", reason="event_scope_conflict")
+                raise TaskEventScopeError(
+                    "Event tasks can only watch the chat where they were created; "
+                    "the trigger names a different chat, so no task was created."
+                )
+            if trigger_chat_id is None:
+                trigger["chat_id"] = creation_chat_id
+                schedule_payload["trigger"] = trigger
+            schedule_payload[EVENT_SCOPE_KEY] = creation_chat_id
+            candidate = {**candidate, "schedule": schedule_payload}
         payload = {key: candidate[key] for key in required}
         if normalized_actions is not None:
             payload["actions"] = normalized_actions

@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from backend.ai.scheduling import EVENT_SCOPE_KEY, event_scope_chat_id
 from backend.ai.task_contract import (
     PENDING_QUESTION_KEY,
     WAITING_ANSWER_STATUS,
@@ -442,11 +443,21 @@ def _validate_json_payload(value, *, array=False, metadata=False, allow_empty_ar
     if array and (not isinstance(value, list) or not (0 if allow_empty_array else 1) <= len(value) <= MAX_ACTIONS): raise ValueError(("action payload must contain 0 through 5 actions" if allow_empty_array else "action payload must contain 1 through 5 actions"))
     if metadata and not isinstance(value, dict): raise ValueError("metadata must be an object")
     if _json_bytes(value) > (MAX_METADATA_BYTES if metadata else MAX_PAYLOAD_BYTES): raise ValueError("JSON payload exceeds its bounded size")
-def _validate_task_input(data):
+def _validate_task_input(data, *, require_event_scope: bool = False):
     if not isinstance(data.get("owner_id"), int): raise ValueError("owner_id must be an integer")
     if not isinstance(data.get("label"), str) or not data["label"].strip() or len(data["label"]) > 256: raise ValueError("label must be a nonblank bounded string")
     if data.get("status", "active") not in TASK_STATUSES: raise ValueError("invalid task status")
     if data.get("schedule_type") not in SCHEDULE_TYPES: raise ValueError("invalid schedule type")
+    schedule_value = data.get("schedule")
+    if isinstance(schedule_value, dict) and EVENT_SCOPE_KEY in schedule_value:
+        raw_scope = schedule_value.get(EVENT_SCOPE_KEY)
+        if raw_scope is not None and (isinstance(raw_scope, bool) or not isinstance(raw_scope, int) or raw_scope == 0):
+            raise ValueError("event task chat scope must be a nonzero integer")
+    event_scope = event_scope_chat_id(data.get("schedule"))
+    if require_event_scope and data.get("schedule_type") == "event" and event_scope is None:
+        raise ValueError("an event task requires its creation chat scope")
+    if require_event_scope and data.get("schedule_type") != "event" and isinstance(schedule_value, dict) and EVENT_SCOPE_KEY in schedule_value:
+        raise ValueError("task chat scope is only valid on an event task")
     todo = is_todo_schedule_type(data.get("schedule_type"))
     # A todo has no schedule, so it must never carry a due instant: the
     # scheduler only ever runs a row whose next_run_at is set, and letting a
@@ -469,6 +480,39 @@ def _validate_task_input(data):
         except TaskModelRoutingError as exc: raise ValueError(str(exc)) from exc
     _validate_json_payload(data.get("actions"), array=True, allow_empty_array=todo)
     if _json_bytes(data["schedule"]) > 16384 or _json_bytes(data["notification_destination"]) > 4096: raise ValueError("task JSON payload exceeds its bounded size")
+
+def _guard_event_scope_update(current, updates, merged):
+    """The persisted Event Task chat scope is immutable after creation."""
+    if "event_chat_id" in updates:
+        raise ValueError("event_chat_id is immutable after task creation")
+    current_scope = event_scope_chat_id(getattr(current, "schedule", None))
+    merged_schedule = merged.get("schedule")
+    merged_scope = event_scope_chat_id(merged_schedule)
+    current_event = str(getattr(current, "schedule_type", "") or "") == "event"
+    merged_event = str(merged.get("schedule_type") or "") == "event"
+    if "schedule" in updates:
+        if current_scope is not None:
+            if merged_scope is not None and merged_scope != current_scope:
+                raise ValueError("event task chat scope is immutable")
+            if merged_scope is None:
+                preserved = dict(merged_schedule or {})
+                preserved[EVENT_SCOPE_KEY] = current_scope
+                updates["schedule"] = preserved
+                merged["schedule"] = preserved
+                merged_scope = current_scope
+        elif merged_scope is not None and not merged_event:
+            raise ValueError("task chat scope is only valid on an event task")
+    if merged_event:
+        if current_scope is None:
+            if "schedule_type" in updates or "schedule" in updates:
+                raise ValueError("an event task needs its creation chat scope before its definition can be edited")
+        elif merged_scope != current_scope:
+            raise ValueError("event task chat scope is immutable")
+    elif current_event and not merged_event:
+        # Leaving the event schedule type is allowed; the preserved scope stays
+        # in the stored schedule so returning to event never needs a new guess.
+        pass
+
 def _validate_occurrence_input(data):
     if not isinstance(data.get("owner_id"), int): raise ValueError("owner_id must be an integer")
     if not isinstance(data.get("occurrence_key"), str) or not data["occurrence_key"].strip() or len(data["occurrence_key"]) > 256: raise ValueError("occurrence_key must be a bounded nonblank string")
@@ -569,7 +613,7 @@ class TaskDeletionResult:
 
 @dataclass
 class TaskRecord:
-    id: int; owner_id: int; label: str; schedule_type: str; schedule: dict[str, Any]; timezone: str; actions: list[dict[str, Any]]; notification_destination: dict[str, Any]; status: str = "active"; version: int = 1; next_run_at: datetime | None = None; created_at: datetime = field(default_factory=_now); updated_at: datetime = field(default_factory=_now); terminal_at: datetime | None = None; ai_instruction: str | None = None; model_routing: dict[str, Any] = field(default_factory=dict)
+    id: int; owner_id: int; label: str; schedule_type: str; schedule: dict[str, Any]; timezone: str; actions: list[dict[str, Any]]; notification_destination: dict[str, Any]; status: str = "active"; version: int = 1; next_run_at: datetime | None = None; created_at: datetime = field(default_factory=_now); updated_at: datetime = field(default_factory=_now); terminal_at: datetime | None = None; ai_instruction: str | None = None; model_routing: dict[str, Any] = field(default_factory=dict); event_chat_id: int | None = None
     def as_dict(self): return _copy(self.__dict__)
 @dataclass
 class OccurrenceRecord:
@@ -652,7 +696,7 @@ def _task_from_row(row):
     value.setdefault("ai_instruction", None)
     value["model_routing"] = dict(value.get("model_routing") or {})
     for key in ("created_at", "updated_at", "next_run_at", "terminal_at"): value[key] = _parse_dt(value.get(key))
-    value["schedule"] = dict(value.get("schedule") or {}); value["actions"] = list(value.get("actions") or []); value["notification_destination"] = dict(value.get("notification_destination") or {}); _validate_task_input(value)
+    value["schedule"] = dict(value.get("schedule") or {}); value["event_chat_id"] = event_scope_chat_id(value["schedule"]); value["actions"] = list(value.get("actions") or []); value["notification_destination"] = dict(value.get("notification_destination") or {}); _validate_task_input(value)
     return TaskRecord(**{key: value[key] for key in TaskRecord.__dataclass_fields__})
 def _occurrence_from_row(row):
     value = {**row, "id": int(row["id"]), "task_id": int(row["task_id"]), "owner_id": int(row["owner_id"]), "definition_version": int(row["definition_version"]), "attempt": int(row.get("attempt", 1)), "status": row.get("status", "claimed")}
@@ -768,7 +812,7 @@ class InMemoryTaskRepository(TaskRepository):
         if floor>self._id_floor: self._id_floor=floor
         if self._next_task_id<=self._id_floor: self._next_task_id=self._id_floor+1
     async def create_task(self, owner_id, data):
-        payload={**data,"owner_id":owner_id}; _validate_task_input(payload); r=TaskRecord(self._next_task_id,owner_id,payload["label"].strip(),payload["schedule_type"],_copy(payload["schedule"]),payload["timezone"].strip(),_copy(payload["actions"]),_copy(payload["notification_destination"]),payload.get("status","active"),1,payload.get("next_run_at"),ai_instruction=payload.get("ai_instruction"),model_routing=_copy(payload.get("model_routing") or {})); self._tasks[r.id]=r; self._next_task_id+=1; return _copy(r)
+        payload={**data,"owner_id":owner_id}; _validate_task_input(payload, require_event_scope=True); r=TaskRecord(self._next_task_id,owner_id,payload["label"].strip(),payload["schedule_type"],_copy(payload["schedule"]),payload["timezone"].strip(),_copy(payload["actions"]),_copy(payload["notification_destination"]),payload.get("status","active"),1,payload.get("next_run_at"),ai_instruction=payload.get("ai_instruction"),model_routing=_copy(payload.get("model_routing") or {}),event_chat_id=event_scope_chat_id(payload.get("schedule"))); self._tasks[r.id]=r; self._next_task_id+=1; return _copy(r)
     async def get_task(self, owner_id, task_id):
         r=self._tasks.get(task_id); return _copy(r) if r and r.owner_id==owner_id else None
     async def list_tasks(self, owner_id): return [_copy(r) for r in self._tasks.values() if r.owner_id==owner_id]
@@ -804,8 +848,9 @@ class InMemoryTaskRepository(TaskRepository):
         r=self._tasks.get(task_id)
         if not r or r.owner_id!=owner_id or r.version!=expected_version:return None
         if updates.get("status") and not _task_status_transition_allowed(r,updates["status"]):raise ValueError("invalid task status transition")
-        merged=r.as_dict();merged.update(updates);merged["owner_id"]=owner_id;_validate_task_input(merged)
+        merged=r.as_dict();merged.update(updates);merged["owner_id"]=owner_id;_guard_event_scope_update(r, updates, merged);_validate_task_input(merged)
         for k in ("label","schedule_type","schedule","timezone","actions","notification_destination","status","next_run_at","ai_instruction","model_routing"):setattr(r,k,_copy(merged.get(k,getattr(r,k))))
+        r.event_chat_id=event_scope_chat_id(merged.get("schedule"))
         r.version+=1;r.updated_at=_now()
         if r.status in _TERMINAL_TASK_STATUSES and r.terminal_at is None:r.terminal_at=r.updated_at
         return _copy(r)
@@ -1532,8 +1577,9 @@ class SupabaseTaskRepository(TaskRepository):
             fn, timeout=timeout or self._timeout, egress_label=label
         )
     def _task_payload(self, owner_id, data):
-        payload={**data,"owner_id":owner_id};_validate_task_input(payload)
+        payload={**data,"owner_id":owner_id};_validate_task_input(payload, require_event_scope=True)
         if not payload.get("model_routing"): payload.pop("model_routing", None)
+        payload.pop("event_chat_id", None)
         return {k:_serialize(v) for k,v in payload.items() if k not in {"id","created_at","updated_at","terminal_at","version"}}
     def _occurrence_payload(self, owner_id, data):
         payload={**data,"owner_id":owner_id};_validate_occurrence_input(payload);return {k:_serialize(v) for k,v in payload.items() if k not in {"id","created_at","updated_at"}}
@@ -1709,7 +1755,7 @@ class SupabaseTaskRepository(TaskRepository):
         current=await self.get_task(owner_id,task_id)
         if current is None or current.version!=expected_version:return None
         if "status" in updates and not _task_status_transition_allowed(current,updates["status"]):raise ValueError("invalid task status transition")
-        merged=current.as_dict();merged.update(updates);merged["owner_id"]=owner_id;_validate_task_input(merged);outgoing={k:_serialize(v) for k,v in updates.items() if k not in {"id","created_at","updated_at","terminal_at","version"}};outgoing["version"]=expected_version+1
+        merged=current.as_dict();merged.update(updates);merged["owner_id"]=owner_id;_guard_event_scope_update(current, updates, merged);_validate_task_input(merged);outgoing={k:_serialize(v) for k,v in updates.items() if k not in {"id","created_at","updated_at","terminal_at","version"}};outgoing["version"]=expected_version+1
         if "model_routing" in updates: outgoing["model_routing"]=dict(merged.get("model_routing") or {})
         if updates.get("status") in _TERMINAL_TASK_STATUSES and current.terminal_at is None:outgoing["terminal_at"]=_now().isoformat()
         try:

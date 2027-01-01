@@ -136,6 +136,15 @@ def _task_block(task: object, *, include_version: bool) -> str:
         f"Status: {_status_text(getattr(task, 'status', ''))}",
         next_line,
     ]
+    if is_event:
+        scope = getattr(task, "event_chat_id", None)
+        if isinstance(scope, bool) or not isinstance(scope, int) or scope == 0:
+            lines.append(
+                "Scope: unavailable — execution blocked "
+                "(task has no creation chat scope)"
+            )
+        else:
+            lines.append(f"Scope: chat {scope}")
     if include_version:
         lines.append(f"Version: v{getattr(task, 'version', '?')}")
     return "\n".join(lines)

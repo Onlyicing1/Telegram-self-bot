@@ -7,6 +7,17 @@ from enum import Enum
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 SUPPORTED_TYPES = frozenset({"once", "interval", "daily", "weekly", "event"})
+EVENT_SCOPE_KEY = "scope_chat_id"
+
+
+def event_scope_chat_id(schedule: object) -> int | None:
+    """The stored Event Task creation-chat scope, or None when absent/invalid."""
+    if not isinstance(schedule, dict):
+        return None
+    value = schedule.get(EVENT_SCOPE_KEY)
+    if isinstance(value, bool) or not isinstance(value, int) or value == 0:
+        return None
+    return value
 
 class ScheduleError(ValueError):
     pass
@@ -85,13 +96,18 @@ class EventSchedule:
 
     The trigger spec is the PERSISTED (resolved) form: identities are real
     ids resolved from trusted runtime context at creation time, never
-    model-supplied numbers.
+    model-supplied numbers. The creation-chat scope is stored beside the
+    trigger and is independent of its conditions.
     """
     trigger: dict
+    scope_chat_id: int | None = None
     def __post_init__(self):
         from backend.ai.task_trigger import TaskTriggerError, validate_resolved_trigger
         if not isinstance(self.trigger, dict):
             raise ScheduleError("event schedule requires a trigger object")
+        scope = self.scope_chat_id
+        if scope is not None and (isinstance(scope, bool) or not isinstance(scope, int) or scope == 0):
+            raise ScheduleError("event schedule scope_chat_id must be a nonzero integer")
         try:
             object.__setattr__(self, "trigger", validate_resolved_trigger(self.trigger))
         except TaskTriggerError as exc:
@@ -106,9 +122,9 @@ def parse_schedule(schedule_type: str, payload: dict) -> Schedule:
         if schedule_type == "once": return OnceSchedule(datetime.fromisoformat(payload["at"]), payload["timezone"])
         if schedule_type == "interval": return IntervalSchedule(timedelta(seconds=float(payload["seconds"])))
         if schedule_type == "event":
-            if set(payload) != {"trigger"}:
-                raise ScheduleError("event schedule must contain only the trigger field")
-            return EventSchedule(payload["trigger"])
+            if set(payload) not in ({"trigger"}, {"trigger", EVENT_SCOPE_KEY}):
+                raise ScheduleError("event schedule must contain only the trigger and scope fields")
+            return EventSchedule(payload["trigger"], payload.get(EVENT_SCOPE_KEY))
         clock = time(int(payload["hour"]), int(payload.get("minute", 0)), int(payload.get("second", 0)))
         if schedule_type == "daily": return DailySchedule(clock, payload["timezone"])
         return WeeklySchedule(int(payload["weekday"]), clock, payload["timezone"])

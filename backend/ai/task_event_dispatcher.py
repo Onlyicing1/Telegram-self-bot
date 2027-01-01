@@ -107,6 +107,19 @@ class TaskEventDispatcher:
         self.owner_id = owner_id
         self.execution_coordinator = execution_coordinator
         self.outcome_notifier = outcome_notifier
+        self._scope_warned: set[int] = set()
+
+    def _warn_missing_scope(self, task_id: int, chat_id: int) -> None:
+        if task_id in self._scope_warned:
+            return
+        if len(self._scope_warned) >= 256:
+            self._scope_warned.clear()
+        self._scope_warned.add(task_id)
+        logger.warning(
+            "TASK_EVENT_TRACE stage=event_scope_missing task_id=%s chat_id=%s "
+            "detail=no_creation_chat_scope execution_blocked",
+            task_id, chat_id,
+        )
 
     async def _notify_outcome(
         self, task_id: int, occurrence_key: str, status: str, task=None
@@ -181,8 +194,20 @@ class TaskEventDispatcher:
                 schedule = parse_schedule(task.schedule_type, task.schedule)
                 if not is_event_schedule(task.schedule_type):
                     continue
+                scope_chat_id = getattr(task, "event_chat_id", None)
+                if (
+                    isinstance(scope_chat_id, bool)
+                    or not isinstance(scope_chat_id, int)
+                    or scope_chat_id == 0
+                ):
+                    self._warn_missing_scope(task.id, chat_id)
+                    continue
+                if scope_chat_id != chat_id:
+                    continue
                 trigger = getattr(schedule, "trigger", None)
-                if trigger is None or not event_trigger_matches(trigger, event_context):
+                if trigger is None or not event_trigger_matches(
+                    trigger, event_context, scope_chat_id=scope_chat_id
+                ):
                     continue
                 executed += await self._dispatch(task, event_context)
             except ScheduleError as exc:

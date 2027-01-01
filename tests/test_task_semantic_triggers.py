@@ -327,7 +327,9 @@ async def test_event_triggers_persist_semantic_conditions(phrase, trigger):
     assert result.success is True, f"{phrase!r}: {result.message}"
     task = (await _tasks(manager))[0]
     assert task.schedule_type == "event"
+    assert task.event_chat_id == CHAT_ID
     stored = task.schedule["trigger"]
+    assert stored.get("chat_id") == CHAT_ID
     for key, value in trigger.items():
         assert stored.get(key) == value, f"{phrase!r}: {stored}"
 
@@ -343,10 +345,56 @@ async def test_media_type_trigger_with_this_chat_resolves_trusted_chat_id():
     pm, _ = _provider_manager(_candidate("event", {"trigger": trigger}))
     result, manager = await _create(pm, "when someone sends a photo in this chat")
     assert result.success is True, result.message
-    stored = (await _tasks(manager))[0].schedule["trigger"]
+    task = (await _tasks(manager))[0]
+    assert task.event_chat_id == CHAT_ID
+    stored = task.schedule["trigger"]
     assert stored["chat_id"] == CHAT_ID
     assert stored["media_type"] == "photo"
     assert stored["direction"] == "incoming"
+
+
+@pytest.mark.asyncio
+async def test_event_task_creation_fails_closed_without_resolved_chat():
+    from backend.ai.database import manager as dbm
+    from backend.ai.tools.task import CreateTaskTool
+
+    trigger = {"type": "telegram_message", "direction": "incoming", "contains": ["x"]}
+    pm, _ = _provider_manager(_candidate("event", {"trigger": trigger}))
+    manager = dbm.RepositoryManager(supabase_available=False)
+    ctx = ToolContext(
+        telegram=None, owner_id=OWNER, tz_str=TZ, client=None,
+        extra={"provider_manager": pm},
+    )
+    with patch.object(dbm, "get_repository_manager", return_value=manager):
+        result = await CreateTaskTool(ctx).execute(ctx, {"request": "when someone says x"})
+    assert result.success is False
+    assert "current chat" in result.message.lower()
+    assert await _tasks(manager) == []
+
+
+@pytest.mark.asyncio
+async def test_ai_trigger_chat_cannot_escape_creation_chat():
+    from backend.ai.database import manager as dbm
+    from backend.ai.tools.task import CreateTaskTool
+
+    other_chat = -2002
+
+    class _Client:
+        async def get_dialogs(self):
+            return [{"id": other_chat, "title": "Other", "username": "", "first_name": "", "last_name": ""}]
+
+    trigger = {"type": "telegram_message", "chat": "Other", "contains": ["x"]}
+    pm, _ = _provider_manager(_candidate("event", {"trigger": trigger}))
+    manager = dbm.RepositoryManager(supabase_available=False)
+    ctx = ToolContext(
+        telegram=None, owner_id=OWNER, tz_str=TZ, client=_Client(),
+        extra={"provider_manager": pm, "chat_id": CHAT_ID},
+    )
+    with patch.object(dbm, "get_repository_manager", return_value=manager):
+        result = await CreateTaskTool(ctx).execute(ctx, {"request": "when Other says x"})
+    assert result.success is False
+    assert "created" in result.message.lower()
+    assert await _tasks(manager) == []
 
 
 @pytest.mark.asyncio

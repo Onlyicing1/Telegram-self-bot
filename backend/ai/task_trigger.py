@@ -249,13 +249,20 @@ def resolve_trigger_references(
     return validate_resolved_trigger(resolved), None
 
 
-def event_trigger_matches(trigger: dict[str, Any], event: dict[str, Any]) -> bool:
+def event_trigger_matches(
+    trigger: dict[str, Any],
+    event: dict[str, Any],
+    *,
+    scope_chat_id: int | None = None,
+) -> bool:
     """Deterministically evaluate a resolved trigger against a Telegram event.
 
     ``event`` keys: ``chat_id``, ``sender_id``, ``text``, ``has_media``,
     ``media_type``, ``is_reply``, ``mentioned``, ``out``. Every condition is
     ANDed; a None/absent trigger field is not a constraint. No provider call,
-    no content scoring.
+    no content scoring. When ``scope_chat_id`` is supplied (the task's own
+    persisted creation-chat scope) an event from any other chat can never
+    match, and a trigger naming a different chat can never match either.
     """
     direction = trigger.get("direction", "incoming")
     out = bool(event.get("out"))
@@ -264,11 +271,16 @@ def event_trigger_matches(trigger: dict[str, Any], event: dict[str, Any]) -> boo
     if direction == "outgoing" and not out:
         return False
 
+    event_chat_id = event.get("chat_id")
+    if scope_chat_id is not None and event_chat_id != scope_chat_id:
+        return False
     sender_id = trigger.get("sender_id")
     if sender_id is not None and event.get("sender_id") != sender_id:
         return False
     chat_id = trigger.get("chat_id")
-    if chat_id is not None and event.get("chat_id") != chat_id:
+    if chat_id is not None and event_chat_id != chat_id:
+        return False
+    if scope_chat_id is not None and chat_id is not None and chat_id != scope_chat_id:
         return False
 
     text = str(event.get("text") or "")

@@ -20,7 +20,7 @@ from backend.ai.database.task_repository import (
     is_todo_schedule_type,
     normalize_step_title,
 )
-from backend.ai.scheduling import ScheduleError, advance_interval, next_occurrence, parse_schedule
+from backend.ai.scheduling import EVENT_SCOPE_KEY, ScheduleError, advance_interval, next_occurrence, parse_schedule
 from backend.ai.task_creation import MAX_TODO_TITLE_CHARS, initial_next_run
 
 logger = logging.getLogger(__name__)
@@ -771,6 +771,37 @@ class TaskManagementService:
             "actions": [dict(action) for action in candidate["actions"]],
             "ai_instruction": candidate.get("ai_instruction"),
         }
+        if schedule_type == "event":
+            from backend.ai.task_creation import TaskEventScopeError
+
+            scope = getattr(current, "event_chat_id", None)
+            if isinstance(scope, bool) or not isinstance(scope, int) or scope == 0:
+                raise TaskEventScopeError(
+                    "This event task has no creation chat scope, so its definition "
+                    "cannot be edited. Delete it and create it again inside the chat "
+                    "it should watch."
+                )
+            schedule_payload = dict(updates["schedule"])
+            existing_scope = schedule_payload.get(EVENT_SCOPE_KEY)
+            if existing_scope is not None and existing_scope != scope:
+                raise TaskEventScopeError(
+                    "Event tasks can only watch the chat where they were created; "
+                    "the stored scope cannot be changed."
+                )
+            schedule_payload[EVENT_SCOPE_KEY] = scope
+            trigger = schedule_payload.get("trigger")
+            if isinstance(trigger, dict):
+                trigger_chat_id = trigger.get("chat_id")
+                if trigger_chat_id is not None and trigger_chat_id != scope:
+                    raise TaskEventScopeError(
+                        "Event tasks can only watch the chat where they were created; "
+                        "the trigger chat cannot be changed."
+                    )
+                if trigger_chat_id is None:
+                    trigger = dict(trigger)
+                    trigger["chat_id"] = scope
+                    schedule_payload["trigger"] = trigger
+            updates["schedule"] = schedule_payload
         # Routing is written ONLY when the edit spoke about it: a caller that
         # never exposed model selection must not clear a stored preference.
         if "model_routing" in candidate:
@@ -794,7 +825,11 @@ class TaskManagementService:
         )
         if schedule_changed:
             try:
-                updates["next_run_at"] = initial_next_run(schedule_type, updates["schedule"], reference)
+                if schedule_type == "event":
+                    parse_schedule("event", updates["schedule"])
+                    updates["next_run_at"] = None
+                else:
+                    updates["next_run_at"] = initial_next_run(schedule_type, updates["schedule"], reference)
             except ScheduleError:
                 raise
         task = await self.repository.update_task(

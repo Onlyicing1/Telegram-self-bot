@@ -9,7 +9,7 @@ import logging
 from telethon import events
 
 from backend.bot.handlers.guard import is_owner
-from backend.ai.task_creation import TaskCreationError, TaskCreationService
+from backend.ai.task_creation import TaskCreationError, TaskCreationService, TaskEventScopeError
 from backend.ai.task_interpreter import TaskInterpretationError, TaskInterpreter
 from backend.ai.task_management import TaskManagementService
 from backend.ai.task_management_interface import inspect_text, list_text
@@ -113,12 +113,18 @@ def register(client, owner_id: int, tz_str: str):
                 timeout=_TIMEOUT,
             )
             service = TaskCreationService(get_repository_manager().task, owner_id)
-            task = await service.create(candidate, datetime.now(timezone.utc))
+            task = await service.create(
+                candidate, datetime.now(timezone.utc),
+                creation_chat_id=getattr(event, "chat_id", None),
+            )
             await event.edit(_feedback(raw, f"{sym.OP_SAVE} Created `{task.id}` — {task.label}"))
         except asyncio.CancelledError:
             raise
         except asyncio.TimeoutError:
             await event.edit(_feedback(raw, f"{sym.STATE_FAILED} Task interpretation timed out."))
+        except TaskEventScopeError as exc:
+            logger.info("Task creation rejected for event scope: %s", str(exc)[:160])
+            await event.edit(_feedback(raw, f"{sym.STATE_FAILED} Task was not created: {exc}"))
         except (TaskInterpretationError, TaskCreationError) as exc:
             logger.info("Task creation rejected: %s", type(exc).__name__)
             await event.edit(_feedback(raw, f"{sym.STATE_FAILED} Task was not created: invalid or ambiguous request."))

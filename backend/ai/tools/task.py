@@ -167,7 +167,7 @@ class CreateTaskTool(Tool):
 
     async def _execute(self, context: ToolContext, arguments: dict[str, Any]) -> ToolResult:
         from backend.ai.task_interpreter import TaskInterpreter, TaskUnsupportedError
-        from backend.ai.task_creation import TaskCreationService, TaskSemanticCompletenessError
+        from backend.ai.task_creation import TaskCreationService, TaskEventScopeError, TaskSemanticCompletenessError
 
         started = time.perf_counter()
         request = arguments.get("request")
@@ -197,6 +197,7 @@ class CreateTaskTool(Tool):
         extra = getattr(context, "extra", None) or {}
         request_id = str(extra.get("request_id") or "-")
         chat_id = extra.get("chat_id")
+        creation_chat_id = chat_id
         # Per-request proactive authorization: the OWNER'S raw message is the
         # only source of consent (the Dispatcher already proved it into
         # ``extra["proactive_authorized"]``); the model-distilled ``request``
@@ -580,9 +581,23 @@ class CreateTaskTool(Tool):
                 "create_task_repository_create_start", repository=repository,
                 definition_version_expected=1,
             )
-            task = await service.create(candidate, datetime.now(timezone.utc))
+            task = await service.create(
+                candidate, datetime.now(timezone.utc),
+                creation_chat_id=creation_chat_id,
+            )
         except asyncio.CancelledError:
             raise
+        except TaskEventScopeError as exc:
+            _trace(
+                "create_task_scope_rejected", persisted="false",
+                reason=str(exc)[:160],
+            )
+            logger.warning(
+                "AI_TASK_TRACE request_id=%s stage=create_task_refused "
+                "category=event_scope detail=%s persisted=false",
+                request_id, str(exc)[:160],
+            )
+            return ToolResult(success=False, message=str(exc))
         except Exception as exc:  # noqa: BLE001
             if isinstance(exc, TaskSemanticCompletenessError):
                 return _fail("create_task_semantics", "candidate_semantically_incomplete", exc)

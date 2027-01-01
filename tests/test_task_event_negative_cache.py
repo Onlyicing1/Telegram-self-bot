@@ -56,7 +56,8 @@ def event_task_data(**overrides):
                 "chat_title": "Work",
                 "contains": [],
                 "direction": "incoming",
-            }
+            },
+            "scope_chat_id": CHAT,
         },
         next_run_at=None,
     )

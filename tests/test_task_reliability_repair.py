@@ -664,7 +664,7 @@ async def test_draft_from_task_prefills_and_rejects_unrepresentable_schedules():
         OWNER,
         task_data(
             label="event", schedule_type="event",
-            schedule={"trigger": {"kind": "message", "chat": "this_chat"}},
+            schedule={"trigger": {"kind": "message", "chat": "this_chat"}, "scope_chat_id": -1001},
             ai_instruction=None,
         ),
     )

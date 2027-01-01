@@ -71,7 +71,8 @@ def event_task_data(**overrides):
                 "chat_title": "Work",
                 "contains": ["urgent"],
                 "direction": "incoming",
-            }
+            },
+            "scope_chat_id": CHAT,
         },
         "timezone": "Asia/Tehran",
         "actions": [{"name": "send_message", "arguments": {"text": "handled"}}],
@@ -339,11 +340,14 @@ def test_candidate_accepts_event_trigger_and_rejects_unsafe_shapes():
 async def test_event_task_creation_persists_trigger_and_no_next_run():
     repo = InMemoryTaskRepository()
     service = TaskCreationService(repo, OWNER)
+    candidate = event_task_data()
     task = await service.create(
-        event_task_data(),
+        candidate,
         datetime(2026, 9, 4, 10, 0, tzinfo=timezone.utc),
+        creation_chat_id=CHAT,
     )
     assert task.schedule_type == "event"
+    assert task.event_chat_id == CHAT
     assert task.next_run_at is None
     assert task.schedule["trigger"]["sender_id"] == SENDER
     stored = await repo.get_task(OWNER, task.id)
