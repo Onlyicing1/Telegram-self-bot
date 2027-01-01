@@ -328,6 +328,36 @@ class ProviderHealthTracker:
             name, category or "unknown", seconds,
         )
 
+    def enforce_provider_wait(
+        self, name: str, seconds: float, category: str = "rate_limited",
+    ) -> None:
+        """Extend a provider wait to at least ``seconds`` (no cooldown cap).
+
+        Maintenance persists a provider-level 429 backoff so a restart or
+        deployment cannot retry earlier than the stored next-eligible time.
+        """
+        try:
+            wait = max(0.0, float(seconds))
+        except (TypeError, ValueError):
+            return
+        if wait <= 0 or name in self._disabled:
+            return
+        now = time.monotonic()
+        deadline = now + wait
+        quarantine = self._quarantine_until.get(name)
+        if quarantine is not None and quarantine > now:
+            if deadline > quarantine:
+                self._quarantine_until[name] = deadline
+        else:
+            current = self._cooldown_until.get(name, 0.0)
+            if deadline > current:
+                self._cooldown_until[name] = deadline
+        self._last_failure_category.setdefault(name, category)
+        logger.info(
+            "PROVIDER_COOLDOWN provider=%s category=%s seconds=%.1f",
+            name, category, wait,
+        )
+
     def mark_disabled(self, name: str) -> None:
         self._disabled.add(name)
         self._cooldown_until.pop(name, None)

@@ -1684,6 +1684,15 @@ class ProviderManager:
             self._unavailable_models.pop((provider, model), None)
         return True
 
+    def enforce_provider_backoff(
+        self, provider: str, seconds: float, category: str = "rate_limited",
+    ) -> None:
+        """Apply a persisted minimum provider wait (e.g. after a restart)."""
+        name = (provider or "").strip()
+        if not name:
+            return
+        self._health.enforce_provider_wait(name, seconds, category)
+
     def record_maintenance_failure(
         self,
         provider: str,
@@ -1692,6 +1701,7 @@ class ProviderManager:
         retry_after: float | None = None,
         *,
         scope: str | None = None,
+        minimum_wait_seconds: float | None = None,
     ) -> str:
         """Apply one maintenance TEST failure at its evidence-supported scope.
 
@@ -1727,6 +1737,10 @@ class ProviderManager:
                 # runtime failures so repeated Retry-After windows escalate to
                 # the configured quarantine instead of cooling forever.
                 self._health.record_failure(name, "rate_limited", seconds)
+                if minimum_wait_seconds is not None:
+                    self._health.enforce_provider_wait(
+                        name, minimum_wait_seconds, "rate_limited"
+                    )
             return "rate_limited"
         if kind == "INVALID_MODEL":
             if model:

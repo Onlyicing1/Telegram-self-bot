@@ -81,6 +81,12 @@ MAX_REPORT_PROVIDERS = 30
 #: ``last_recovery``) repeated tens of kilobytes on each runtime write.
 MAX_STORED_WAITING = 10
 
+#: Persistent exponential backoff for consecutive provider-level HTTP 429
+#: failures in the maintenance provider-block state.
+PROVIDER_RATE_LIMIT_BACKOFF_SECONDS = (600.0, 1200.0, 2400.0, 4800.0, 9600.0)
+PROVIDER_RATE_LIMIT_BACKOFF_MAX_SECONDS = 6 * 60 * 60.0
+MAX_PROVIDER_RATE_LIMIT_STREAK = 20
+
 # Conservative Model Testing and Recovery policy (2026-12-29):
 # - at most one automatic/scheduled Model Testing sweep per 60 minutes;
 # - at most 10 models per sweep and 2 models per provider per sweep;
@@ -763,6 +769,44 @@ def _failure_wait_seconds(status: str, retry_after: float | None = None) -> floa
     return float(FAILURE_PENALTIES.get("unknown", 60.0))
 
 
+def _retry_after_seconds(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    if seconds <= 0:
+        return None
+    return seconds
+
+
+def _provider_rate_limit_backoff(streak: int) -> float:
+    """Backoff delay for one consecutive provider-level 429 streak."""
+    try:
+        count = max(1, int(streak))
+    except (TypeError, ValueError):
+        count = 1
+    if count > len(PROVIDER_RATE_LIMIT_BACKOFF_SECONDS):
+        return PROVIDER_RATE_LIMIT_BACKOFF_MAX_SECONDS
+    return float(PROVIDER_RATE_LIMIT_BACKOFF_SECONDS[count - 1])
+
+
+def _block_rate_limit_streak(block: Any) -> int:
+    """Persisted provider 429 streak; legacy rate_limited blocks count as 1."""
+    if not isinstance(block, dict):
+        return 0
+    raw = block.get("rate_limit_streak")
+    if raw is not None and not isinstance(raw, bool):
+        try:
+            return max(0, min(int(raw), MAX_PROVIDER_RATE_LIMIT_STREAK))
+        except (TypeError, ValueError):
+            pass
+    if block.get("kind") == "rate_limited":
+        return 1
+    return 0
+
+
 class ModelMaintenanceService:
     """One persisted maintenance state with single-flight execution."""
 
@@ -868,6 +912,7 @@ class ModelMaintenanceService:
                 )
             else:
                 self._last_persisted_catalog_signature = None
+            self._restore_provider_backoff_to_manager()
             summary = self._state
         logger.info(
             "MODEL_MAINTENANCE loaded readable=%s jobs_enabled=%d recovery_due=%s",
@@ -881,6 +926,26 @@ class ModelMaintenanceService:
         if not self._loaded:
             await self.load()
         return self._state
+
+    def _restore_provider_backoff_to_manager(self) -> None:
+        """Re-apply persisted 429 backoff to ProviderManager after a restart."""
+        pm = _pm()
+        if pm is None or not hasattr(pm, "enforce_provider_backoff"):
+            return
+        now = _now()
+        for provider, block in self._state["provider_blocks"].items():
+            if not isinstance(block, dict) or block.get("kind") != "rate_limited":
+                continue
+            until = _parse_dt(block.get("until"))
+            if until is None or until <= now:
+                continue
+            remaining = (until - now).total_seconds()
+            if remaining <= 0:
+                continue
+            try:
+                pm.enforce_provider_backoff(str(provider), remaining)
+            except Exception:
+                pass
 
     def _state_signature(self) -> str:
         document = copy.deepcopy(self._state)
@@ -1591,16 +1656,21 @@ class ModelMaintenanceService:
         credential_changed = False
         if isinstance(block, dict):
             kind = block.get("kind")
-            if kind == "auth":
-                stored_fp = str(block.get("credential") or "")
-                current_fp = _credential_fingerprint(name)
-                if stored_fp and current_fp and stored_fp != current_fp:
-                    blocks.pop(name, None)
-                    credential_changed = True
-                    self._mark_validation_pending_locked(
-                        name, "credential_changed", now
-                    )
-                elif automatic:
+            stored_fp = str(block.get("credential") or "")
+            current_fp = _credential_fingerprint(name)
+            if stored_fp and current_fp and stored_fp != current_fp:
+                blocks.pop(name, None)
+                credential_changed = True
+                self._mark_validation_pending_locked(
+                    name, "credential_changed", now
+                )
+                if pm is not None and hasattr(pm, "record_maintenance_success"):
+                    try:
+                        pm.record_maintenance_success(name, "")
+                    except Exception:
+                        pass
+            elif kind == "auth":
+                if automatic:
                     return False, {
                         "provider": name,
                         "reason": "auth_failed",
@@ -1616,7 +1686,8 @@ class ModelMaintenanceService:
                         "kind": "waiting",
                         "until": _iso(until),
                     }
-                blocks.pop(name, None)
+                if _block_rate_limit_streak(block) <= 0:
+                    blocks.pop(name, None)
         if pm is not None:
             try:
                 registered = name in pm.list_providers()
@@ -1646,7 +1717,7 @@ class ModelMaintenanceService:
                             "kind": "permanent",
                             "until": None,
                         }
-                elif not health.get("available", True):
+                elif not credential_changed and not health.get("available", True):
                     remaining = max(
                         float(health.get("cooldown_remaining_s") or 0.0),
                         float(health.get("quarantine_remaining_s") or 0.0),
@@ -1679,7 +1750,76 @@ class ModelMaintenanceService:
         if kind == "auth":
             block["credential"] = _credential_fingerprint(provider)
             self._clear_provider_waits_locked(provider)
+        else:
+            previous = self._state["provider_blocks"].get(provider)
+            carried_streak = _block_rate_limit_streak(previous)
+            if carried_streak:
+                block["rate_limit_streak"] = carried_streak
+                if isinstance(previous, dict) and previous.get("credential"):
+                    block["credential"] = previous["credential"]
         self._state["provider_blocks"][provider] = block
+
+    def _record_provider_rate_limit_locked(
+        self,
+        provider: str,
+        now: datetime,
+        *,
+        retry_after: Any = None,
+        pm: Any = None,
+    ) -> tuple[datetime, int, float]:
+        previous = self._state["provider_blocks"].get(provider)
+        streak = min(
+            _block_rate_limit_streak(previous) + 1,
+            MAX_PROVIDER_RATE_LIMIT_STREAK,
+        )
+        backoff = _provider_rate_limit_backoff(streak)
+        retry_seconds = _retry_after_seconds(retry_after)
+        wait = max(backoff, retry_seconds or 0.0)
+        if pm is not None and hasattr(pm, "record_maintenance_failure"):
+            try:
+                try:
+                    pm.record_maintenance_failure(
+                        provider,
+                        "",
+                        "RATE_LIMITED",
+                        retry_seconds,
+                        scope="provider",
+                        minimum_wait_seconds=wait,
+                    )
+                except TypeError:
+                    pm.record_maintenance_failure(
+                        provider, "", "RATE_LIMITED", retry_seconds,
+                        scope="provider",
+                    )
+            except Exception:
+                pass
+        if pm is not None and hasattr(pm, "provider_health_state"):
+            try:
+                health = pm.provider_health_state(provider)
+                wait = max(
+                    wait,
+                    float(health.get("cooldown_remaining_s") or 0.0),
+                    float(health.get("quarantine_remaining_s") or 0.0),
+                )
+            except Exception:
+                pass
+        until = now + timedelta(seconds=max(1.0, wait))
+        block: dict[str, Any] = {
+            "kind": "rate_limited",
+            "reason": "rate_limited",
+            "recorded_at": _iso(now),
+            "until": _iso(until),
+            "rate_limit_streak": streak,
+        }
+        credential = _credential_fingerprint(provider)
+        if credential:
+            block["credential"] = credential
+        self._state["provider_blocks"][provider] = block
+        logger.info(
+            "MODEL_MAINTENANCE provider_rate_limited provider=%s streak=%d wait_s=%.0f",
+            provider, streak, wait,
+        )
+        return until, streak, wait
 
     def _waiting_cooldown_entries(self, now: datetime, extra: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
         entries: list[dict[str, Any]] = []
@@ -1904,7 +2044,12 @@ class ModelMaintenanceService:
                         pass
                 recovery_status = "auth_failed"
             elif probed.status == "available" and probed.validated:
-                self._state["provider_blocks"].pop(p.name, None)
+                existing_block = self._state["provider_blocks"].get(p.name)
+                if _block_rate_limit_streak(existing_block) > 0:
+                    existing_block["probe_verified_at"] = _iso(now)
+                    existing_block.pop("refresh_verified_at", None)
+                else:
+                    self._state["provider_blocks"].pop(p.name, None)
                 if pm is not None and hasattr(pm, "record_maintenance_success"):
                     try:
                         pm.record_maintenance_success(p.name, "")
@@ -2067,6 +2212,8 @@ class ModelMaintenanceService:
             http_status = err.get("http_status")
             retry_after = err.get("retry_after")
             wait_default = 60.0
+            rate_limit_streak = 0
+            result_until = now + timedelta(seconds=float(retry_after or wait_default))
             if http_status in (401, 403):
                 kind, reason = "auth", "auth_failed"
                 self._record_provider_block(name, "auth", now, reason=reason)
@@ -2077,9 +2224,10 @@ class ModelMaintenanceService:
                         pass
             elif http_status == 402:
                 kind, reason = "quota", "quota_exhausted"
+                result_until = now + timedelta(seconds=float(retry_after or 600.0))
                 self._record_provider_block(
                     name, "quota", now, reason=reason,
-                    until=now + timedelta(seconds=float(retry_after or 600.0)),
+                    until=result_until,
                 )
                 if pm is not None and hasattr(pm, "record_maintenance_failure"):
                     try:
@@ -2088,24 +2236,18 @@ class ModelMaintenanceService:
                         pass
             elif http_status == 429:
                 kind, reason = "rate_limited", "rate_limited"
-                self._record_provider_block(
-                    name, "rate_limited", now, reason=reason,
-                    until=now + timedelta(seconds=float(retry_after or wait_default)),
+                result_until, rate_limit_streak, _wait = self._record_provider_rate_limit_locked(
+                    name, now, retry_after=retry_after, pm=pm,
                 )
-                if pm is not None and hasattr(pm, "record_maintenance_failure"):
-                    try:
-                        pm.record_maintenance_failure(name, "", "RATE_LIMITED", retry_after)
-                    except Exception:
-                        pass
             else:
                 kind, reason = "temporary", "discovery_failed"
                 self._record_provider_block(
                     name, "temporary", now, reason=reason,
-                    until=now + timedelta(seconds=float(retry_after or wait_default)),
+                    until=result_until,
                 )
             catalog = self._state["catalogs"].get(name) or {}
             lkg = _modelinfo_list(name, catalog) if catalog else []
-            return ({
+            entry: dict[str, Any] = {
                 "provider": name,
                 "display_name": status.display_name,
                 "status": fetch_status or "error",
@@ -2126,8 +2268,11 @@ class ModelMaintenanceService:
                     else "quota_exhausted" if kind == "quota"
                     else "waiting_cooldown"
                 ),
-                "until": _iso(now + timedelta(seconds=float(retry_after or wait_default))),
-            }, status, lkg)
+                "until": _iso(result_until),
+            }
+            if rate_limit_streak:
+                entry["rate_limit_streak"] = rate_limit_streak
+            return (entry, status, lkg)
 
         actual_models = list(models) if fetch_status == "ok" else []
         previous = self._state["catalogs"].get(name) or {}
@@ -2169,9 +2314,20 @@ class ModelMaintenanceService:
                 "updated_at": _iso(now),
             },
         }
-        was_blocked = had_block_before
         self._state["catalogs"][name] = catalog_entry
-        self._state["provider_blocks"].pop(name, None)
+        existing_block = self._state["provider_blocks"].get(name)
+        cleared_block = True
+        if _block_rate_limit_streak(existing_block) > 0:
+            if isinstance(existing_block, dict) and existing_block.get("probe_verified_at"):
+                self._state["provider_blocks"].pop(name, None)
+            else:
+                if isinstance(existing_block, dict):
+                    existing_block["refresh_verified_at"] = _iso(now)
+                    existing_block.pop("probe_verified_at", None)
+                cleared_block = False
+        else:
+            self._state["provider_blocks"].pop(name, None)
+        was_blocked = had_block_before and cleared_block
         if pm is not None and hasattr(pm, "record_maintenance_success"):
             try:
                 pm.record_maintenance_success(name, "")
@@ -2440,7 +2596,9 @@ class ModelMaintenanceService:
                     self._state["model_waits"].get(provider, {}).pop(model, None)
                     if not self._state["model_waits"].get(provider):
                         self._state["model_waits"].pop(provider, None)
-                    self._state["provider_blocks"].pop(provider, None)
+                    existing_block = self._state["provider_blocks"].get(provider)
+                    if _block_rate_limit_streak(existing_block) <= 0:
+                        self._state["provider_blocks"].pop(provider, None)
                     self._record_health_success_locked(provider, model, now)
                     key = (provider, model)
                     if (key in previous_wait_pairs or provider in before_blocks) and key not in recovered_seen:
@@ -2481,13 +2639,13 @@ class ModelMaintenanceService:
                     except Exception:
                         rate_scope = "unknown"
                 provider_wide_rate_limit = rate_scope != "model"
-            if pm is not None and hasattr(pm, "record_maintenance_failure"):
+            if (
+                pm is not None
+                and hasattr(pm, "record_maintenance_failure")
+                and not (status == "RATE_LIMITED" and provider_wide_rate_limit)
+            ):
                 try:
-                    if status == "RATE_LIMITED" and provider_wide_rate_limit:
-                        pm.record_maintenance_failure(
-                            provider, "", status, retry_after, scope="provider"
-                        )
-                    elif status == "RATE_LIMITED":
+                    if status == "RATE_LIMITED":
                         pm.record_maintenance_failure(
                             provider, model, status, retry_after, scope="model"
                         )
@@ -2507,21 +2665,8 @@ class ModelMaintenanceService:
                 )
                 continue
             if status == "RATE_LIMITED" and provider_wide_rate_limit:
-                wait = _failure_wait_seconds(status, retry_after)
-                if pm is not None and hasattr(pm, "provider_health_state"):
-                    try:
-                        provider_health = pm.provider_health_state(provider)
-                        wait = max(
-                            wait,
-                            float(provider_health.get("cooldown_remaining_s") or 0.0),
-                            float(provider_health.get("quarantine_remaining_s") or 0.0),
-                        )
-                    except Exception:
-                        pass
-                until = now + timedelta(seconds=max(1.0, wait))
-                self._record_provider_block(
-                    provider, "rate_limited", now, reason="rate_limited",
-                    until=until,
+                until, _streak, wait = self._record_provider_rate_limit_locked(
+                    provider, now, retry_after=retry_after, pm=pm,
                 )
                 failures = self._next_failure_count_locked(provider, model)
                 retry_at = max(
@@ -3399,6 +3544,8 @@ class ModelMaintenanceService:
             if not isinstance(block, dict) or block.get("kind") not in (
                 "rate_limited", "quota", "temporary",
             ):
+                continue
+            if block.get("refresh_verified_at"):
                 continue
             until = _parse_dt(block.get("until"))
             if until and until <= now:

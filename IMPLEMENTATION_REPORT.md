@@ -368,3 +368,85 @@ Offline fixture measurements from the focused tests (not production data):
 - Committed on the established branch and pushed with the forward-only Git
   workflow; remote commit, `origin/main` ancestry and clean tracked worktree
   were verified after the push (final delivery output).
+
+## 14. Persistent provider-level 429 recovery backoff (2027-01-01)
+
+### 14.1 Base, scope and root cause
+
+- Base: `origin/main` `26fd44da97fbabbe4ee8173e93330a21a934229b` (clean linked worktree; primary dirty tree preserved).
+- Scope: only provider-level HTTP 429 failures recorded by Model Maintenance,
+  either by provider discovery/model refresh or by a provider-wide
+  `RATE_LIMITED` model-test result. Model-scoped 429 waits and retry behavior
+  are unchanged.
+- Root cause: maintenance stored a short/Retry-After provider block while
+  `ProviderManager` applied its fixed `quarantine_seconds` (600s) after the
+  failure threshold. Once that quarantine expired, Recovery retried, received
+  another 429 and entered the same fixed 600s quarantine again. ProviderManager
+  health is process-local, so restarts could also forget the remaining wait.
+
+### 14.2 Behavior changes
+
+- Consecutive provider-level 429 failures now use a persisted exponential
+  backoff sequence: **10, 20, 40, 80, 160 minutes, then capped at 6 hours**.
+  The streak and next eligible time are stored on the existing
+  `provider_blocks[provider]` entry as `rate_limit_streak` and `until`;
+  `"recorded_at"`, `"reason"` and the kind remain compatible.
+- `Retry-After` (numeric or HTTP-date, already parsed by discovery) is a lower
+  bound: the wait is `max(backoff, retry_after)`. The service never retries
+  before the persisted `until`.
+- The block gates both automatic recovery and manual maintenance attempts.
+  A restart reloads the block, keeps the streak and re-applies the remaining
+  minimum wait to `ProviderManager` through the existing health tracker.
+- The streak is not reset by a successful probe alone, a successful refresh
+  alone, a successful model test, or a non-429 failure. A successful verified
+  provider probe marks `probe_verified_at`; only a following successful model
+  refresh clears the block and resets the streak. A changed credential/base
+  URL fingerprint also clears the block as a justified configuration change.
+  Non-429 failures preserve the accumulated streak while keeping their
+  existing auth/quota/temporary block behavior and waits.
+- `ProviderManager` keeps its existing failure streaks, quarantine thresholds,
+  model-level state and runtime behavior. The only integration is an optional
+  `minimum_wait_seconds` floor applied after a provider-wide maintenance 429
+  and a public `enforce_provider_backoff` rehydration path used on load. This
+  avoids the 300s cooldown cap and the fixed 600s quarantine hiding a longer
+  persisted backoff.
+- Existing `/models` probe-429 caching is preserved: a confirmed probe 429 is
+  consumed by the immediately following refresh so no duplicate `/models`
+  request is sent; the cached result still feeds the streak/backoff decision.
+
+### 14.3 Changed files
+
+- `backend/ai/model_maintenance.py`: backoff constants/helpers, persisted
+  streak/until on provider blocks, credential/config reset, probe+refresh
+  reset gate, 429 streak preservation across non-429 writes, restart
+  rehydration, and PM minimum-wait integration calls.
+- `backend/ai/providers/manager/health.py`: uncapped
+  `enforce_provider_wait` deadline extension.
+- `backend/ai/providers/manager/manager.py`: `minimum_wait_seconds` option on
+  maintenance failure recording and `enforce_provider_backoff` rehydration
+  method.
+- `tests/test_model_maintenance.py`: focused coverage for the exact sequence
+  and 6h cap, restart persistence, `Retry-After` lower bound, probe+refresh
+  reset, credential-change reset, legacy state compatibility, 403 auth
+  behavior, billing/temporary non-429 behavior, and probe-cache deduplication.
+- `IMPLEMENTATION_REPORT.md`: this section.
+
+### 14.4 Validation
+
+- Focused: `tests/test_model_maintenance.py` -> **69 passed**.
+- Related: `tests/test_model_maintenance.py tests/test_outbound_write_minimization.py tests/test_23_provider_mesh.py tests/test_dynamic_model_fallback.py tests/test_17_providers.py tests/test_model_candidate_pool.py` -> **197 passed**.
+- Full suite (`tests/`): **9,192 passed, 27 skipped, 1 failed**. The failure is
+  the known pre-existing date-sensitive
+  `tests/test_memory_repository_supabase.py::test_query_parses_expires_at_and_metadata`
+  (fixture row expires at `2027-01-01T00:00:00+00:00` at the current date),
+  verified standalone and unrelated to this change.
+- `python3 -m compileall -q backend tests` and `git diff --check` passed.
+
+### 14.5 Limitations and delivery
+
+- This is a code and deterministic-test verification; no live Render/Supabase
+  or provider traffic measurement was run, so no production reduction is
+  claimed.
+- Delivery uses the established forward-only Git workflow; final commit,
+  push status, ancestry and clean-worktree checks are reported in the final
+  delivery message.
